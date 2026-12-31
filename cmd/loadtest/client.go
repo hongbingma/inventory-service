@@ -30,6 +30,9 @@ type loadClient interface {
 	// Deduct 返回 reason 字符串（"OK" 表示成功）。
 	Deduct(ctx context.Context, in *v1.DeductRequest, requestNo string) string
 	Get(ctx context.Context, inventoryID int64) (*v1.GetReply, error)
+	// ReconcileInventory 走运维面接口读全量四个记账量。商户面 Get 只剩一个 sq，
+	// 压测要判断"扣了没记账"必须看 wq，所以这里单独开一条读。
+	ReconcileInventory(ctx context.Context, inventoryID int64) (*v1.ReconcileInventoryReply, error)
 	// Probe 判断"服务是否已经在响应"。读一个不存在的 id 即可：
 	// 只要回的是业务错误（NOT_FOUND）就算就绪，只有连接层错误才算没起来。
 	Probe(ctx context.Context) error
@@ -83,10 +86,15 @@ func (g *grpcClient) Lock(ctx context.Context, in *v1.LockRequest) (int64, error
 }
 
 func (g *grpcClient) Deduct(ctx context.Context, in *v1.DeductRequest, requestNo string) string {
-	ctx, cancel := context.WithTimeout(ctx, g.timeout)
+	// 关键：请求自己的 deadline 不能继承"压测窗口 deadline"。
+	// 继承的话，窗口结束前最后几微秒发出的请求，gRPC 会把一个"马上就要到期"的 deadline
+	// 传给服务端，服务端立刻报 504 TIMEOUT（延迟只有几毫秒），客户端又把它当真实失败统计，
+	// 于是收尾那一瞬间凭空冒出几百条 504，把错误率统计搞脏。
+	// 这里改成"脱离窗口取消 + 自己的超时"：在途请求要么真的成功、要么真的超时。
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), g.timeout)
 	defer cancel()
-	ctx = metadata.AppendToOutgoingContext(ctx, "x-request-no", requestNo)
-	_, err := g.c.Deduct(ctx, in)
+	rctx = metadata.AppendToOutgoingContext(rctx, "x-request-no", requestNo)
+	_, err := g.c.Deduct(rctx, in)
 	return reasonOf(err)
 }
 
@@ -94,6 +102,12 @@ func (g *grpcClient) Get(ctx context.Context, id int64) (*v1.GetReply, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return g.c.Get(ctx, &v1.GetRequest{InventoryId: id})
+}
+
+func (g *grpcClient) ReconcileInventory(ctx context.Context, id int64) (*v1.ReconcileInventoryReply, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return g.c.ReconcileInventory(ctx, &v1.ReconcileInventoryRequest{InventoryId: id})
 }
 
 func (g *grpcClient) Probe(ctx context.Context) error {
@@ -194,9 +208,10 @@ func (h *httpClient) Lock(ctx context.Context, in *v1.LockRequest) (int64, error
 
 func (h *httpClient) Deduct(ctx context.Context, in *v1.DeductRequest, requestNo string) string {
 	var out v1.DeductReply
-	ctx, cancel := context.WithTimeout(ctx, h.timeout)
+	// 同上：不要继承压测窗口的 deadline（见 grpcClient.Deduct 的说明）。
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), h.timeout)
 	defer cancel()
-	if err := h.post(ctx, "/api/v1/inventory/deduct", in, &out, requestNo); err != nil {
+	if err := h.post(rctx, "/api/v1/inventory/deduct", in, &out, requestNo); err != nil {
 		if re, ok := err.(*httpReasonError); ok {
 			return re.reason
 		}
@@ -210,6 +225,16 @@ func (h *httpClient) Get(ctx context.Context, id int64) (*v1.GetReply, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := h.get(ctx, fmt.Sprintf("/api/v1/inventory/%d", id), &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (h *httpClient) ReconcileInventory(ctx context.Context, id int64) (*v1.ReconcileInventoryReply, error) {
+	var out v1.ReconcileInventoryReply
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := h.post(ctx, fmt.Sprintf("/api/v1/inventory/%d/reconcile", id), &v1.ReconcileInventoryRequest{InventoryId: id}, &out, newRequestNo("rec")); err != nil {
 		return nil, err
 	}
 	return &out, nil

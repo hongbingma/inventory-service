@@ -17,6 +17,10 @@ var (
 	ErrInvalidState      = errors.New("invalid state transition")
 	// ErrBusy：行锁被别人按住，本轮拿不到。可重试，但**不是**"结局未知"。
 	ErrBusy = errors.New("inventory row is locked, retry later")
+	// ErrStaleVersion：编辑库存时带的版本号已经不是当前版本。
+	// 与 ErrBusy 的区别：Busy 是"等会儿再来"，StaleVersion 是"你看到的数据过期了，
+	// 得先重新读一次再决定改什么" —— 盲目重试会把别人的修改覆盖掉。
+	ErrStaleVersion = errors.New("stale version, re-read before adjusting")
 
 	// 以下是 data 层专用（不直接暴露给传输层），只在 biz↔data 之间流转。
 	ErrRetryable     = errors.New("retryable storage error")

@@ -78,7 +78,7 @@ func (q *Queries) ConfirmInventoryWQToOQ(ctx context.Context, arg ConfirmInvento
 
 const createInventory = `-- name: CreateInventory :one
 insert into inventory (inventory_id, tenant_id, sku_id, warehouse_id, sq, wq)
-values (nextval('inventory_id_seq'), $1, $2, $3, $4, $5)
+values (nextval('inventory_id_seq'), $1, $2, $3, $4, 0)
 on conflict (tenant_id, sku_id, warehouse_id) do nothing
 returning inventory_id, sq, wq, oq, lq, version
 `
@@ -88,7 +88,6 @@ type CreateInventoryParams struct {
 	SkuID       int64
 	WarehouseID int64
 	Sq          int64
-	Wq          int64
 }
 
 type CreateInventoryRow struct {
@@ -106,7 +105,6 @@ func (q *Queries) CreateInventory(ctx context.Context, arg CreateInventoryParams
 		arg.SkuID,
 		arg.WarehouseID,
 		arg.Sq,
-		arg.Wq,
 	)
 	var i CreateInventoryRow
 	err := row.Scan(
@@ -405,6 +403,41 @@ func (q *Queries) RollbackInventoryFromWQ(ctx context.Context, arg RollbackInven
 	var sq int64
 	err := row.Scan(&sq)
 	return sq, err
+}
+
+const setInventorySq = `-- name: SetInventorySq :one
+update inventory
+   set sq = $1, version = version + 1, updated_at = now()
+ where inventory_id = $2
+returning inventory_id, sq, wq, oq, lq, version
+`
+
+type SetInventorySqParams struct {
+	TargetSq    int64
+	InventoryID int64
+}
+
+type SetInventorySqRow struct {
+	InventoryID int64
+	Sq          int64
+	Wq          int64
+	Oq          int64
+	Lq          int64
+	Version     int64
+}
+
+func (q *Queries) SetInventorySq(ctx context.Context, arg SetInventorySqParams) (SetInventorySqRow, error) {
+	row := q.db.QueryRow(ctx, setInventorySq, arg.TargetSq, arg.InventoryID)
+	var i SetInventorySqRow
+	err := row.Scan(
+		&i.InventoryID,
+		&i.Sq,
+		&i.Wq,
+		&i.Oq,
+		&i.Lq,
+		&i.Version,
+	)
+	return i, err
 }
 
 const settleInventory = `-- name: SettleInventory :one

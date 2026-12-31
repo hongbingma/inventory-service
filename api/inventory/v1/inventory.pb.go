@@ -1094,16 +1094,21 @@ func (x *RebuildBucketsReply) GetTotalQuantity() int64 {
 	return 0
 }
 
+// GetReply 是商户能看到的**唯一**库存视图：一个可售数字。
+//
+// 内部还有 wq/oq/lq 三个记账量，它们是实现细节（锁单预锁、已扣未确认、
+// 已确认未发货），不对外暴露 —— 让调用方去组合这四个数，等于把记账结构
+// 变成契约，任何内部调整都会变成破坏性变更。
+//
+// sq 的语义是"剩余可售"：已经扣掉所有已入账的扣减与预锁。存在"Redis 已扣、
+// 明细还没合并结算"的在途时，它会比真实可卖多出最多一个落账窗口（毫秒级），
+// 所以**只能用于展示与展示类判断，不能用于下单准入** —— 准入交给 Deduct
+// 自己判（不足返回 412）。
 type GetReply struct {
-	state       protoimpl.MessageState `protogen:"open.v1"`
-	InventoryId int64                  `protobuf:"varint,1,opt,name=inventory_id,json=inventoryId,proto3" json:"inventory_id,omitempty"`
-	Sq          int64                  `protobuf:"varint,2,opt,name=sq,proto3" json:"sq,omitempty"`
-	Wq          int64                  `protobuf:"varint,3,opt,name=wq,proto3" json:"wq,omitempty"`
-	Oq          int64                  `protobuf:"varint,4,opt,name=oq,proto3" json:"oq,omitempty"`
-	Lq          int64                  `protobuf:"varint,5,opt,name=lq,proto3" json:"lq,omitempty"`
-	// 真正可卖给普通 DB 路径的量 = sq - lq
-	DbSellable    int64 `protobuf:"varint,6,opt,name=db_sellable,json=dbSellable,proto3" json:"db_sellable,omitempty"`
-	Version       int64 `protobuf:"varint,7,opt,name=version,proto3" json:"version,omitempty"`
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	InventoryId   int64                  `protobuf:"varint,1,opt,name=inventory_id,json=inventoryId,proto3" json:"inventory_id,omitempty"`
+	Sq            int64                  `protobuf:"varint,2,opt,name=sq,proto3" json:"sq,omitempty"`
+	Version       int64                  `protobuf:"varint,7,opt,name=version,proto3" json:"version,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1148,34 +1153,6 @@ func (x *GetReply) GetInventoryId() int64 {
 func (x *GetReply) GetSq() int64 {
 	if x != nil {
 		return x.Sq
-	}
-	return 0
-}
-
-func (x *GetReply) GetWq() int64 {
-	if x != nil {
-		return x.Wq
-	}
-	return 0
-}
-
-func (x *GetReply) GetOq() int64 {
-	if x != nil {
-		return x.Oq
-	}
-	return 0
-}
-
-func (x *GetReply) GetLq() int64 {
-	if x != nil {
-		return x.Lq
-	}
-	return 0
-}
-
-func (x *GetReply) GetDbSellable() int64 {
-	if x != nil {
-		return x.DbSellable
 	}
 	return 0
 }
@@ -1445,14 +1422,20 @@ func (x *ReconcileInventoryRequest) GetInventoryId() int64 {
 	return 0
 }
 
+// ReconcileInventoryReply 是**运维面**回执：这里才允许出现四个记账量。
+// 商户接口给的是 GetReply（只有一个 sq），对账与压测需要看全量才能判断"账实是否一致"。
 type ReconcileInventoryReply struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	InventoryId   int64                  `protobuf:"varint,1,opt,name=inventory_id,json=inventoryId,proto3" json:"inventory_id,omitempty"`
-	Ok            bool                   `protobuf:"varint,2,opt,name=ok,proto3" json:"ok,omitempty"`
-	Lq            int64                  `protobuf:"varint,3,opt,name=lq,proto3" json:"lq,omitempty"`
-	ExpectedLq    int64                  `protobuf:"varint,4,opt,name=expected_lq,json=expectedLq,proto3" json:"expected_lq,omitempty"`
-	Sq            int64                  `protobuf:"varint,5,opt,name=sq,proto3" json:"sq,omitempty"`
-	Findings      []*ReconcileFinding    `protobuf:"bytes,6,rep,name=findings,proto3" json:"findings,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	InventoryId int64                  `protobuf:"varint,1,opt,name=inventory_id,json=inventoryId,proto3" json:"inventory_id,omitempty"`
+	Ok          bool                   `protobuf:"varint,2,opt,name=ok,proto3" json:"ok,omitempty"`
+	Lq          int64                  `protobuf:"varint,3,opt,name=lq,proto3" json:"lq,omitempty"`
+	ExpectedLq  int64                  `protobuf:"varint,4,opt,name=expected_lq,json=expectedLq,proto3" json:"expected_lq,omitempty"`
+	Sq          int64                  `protobuf:"varint,5,opt,name=sq,proto3" json:"sq,omitempty"`
+	Findings    []*ReconcileFinding    `protobuf:"bytes,6,rep,name=findings,proto3" json:"findings,omitempty"`
+	Wq          int64                  `protobuf:"varint,7,opt,name=wq,proto3" json:"wq,omitempty"`
+	Oq          int64                  `protobuf:"varint,8,opt,name=oq,proto3" json:"oq,omitempty"`
+	// DB 路径可卖 = sq - lq（未划拨给分桶的那部分）
+	DbSellable    int64 `protobuf:"varint,9,opt,name=db_sellable,json=dbSellable,proto3" json:"db_sellable,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1527,6 +1510,27 @@ func (x *ReconcileInventoryReply) GetFindings() []*ReconcileFinding {
 		return x.Findings
 	}
 	return nil
+}
+
+func (x *ReconcileInventoryReply) GetWq() int64 {
+	if x != nil {
+		return x.Wq
+	}
+	return 0
+}
+
+func (x *ReconcileInventoryReply) GetOq() int64 {
+	if x != nil {
+		return x.Oq
+	}
+	return 0
+}
+
+func (x *ReconcileInventoryReply) GetDbSellable() int64 {
+	if x != nil {
+		return x.DbSellable
+	}
+	return 0
 }
 
 type AutoLockPlan struct {
@@ -1859,9 +1863,8 @@ type AddInventoryItem struct {
 	TenantId    int64                  `protobuf:"varint,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
 	SkuId       int64                  `protobuf:"varint,2,opt,name=sku_id,json=skuId,proto3" json:"sku_id,omitempty"`
 	WarehouseId int64                  `protobuf:"varint,3,opt,name=warehouse_id,json=warehouseId,proto3" json:"warehouse_id,omitempty"`
-	// sq 是含划拨的总可售；wq 是预扣。两者都必须非负。
+	// 建库存时的可售量。建库不允许带"已扣未确认"，wq 从 0 起。
 	Sq            int64 `protobuf:"varint,4,opt,name=sq,proto3" json:"sq,omitempty"`
-	Wq            int64 `protobuf:"varint,5,opt,name=wq,proto3" json:"wq,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1924,20 +1927,12 @@ func (x *AddInventoryItem) GetSq() int64 {
 	return 0
 }
 
-func (x *AddInventoryItem) GetWq() int64 {
-	if x != nil {
-		return x.Wq
-	}
-	return 0
-}
-
 type AddInventoryRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	TenantId      int64                  `protobuf:"varint,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
 	SkuId         int64                  `protobuf:"varint,2,opt,name=sku_id,json=skuId,proto3" json:"sku_id,omitempty"`
 	WarehouseId   int64                  `protobuf:"varint,3,opt,name=warehouse_id,json=warehouseId,proto3" json:"warehouse_id,omitempty"`
 	Sq            int64                  `protobuf:"varint,4,opt,name=sq,proto3" json:"sq,omitempty"`
-	Wq            int64                  `protobuf:"varint,5,opt,name=wq,proto3" json:"wq,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2000,21 +1995,11 @@ func (x *AddInventoryRequest) GetSq() int64 {
 	return 0
 }
 
-func (x *AddInventoryRequest) GetWq() int64 {
-	if x != nil {
-		return x.Wq
-	}
-	return 0
-}
-
 type AddInventoryReply struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	InventoryId   int64                  `protobuf:"varint,1,opt,name=inventory_id,json=inventoryId,proto3" json:"inventory_id,omitempty"`
 	Created       bool                   `protobuf:"varint,2,opt,name=created,proto3" json:"created,omitempty"`
 	Sq            int64                  `protobuf:"varint,3,opt,name=sq,proto3" json:"sq,omitempty"`
-	Wq            int64                  `protobuf:"varint,4,opt,name=wq,proto3" json:"wq,omitempty"`
-	Oq            int64                  `protobuf:"varint,5,opt,name=oq,proto3" json:"oq,omitempty"`
-	Lq            int64                  `protobuf:"varint,6,opt,name=lq,proto3" json:"lq,omitempty"`
 	Version       int64                  `protobuf:"varint,7,opt,name=version,proto3" json:"version,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -2067,27 +2052,6 @@ func (x *AddInventoryReply) GetCreated() bool {
 func (x *AddInventoryReply) GetSq() int64 {
 	if x != nil {
 		return x.Sq
-	}
-	return 0
-}
-
-func (x *AddInventoryReply) GetWq() int64 {
-	if x != nil {
-		return x.Wq
-	}
-	return 0
-}
-
-func (x *AddInventoryReply) GetOq() int64 {
-	if x != nil {
-		return x.Oq
-	}
-	return 0
-}
-
-func (x *AddInventoryReply) GetLq() int64 {
-	if x != nil {
-		return x.Lq
 	}
 	return 0
 }
@@ -2361,19 +2325,27 @@ func (x *BatchGetInventoryReply) GetMissingIds() []int64 {
 	return nil
 }
 
+// AdjustInventoryRequest 是"把库存改成多少"，不是"在现有值上加多少"。
+//
+// 为什么只收绝对值：商家心智是"我把库存改成 100"。delta 语义在并发与在途
+// 扣减下会漂移 —— 他看到 100 是几分钟前的，他减 20，中间又卖了 3，结果变 77，
+// 他会认为库存算错了。绝对值 + 版本号（CAS）让"设成 80"这件事是确定的。
+//
+// 只允许改 sq 一个量：wq/oq/lq 是记账量，改它们等于伪造"已扣未确认"与"已预锁"，
+// 会直接破坏 sq+wq+oq=T 的守恒。需要修正记账量请走对账（Reconcile）与回收。
 type AdjustInventoryRequest struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
 	InventoryId int64                  `protobuf:"varint,1,opt,name=inventory_id,json=inventoryId,proto3" json:"inventory_id,omitempty"`
 	// 操作人（工号/邮箱），审计必填
 	Operator string `protobuf:"bytes,2,opt,name=operator,proto3" json:"operator,omitempty"`
 	// 调整原因，审计必填；对账发现差异时靠它追责
-	Reason        string `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`
-	SqDelta       int64  `protobuf:"varint,4,opt,name=sq_delta,json=sqDelta,proto3" json:"sq_delta,omitempty"`
-	WqDelta       int64  `protobuf:"varint,5,opt,name=wq_delta,json=wqDelta,proto3" json:"wq_delta,omitempty"`
-	OqDelta       int64  `protobuf:"varint,6,opt,name=oq_delta,json=oqDelta,proto3" json:"oq_delta,omitempty"`
-	LqDelta       int64  `protobuf:"varint,7,opt,name=lq_delta,json=lqDelta,proto3" json:"lq_delta,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Reason string `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`
+	// 调整后的可售量（绝对值，必须 >= 0）
+	TargetSq int64 `protobuf:"varint,8,opt,name=target_sq,json=targetSq,proto3" json:"target_sq,omitempty"`
+	// 期望的库存版本号。0 = 不带 CAS（仅限人工应急），非 0 时与当前版本不一致返回 409。
+	ExpectedVersion int64 `protobuf:"varint,9,opt,name=expected_version,json=expectedVersion,proto3" json:"expected_version,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *AdjustInventoryRequest) Reset() {
@@ -2427,45 +2399,27 @@ func (x *AdjustInventoryRequest) GetReason() string {
 	return ""
 }
 
-func (x *AdjustInventoryRequest) GetSqDelta() int64 {
+func (x *AdjustInventoryRequest) GetTargetSq() int64 {
 	if x != nil {
-		return x.SqDelta
+		return x.TargetSq
 	}
 	return 0
 }
 
-func (x *AdjustInventoryRequest) GetWqDelta() int64 {
+func (x *AdjustInventoryRequest) GetExpectedVersion() int64 {
 	if x != nil {
-		return x.WqDelta
-	}
-	return 0
-}
-
-func (x *AdjustInventoryRequest) GetOqDelta() int64 {
-	if x != nil {
-		return x.OqDelta
-	}
-	return 0
-}
-
-func (x *AdjustInventoryRequest) GetLqDelta() int64 {
-	if x != nil {
-		return x.LqDelta
+		return x.ExpectedVersion
 	}
 	return 0
 }
 
 type AdjustInventoryReply struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	InventoryId   int64                  `protobuf:"varint,1,opt,name=inventory_id,json=inventoryId,proto3" json:"inventory_id,omitempty"`
-	Sq            int64                  `protobuf:"varint,2,opt,name=sq,proto3" json:"sq,omitempty"`
-	Wq            int64                  `protobuf:"varint,3,opt,name=wq,proto3" json:"wq,omitempty"`
-	Oq            int64                  `protobuf:"varint,4,opt,name=oq,proto3" json:"oq,omitempty"`
-	Lq            int64                  `protobuf:"varint,5,opt,name=lq,proto3" json:"lq,omitempty"`
-	SqDelta       int64                  `protobuf:"varint,6,opt,name=sq_delta,json=sqDelta,proto3" json:"sq_delta,omitempty"`
-	WqDelta       int64                  `protobuf:"varint,7,opt,name=wq_delta,json=wqDelta,proto3" json:"wq_delta,omitempty"`
-	OqDelta       int64                  `protobuf:"varint,8,opt,name=oq_delta,json=oqDelta,proto3" json:"oq_delta,omitempty"`
-	LqDelta       int64                  `protobuf:"varint,9,opt,name=lq_delta,json=lqDelta,proto3" json:"lq_delta,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	InventoryId int64                  `protobuf:"varint,1,opt,name=inventory_id,json=inventoryId,proto3" json:"inventory_id,omitempty"`
+	Sq          int64                  `protobuf:"varint,2,opt,name=sq,proto3" json:"sq,omitempty"`
+	// 实际发生的增量（服务端算的 after-before，不是调用方传的）
+	SqDelta       int64 `protobuf:"varint,6,opt,name=sq_delta,json=sqDelta,proto3" json:"sq_delta,omitempty"`
+	Version       int64 `protobuf:"varint,10,opt,name=version,proto3" json:"version,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2514,27 +2468,6 @@ func (x *AdjustInventoryReply) GetSq() int64 {
 	return 0
 }
 
-func (x *AdjustInventoryReply) GetWq() int64 {
-	if x != nil {
-		return x.Wq
-	}
-	return 0
-}
-
-func (x *AdjustInventoryReply) GetOq() int64 {
-	if x != nil {
-		return x.Oq
-	}
-	return 0
-}
-
-func (x *AdjustInventoryReply) GetLq() int64 {
-	if x != nil {
-		return x.Lq
-	}
-	return 0
-}
-
 func (x *AdjustInventoryReply) GetSqDelta() int64 {
 	if x != nil {
 		return x.SqDelta
@@ -2542,23 +2475,9 @@ func (x *AdjustInventoryReply) GetSqDelta() int64 {
 	return 0
 }
 
-func (x *AdjustInventoryReply) GetWqDelta() int64 {
+func (x *AdjustInventoryReply) GetVersion() int64 {
 	if x != nil {
-		return x.WqDelta
-	}
-	return 0
-}
-
-func (x *AdjustInventoryReply) GetOqDelta() int64 {
-	if x != nil {
-		return x.OqDelta
-	}
-	return 0
-}
-
-func (x *AdjustInventoryReply) GetLqDelta() int64 {
-	if x != nil {
-		return x.LqDelta
+		return x.Version
 	}
 	return 0
 }
@@ -2995,16 +2914,11 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\x13RebuildBucketsReply\x12\"\n" +
 	"\rlock_order_id\x18\x01 \x01(\x03R\vlockOrderId\x12\x18\n" +
 	"\abuckets\x18\x02 \x01(\x05R\abuckets\x12%\n" +
-	"\x0etotal_quantity\x18\x03 \x01(\x03R\rtotalQuantity\"\xa8\x01\n" +
+	"\x0etotal_quantity\x18\x03 \x01(\x03R\rtotalQuantity\"\x88\x01\n" +
 	"\bGetReply\x12!\n" +
 	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\x12\x0e\n" +
-	"\x02sq\x18\x02 \x01(\x03R\x02sq\x12\x0e\n" +
-	"\x02wq\x18\x03 \x01(\x03R\x02wq\x12\x0e\n" +
-	"\x02oq\x18\x04 \x01(\x03R\x02oq\x12\x0e\n" +
-	"\x02lq\x18\x05 \x01(\x03R\x02lq\x12\x1f\n" +
-	"\vdb_sellable\x18\x06 \x01(\x03R\n" +
-	"dbSellable\x12\x18\n" +
-	"\aversion\x18\a \x01(\x03R\aversion\"r\n" +
+	"\x02sq\x18\x02 \x01(\x03R\x02sq\x12\x18\n" +
+	"\aversion\x18\a \x01(\x03R\aversionJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\x06\x10\aR\x02wqR\x02oqR\x02lqR\vdb_sellable\"r\n" +
 	"\x10ReconcileFinding\x12\x12\n" +
 	"\x04code\x18\x01 \x01(\tR\x04code\x12\x16\n" +
 	"\x06detail\x18\x02 \x01(\tR\x06detail\x12\x1a\n" +
@@ -3022,7 +2936,7 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\x10bucket_remaining\x18\a \x01(\x03R\x0fbucketRemaining\x12\x16\n" +
 	"\x06status\x18\b \x01(\x05R\x06status\">\n" +
 	"\x19ReconcileInventoryRequest\x12!\n" +
-	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\"\xc9\x01\n" +
+	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\"\x8a\x02\n" +
 	"\x17ReconcileInventoryReply\x12!\n" +
 	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\x12\x0e\n" +
 	"\x02ok\x18\x02 \x01(\bR\x02ok\x12\x0e\n" +
@@ -3030,7 +2944,11 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\vexpected_lq\x18\x04 \x01(\x03R\n" +
 	"expectedLq\x12\x0e\n" +
 	"\x02sq\x18\x05 \x01(\x03R\x02sq\x12:\n" +
-	"\bfindings\x18\x06 \x03(\v2\x1e.inventory.v1.ReconcileFindingR\bfindings\"\xf3\x02\n" +
+	"\bfindings\x18\x06 \x03(\v2\x1e.inventory.v1.ReconcileFindingR\bfindings\x12\x0e\n" +
+	"\x02wq\x18\a \x01(\x03R\x02wq\x12\x0e\n" +
+	"\x02oq\x18\b \x01(\x03R\x02oq\x12\x1f\n" +
+	"\vdb_sellable\x18\t \x01(\x03R\n" +
+	"dbSellable\"\xf3\x02\n" +
 	"\fAutoLockPlan\x12\x17\n" +
 	"\aplan_id\x18\x01 \x01(\x03R\x06planId\x12!\n" +
 	"\finventory_id\x18\x02 \x01(\x03R\vinventoryId\x12#\n" +
@@ -3057,27 +2975,22 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\x18ListAutoLockPlansRequest\x12\x14\n" +
 	"\x05limit\x18\x01 \x01(\x05R\x05limit\"J\n" +
 	"\x16ListAutoLockPlansReply\x120\n" +
-	"\x05plans\x18\x01 \x03(\v2\x1a.inventory.v1.AutoLockPlanR\x05plans\"\x89\x01\n" +
+	"\x05plans\x18\x01 \x03(\v2\x1a.inventory.v1.AutoLockPlanR\x05plans\"\x83\x01\n" +
 	"\x10AddInventoryItem\x12\x1b\n" +
 	"\ttenant_id\x18\x01 \x01(\x03R\btenantId\x12\x15\n" +
 	"\x06sku_id\x18\x02 \x01(\x03R\x05skuId\x12!\n" +
 	"\fwarehouse_id\x18\x03 \x01(\x03R\vwarehouseId\x12\x0e\n" +
-	"\x02sq\x18\x04 \x01(\x03R\x02sq\x12\x0e\n" +
-	"\x02wq\x18\x05 \x01(\x03R\x02wq\"\x8c\x01\n" +
+	"\x02sq\x18\x04 \x01(\x03R\x02sqJ\x04\b\x05\x10\x06R\x02wq\"\x86\x01\n" +
 	"\x13AddInventoryRequest\x12\x1b\n" +
 	"\ttenant_id\x18\x01 \x01(\x03R\btenantId\x12\x15\n" +
 	"\x06sku_id\x18\x02 \x01(\x03R\x05skuId\x12!\n" +
 	"\fwarehouse_id\x18\x03 \x01(\x03R\vwarehouseId\x12\x0e\n" +
-	"\x02sq\x18\x04 \x01(\x03R\x02sq\x12\x0e\n" +
-	"\x02wq\x18\x05 \x01(\x03R\x02wq\"\xaa\x01\n" +
+	"\x02sq\x18\x04 \x01(\x03R\x02sqJ\x04\b\x05\x10\x06R\x02wq\"\x98\x01\n" +
 	"\x11AddInventoryReply\x12!\n" +
 	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\x12\x18\n" +
 	"\acreated\x18\x02 \x01(\bR\acreated\x12\x0e\n" +
-	"\x02sq\x18\x03 \x01(\x03R\x02sq\x12\x0e\n" +
-	"\x02wq\x18\x04 \x01(\x03R\x02wq\x12\x0e\n" +
-	"\x02oq\x18\x05 \x01(\x03R\x02oq\x12\x0e\n" +
-	"\x02lq\x18\x06 \x01(\x03R\x02lq\x12\x18\n" +
-	"\aversion\x18\a \x01(\x03R\aversion\"P\n" +
+	"\x02sq\x18\x03 \x01(\x03R\x02sq\x12\x18\n" +
+	"\aversion\x18\a \x01(\x03R\aversionJ\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\x06\x10\aR\x02wqR\x02oqR\x02lq\"P\n" +
 	"\x18BatchAddInventoryRequest\x124\n" +
 	"\x05items\x18\x01 \x03(\v2\x1e.inventory.v1.AddInventoryItemR\x05items\"d\n" +
 	"\x0fBatchAddOutcome\x12!\n" +
@@ -3093,25 +3006,20 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\x16BatchGetInventoryReply\x128\n" +
 	"\vinventories\x18\x01 \x03(\v2\x16.inventory.v1.GetReplyR\vinventories\x12\x1f\n" +
 	"\vmissing_ids\x18\x02 \x03(\x03R\n" +
-	"missingIds\"\xdb\x01\n" +
+	"missingIds\"\xf7\x01\n" +
 	"\x16AdjustInventoryRequest\x12!\n" +
 	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\x12\x1a\n" +
 	"\boperator\x18\x02 \x01(\tR\boperator\x12\x16\n" +
-	"\x06reason\x18\x03 \x01(\tR\x06reason\x12\x19\n" +
-	"\bsq_delta\x18\x04 \x01(\x03R\asqDelta\x12\x19\n" +
-	"\bwq_delta\x18\x05 \x01(\x03R\awqDelta\x12\x19\n" +
-	"\boq_delta\x18\x06 \x01(\x03R\aoqDelta\x12\x19\n" +
-	"\blq_delta\x18\a \x01(\x03R\alqDelta\"\xe5\x01\n" +
+	"\x06reason\x18\x03 \x01(\tR\x06reason\x12\x1b\n" +
+	"\ttarget_sq\x18\b \x01(\x03R\btargetSq\x12)\n" +
+	"\x10expected_version\x18\t \x01(\x03R\x0fexpectedVersionJ\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\x06\x10\aJ\x04\b\a\x10\bR\bsq_deltaR\bwq_deltaR\boq_deltaR\blq_delta\"\xcc\x01\n" +
 	"\x14AdjustInventoryReply\x12!\n" +
 	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\x12\x0e\n" +
-	"\x02sq\x18\x02 \x01(\x03R\x02sq\x12\x0e\n" +
-	"\x02wq\x18\x03 \x01(\x03R\x02wq\x12\x0e\n" +
-	"\x02oq\x18\x04 \x01(\x03R\x02oq\x12\x0e\n" +
-	"\x02lq\x18\x05 \x01(\x03R\x02lq\x12\x19\n" +
-	"\bsq_delta\x18\x06 \x01(\x03R\asqDelta\x12\x19\n" +
-	"\bwq_delta\x18\a \x01(\x03R\awqDelta\x12\x19\n" +
-	"\boq_delta\x18\b \x01(\x03R\aoqDelta\x12\x19\n" +
-	"\blq_delta\x18\t \x01(\x03R\alqDelta\":\n" +
+	"\x02sq\x18\x02 \x01(\x03R\x02sq\x12\x19\n" +
+	"\bsq_delta\x18\x06 \x01(\x03R\asqDelta\x12\x18\n" +
+	"\aversion\x18\n" +
+	" \x01(\x03R\aversionJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\a\x10\bJ\x04\b\b\x10\tJ\x04\b\t\x10\n" +
+	"R\x02wqR\x02oqR\x02lqR\bwq_deltaR\boq_deltaR\blq_delta\":\n" +
 	"\x15MergeInventoryRequest\x12!\n" +
 	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\"^\n" +
 	"\fMergeOutcome\x12\"\n" +

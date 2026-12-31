@@ -75,6 +75,11 @@ enum ErrorReason {
   // 504 在 kratos 里映射到 gRPC DeadlineExceeded。和 INTERNAL 的区别是"重试安全"：
   // 这类失败发生在等待阶段，写盘结果由幂等键收敛，不是一个不知道坏在哪的内部错误。
   ERROR_REASON_TIMEOUT = 1015 [(errors.code) = 504];
+
+  // 版本号已过期（expected_version 与当前 version 不一致） | 重新读一次库存再决定改什么，不要盲目重试 | AdjustInventory
+  // 与 LOCK_BUSY 的区别：LOCK_BUSY 是"等会儿再来"，这里是"你看到的数据过期了"。
+  // 盲目重试会把别人刚做的修改覆盖掉，所以必须让调用方先重新读。
+  ERROR_REASON_STALE_VERSION = 1016 [(errors.code) = 409];
 }
 
 // Error 是所有失败响应的响应体（HTTP 与 gRPC 的 ErrorInfo 对应同一份内容）。

@@ -14,8 +14,8 @@
 | 难点 | 直白地说 | 本服务的做法 |
 | --- | --- | --- |
 | **热点行争抢** | 一个大促 SKU 的 `UPDATE inventory SET ...` 会被上万请求排队，行锁把 DB 打满 | 把一份库存切成 N 个桶放 Redis，请求按桶分散，Lua 脚本内原子扣减，DB 只做最终记账 |
-| **同步链路要快、记账不能丢** | 扣减必须毫秒级返回，但每笔都同步写库又太贵 | **同步扣减 + 异步合并落账**：`wq` 只增不减地记"已扣"，明细攒批写入 |
-| **出问题要能自证清白** | 高峰期说不清"到底扣了多少、有没有多扣" | 拆解 `sq / wq / oq / lq` 四个口径 + 收尾对账，随时可证明"库存 = 总可售 − 已扣" |
+| **同步链路要快、记账不能丢** | 扣减必须毫秒级返回，但每笔都同步写库又太贵 | **同步扣减 + 异步合并落账**：桶路径先减桶余、明细攒批写入，结账时再动 DB 里的账 |
+| **出问题要能自证清白** | 高峰期说不清"到底扣了多少、有没有多扣" | 内部拆 `sq / wq / oq / lq` 四个记账量做对账，**对外只暴露一个 `sq`**，随时可证明"账实一致" |
 
 一句话总结取向：**把"扣减"做成 Redis 里的一次原子操作，把"记账"推进异步批量，把"对不对"做成随时能查的不变量。**
 
@@ -51,13 +51,30 @@ inventory:{id}:closed_buckets  → set（已关闭、不再接收新扣减的桶
 扣减成功只做两件事：Redis 减 `lq`、把明细推进队列，毫秒级返回。
 记账由后台 worker 攒批写 PostgreSQL（`batch_size` / `batch_window` 控制）。
 
-关键约束：**扣减只增加 `wq`（已扣总量），不动 `sq`（总可售）**。
-`sq` 是稳定基准、`wq` 单调递增，于是 `sq - wq` 恒等于"账面可售"，
-再与各桶 `lq` 之和互为校验——对账因此是一次减法，而不是一次全表扫描。
+记账发生在两处，语义不同，必须分清：
+
+- **桶路径（同步）**：只减 Redis 里的桶余量 + 把明细推进队列，**完全不碰 DB**。此时 `sq` 还没变，
+  所以"对外可售"会**短暂偏大**，偏大的量恰好等于"已扣但还没合并入账"的那部分。
+- **结账（异步）**：明细合并时一条语句做 `sq -= x, lq -= x, wq += x`。
+  也就是说 **`wq` 是"已经从 `sq` 扣掉、并且已经入账"的量**，不是"待扣的量"。
+
+于是三个量的关系是：
+
+```
+sq  ── 剩余可售（唯一对外口径）
+wq  ── 已结账的扣减（已从 sq 扣掉，单调增）
+oq  ── 已确认（从 wq 转来，不再回滚）
+lq  ── 已划拨给锁单、还没结账的额度（lq ⊂ sq）
+守恒式：sq + wq + oq = T（建库存时的总量），且 lq 始终不超过 sq
+```
+
+对账因此是几次减法而不是全表扫描：`Σ 桶余 + (sq - lq)` 就是精确可售，
+`wq` 的增量应当等于这段时间成功扣减的笔数。
 
 ### 3.3 锁单：把额度"预约"给一批请求
 
-`Lock` 把总库存的一部分划给某个锁单（`lock_order`）：`sq` 减、`lq` 加，之后这批请求只打桶。
+`Lock` 把总库存的一部分划给某个锁单（`lock_order`）：只做 `lq += qty`（条件 `sq - lq >= qty`），
+**`sq` 不动** —— 划拨的语义是"这批额度已被锁单预定，别处不能再卖"，不是"库存被消耗"。之后这批请求只打桶。
 `Handoff` / `Recycle` 负责把锁单余量交回总池或回收。
 
 关键细节是**静默期（quiet_period）**：桶关闭后要等一段静默期才允许交接，
@@ -67,7 +84,7 @@ inventory:{id}:closed_buckets  → set（已关闭、不再接收新扣减的桶
 
 错误码集中在 `api/inventory/v1/errors.proto` 的 enum，HTTP 语义码用 `(errors.code)` 注解声明，Go 侧运行时从描述符读：
 
-`INSUFFICIENT_STOCK` · `BUCKET_CLOSED` · `DUPLICATE_CONFLICT` · `OUTCOME_UNKNOWN` · `LOCK_NOT_READY` · `LOCK_BUSY` · `REQUEST_NO_MISSING` · `REQUEST_NO_INVALID` · `RATE_LIMITED` · `STATE_CONFLICT` · `NOT_FOUND` · `INVALID_ARGUMENT` · `INTERNAL` · `CLIENT_CLOSED` · `TIMEOUT`
+`INSUFFICIENT_STOCK` · `BUCKET_CLOSED` · `DUPLICATE_CONFLICT` · `OUTCOME_UNKNOWN` · `LOCK_NOT_READY` · `LOCK_BUSY` · `REQUEST_NO_MISSING` · `REQUEST_NO_INVALID` · `RATE_LIMITED` · `STATE_CONFLICT` · `STALE_VERSION` · `NOT_FOUND` · `INVALID_ARGUMENT` · `INTERNAL` · `CLIENT_CLOSED` · `TIMEOUT`
 
 于是三件事同时成立：调用方按 reason 分支处理、文档（`docs/errors.md` + openapi）自动同步、日志与指标共用同一个 reason 维度。
 
@@ -104,7 +121,7 @@ HTTP 下它就是响应体的 `metadata` 字段；gRPC 下是 `google.rpc.ErrorI
 | `RebuildBuckets` | `POST /api/v1/inventory/lock/{lock_order_id}/buckets/rebuild` | 重建桶 |
 | `ReconcileInventory` / `ReconcileLockOrder` | `POST /api/v1/inventory/{inventory_id}/reconcile`、`/inventory/lock/{lock_order_id}/reconcile` | 对账 |
 | `MergeInventory` / `RecycleInventory` | `POST /api/v1/inventory/{inventory_id}/merge`、`/recycle` | 合并、回收 |
-| `AdjustInventory` | `POST /api/v1/inventory/adjust` | 运营调整 |
+| `AdjustInventory` | `POST /api/v1/inventory/adjust` | 运营调整：收绝对值 `target_sq` + 版本 CAS（`expected_version`，冲突回 409 `STALE_VERSION`） |
 | `CreateAutoLockPlan` / `ListAutoLockPlans` | `POST /api/v1/inventory/plans`、`GET /api/v1/auto-lock-plans` | 自动锁库存计划 |
 
 服务起来后自带可点的 Swagger：`http://127.0.0.1:8000/docs/swagger.html`（规范在 `/docs/openapi.json`，
@@ -163,7 +180,7 @@ make soak CONCURRENCY=100 SOAK_DURATION=30m   # 长稳：自动判定 goroutine/
 
 | 表 | 作用 |
 | --- | --- |
-| `inventory` | 库存主表：`sq`（总可售）、`wq`（已扣）、`oq`（已确认）、`version` |
+| `inventory` | 库存主表：`sq`（剩余可售，唯一对外口径）、`wq`（已结账）、`oq`（已确认）、`lq`（已划拨未结账）、`version`（CAS 用） |
 | `lock_order` | 锁单：划给某个业务批次的额度与状态 |
 | `inventory_bucket` | 桶元数据：每桶大小、状态（打开 / 关闭 / 已回收） |
 | `inventory_deduction` | 扣减单头（合并批次） |
@@ -173,9 +190,10 @@ make soak CONCURRENCY=100 SOAK_DURATION=30m   # 长稳：自动判定 goroutine/
 
 不变量（任何时刻成立，对账接口就是在验证它们）：
 
-1. `sq - wq` = 账面可售，且 `wq` 只增不减
-2. `Σ 桶 lq` + 未划拨额度 = `sq - wq`
-3. 同一 `x-request-no` 只能成功一次（重复由 `DUPLICATE_CONFLICT` 兜底）
+1. `sq + wq + oq = T`（建库存总量），`Settle` / `Confirm` / `Rollback` 都不改变这个和
+2. `lq <= sq`：划拨出去的额度永远小于等于剩余可售
+3. DB 路径可卖 = `sq - lq`；精确可售 = `Σ 桶余 + (sq - lq)`
+4. 同一 `x-request-no` 只能成功一次（重复由 `DUPLICATE_CONFLICT` 兜底）
 
 ## 7. 快速开始
 
@@ -255,7 +273,9 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
 - **不引入 grpc-gateway**：kratos 自带 protojson HTTP 编解码，少一层转换。
 - **单机验证口径**：服务、PG、Redis、压测工具同机，容量数字偏保守；未做多机、跨 AZ 验证。
 - **观测栈边界**：未含 cAdvisor / node_exporter，宿主与容器资源指标不在看板内；Promtail 可由 Grafana Alloy 接替。
-- **`sq` 不动是刻意的**：扣减只写 `wq`，`sq` 保持稳定基准，让对账退化成一次减法。
+- **对外只暴露一个数量 `sq`**：`wq / oq / lq` 是内部记账结构，商户接口一个都不吐，`AdjustInventory` 也只收绝对值。
+  让调用方拿四个数自己去拼"还剩多少"，等于把记账结构变成对外契约——一旦内部换算法就是全量破坏性变更。
+  `DeductReply.remaining` 是这条规则的例外且被显式标注为"全球口径、不要用于准入判定"。见 [ADR-0006](docs/adr/0006-single-external-quantity.md)。
 - **批量接口用 SAVEPOINT 而不是"整批一事务 + 靠参数校验兜底"**：PG 里任意一条语句报错都会把事务标成 aborted，后面每条都只回 "current transaction is aborted"。不包 savepoint 的"逐条给结论"只在参数校验失败时成立，一个真实的 SQL 错误（唯一约束、锁超时、statement_timeout）会把整批连坐。代价是每条多两次往返（savepoint / release），而建库存是低频运维动作。
 - **accesslog 用 defer 记录**：顺序执行版本在 handler panic 时走不到日志 —— 外层 recovery 会给调用方 500、指标也有这次请求，日志却一行没有。panic 时打 `code=500 reason=PANIC` 再把 panic 上抛，错误转换与栈打印仍归 recovery。
 - **`docs/openapi.json` 是生成物，不是手写文档**：早期版本手写它、再写一个反向校验脚本守着，结论是"手写就一定会漂"——校验器上线第一次跑就抓出 9 个字段过时、一个 query 参数漏写。现在改由 `protoc-gen-openapiv2` 从 `inventory.proto` 生成，接口语义写在 rpc 上方注释里，错误响应与 `x-request-no` 契约写在 `openapiv2_operation` 注解里，`make openapi-check` 用"重新生成 + diff"守住生成物已提交。迁移代价是格式从 OpenAPI 3.0 回到 Swagger 2.0（生成器只出 2.0，Swagger UI / Postman / Apifox 都吃），换来的是**描述文字也进了契约**：改接口忘了改文档这件事已经不可能发生，因为它就是同一份文件。

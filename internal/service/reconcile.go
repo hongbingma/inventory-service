@@ -60,6 +60,9 @@ func (s *Service) ReconcileInventory(ctx context.Context, in *v1.ReconcileInvent
 		ExpectedLq:  rep.Expected,
 		Sq:          rep.LockQuantity,
 		Findings:    toProtoFindings(rep.Findings),
+		Wq:          rep.Inv.Wq,
+		Oq:          rep.Inv.Oq,
+		DbSellable:  rep.Inv.Sellable(),
 	}, nil
 }
 

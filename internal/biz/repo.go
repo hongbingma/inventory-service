@@ -40,8 +40,8 @@ type InventoryRepo interface {
 	// ListByIDs 批量读，第二个返回值是缺失的 id 列表。
 	ListInventoryByIDs(ctx context.Context, ids []int64) ([]Inventory, []int64, error)
 	LockInventoryForUpdate(ctx context.Context, inventoryID int64) (Inventory, error)
-	// AddDeltas 只做算术；"调整后是否为负 / lq<=sq"这类不变量由 biz 判断。
-	AddInventoryDeltas(ctx context.Context, inventoryID int64, d InventoryDelta) (Inventory, error)
+	// SetSq 把 sq 设成绝对值。"不能小于 lq"与版本 CAS 由 biz 在行锁内判断。
+	SetSq(ctx context.Context, inventoryID, targetSq int64) (Inventory, error)
 	// DeductToWQ：sq -> wq，条件 sq-lq >= qty。0 行时返回 ErrInsufficientStock 或 ErrNotFound。
 	// 返回扣减后的 (sq, lq)。
 	DeductToWQ(ctx context.Context, inventoryID, quantity int64) (sq, lq int64, err error)
@@ -56,7 +56,7 @@ type InventoryRepo interface {
 	// Credit 读当前 lq。
 	InventoryCredit(ctx context.Context, inventoryID int64) (int64, error)
 	// InsertAdjustAudit 写一条审计（只增不改，对账发现差异时按这里追责）。
-	InsertAdjustAudit(ctx context.Context, cmd AdjustCmd, before, after Inventory) error
+	InsertAdjustAudit(ctx context.Context, a AdjustAudit) error
 }
 
 // DeductionRepo 是单据与明细的原子操作。

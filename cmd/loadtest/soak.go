@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	v1 "github.com/hongbingma/inventory-service/api/inventory/v1"
 	"github.com/spf13/cobra"
 )
 
@@ -139,6 +140,17 @@ func runSoak(cf *commonFlags, o soakOpts) error {
 	runCtx, cancel := context.WithTimeout(ctx, o.duration)
 	defer cancel()
 
+	// 基线在预热之后取：预热也走真实扣减，会进 wq。
+	// 取之前先等一轮落账：预热自己的 in-flight 明细还没 flush，否则它们会被算进本轮增量。
+	if cf.settleWait > 0 {
+		time.Sleep(cf.settleWait)
+	}
+	base, berr := c.ReconcileInventory(ctx, invID)
+	if berr != nil {
+		base = &v1.ReconcileInventoryReply{}
+		fmt.Fprintf(os.Stderr, "读基线对账失败（按 0 计）: %v\n", berr)
+	}
+
 	live := &liveCounters{}
 	start := time.Now()
 
@@ -207,8 +219,13 @@ func runSoak(cf *commonFlags, o soakOpts) error {
 			fmt.Printf("采样已写入 %s\n", cf.csv)
 		}
 	}
-	if final, ferr := c.Get(ctx, invID); ferr == nil {
-		printReconcile(os.Stdout, res, final, cf.qty)
+	if cf.settleWait > 0 {
+		time.Sleep(cf.settleWait)
+	}
+	if rep, rerr := c.ReconcileInventory(ctx, invID); rerr == nil {
+		printReconcile(os.Stdout, res, base, rep, cf.qty)
+	} else {
+		fmt.Fprintf(os.Stderr, "读库存对账失败: %v\n", rerr)
 	}
 
 	if res.total > 0 {

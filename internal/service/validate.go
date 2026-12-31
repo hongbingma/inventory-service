@@ -20,8 +20,10 @@ const (
 	maxBatchSize     = 200
 	maxBatchGetIDs   = 200
 	maxBatchGetCount = 200
-	// 单次调整的绝对值上限：再大就不是"修账"而是"改业务"了，必须走人工流程
-	maxAdjustDelta = 1_000_000_000
+	// 调整库存时的目标值上限：再大就不是"修账"而是"改业务"了，必须走人工流程。
+	maxInventorySq = 1_000_000_000
+	// 版本号只用来做 CAS，超过这个值一定是传错了。
+	maxVersion = 1 << 40
 )
 
 func requireID(v int64, field string) error {

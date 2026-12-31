@@ -17,13 +17,13 @@ func TestAttrsMasksSensitiveFields(t *testing.T) {
 		InventoryId: 7,
 		Operator:    "alice",
 		Reason:      "盘盈",
-		SqDelta:     10,
+		TargetSq:    110,
 	}
 	s := reqsnap.New("http", "/inventory.v1.Inventory/Adjust", msg)
 	s.Meta = map[string]string{"x-request-no": "adj-1"}
 
 	got := renderJSON(t, s)
-	if !strings.Contains(got, `"sq_delta":"10"`) {
+	if !strings.Contains(got, `"target_sq":"110"`) {
 		t.Fatalf("proto 字段名应为 proto name: %s", got)
 	}
 	// 非敏感业务字段必须保留，否则查问题时看不到任何有用信息。
@@ -54,7 +54,7 @@ func TestAttrsMasksSensitiveFields(t *testing.T) {
 func TestAttrsTruncatesHugeRequest(t *testing.T) {
 	items := make([]*v1.AddInventoryItem, 0, 300)
 	for i := 0; i < 300; i++ {
-		items = append(items, &v1.AddInventoryItem{SkuId: int64(i), Sq: 10, Wq: 1})
+		items = append(items, &v1.AddInventoryItem{SkuId: int64(i), Sq: 10})
 	}
 	s := reqsnap.New("grpc", "/inventory.v1.Inventory/BatchAdd", &v1.BatchAddInventoryRequest{Items: items})
 

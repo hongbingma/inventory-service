@@ -6,6 +6,7 @@ import (
 	"os"
 	"time"
 
+	v1 "github.com/hongbingma/inventory-service/api/inventory/v1"
 	"github.com/spf13/cobra"
 )
 
@@ -95,6 +96,18 @@ func runLoad(cf *commonFlags, conc int, duration time.Duration, total int, qps f
 		fmt.Printf("开始: 并发 %d, 时长 %s, %s\n", conc, duration, phase)
 	}
 
+	// 基线要在预热之后取：预热也走真实扣减，会进 wq。
+	// 取之前先等一轮落账：预热自己的 in-flight 明细还没 flush，否则它们会被算进本轮增量。
+	// 注意顺序：这个 sleep 必须在"开窗口"之前，否则窗口的 deadline 会被这段等待吃掉。
+	if cf.settleWait > 0 {
+		time.Sleep(cf.settleWait)
+	}
+	base, berr := c.ReconcileInventory(ctx, invID)
+	if berr != nil {
+		base = &v1.ReconcileInventoryReply{}
+		fmt.Fprintf(os.Stderr, "读基线对账失败（按 0 计）: %v\n", berr)
+	}
+
 	var runCtx context.Context
 	var cancel context.CancelFunc
 	if total > 0 {
@@ -127,10 +140,15 @@ func runLoad(cf *commonFlags, conc int, duration time.Duration, total int, qps f
 			fmt.Printf("时序已写入 %s\n", cf.csv)
 		}
 	}
-	if final, ferr := c.Get(ctx, invID); ferr == nil {
-		printReconcile(os.Stdout, res, final, cf.qty)
+	// 等一会儿再对账：服务端的批量 flush 与 settle 是异步的，
+	// 立刻读会把"还在途"的明细当成"没记账"。
+	if cf.settleWait > 0 {
+		time.Sleep(cf.settleWait)
+	}
+	if rep, rerr := c.ReconcileInventory(ctx, invID); rerr == nil {
+		printReconcile(os.Stdout, res, base, rep, cf.qty)
 	} else {
-		fmt.Fprintf(os.Stderr, "读库存对账失败: %v\n", ferr)
+		fmt.Fprintf(os.Stderr, "读库存对账失败: %v\n", rerr)
 	}
 
 	if res.total > 0 {

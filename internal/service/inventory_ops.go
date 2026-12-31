@@ -23,20 +23,17 @@ func (s *Service) AddInventory(ctx context.Context, in *v1.AddInventoryRequest) 
 	if err := requireNonNegative(in.Sq, "sq"); err != nil {
 		return nil, mapError(err)
 	}
-	if err := requireNonNegative(in.Wq, "wq"); err != nil {
-		return nil, mapError(err)
-	}
 
 	inv, created, err := s.uc.AddInventory(ctx, biz.NewInventory{
 		TenantID: in.TenantId, SKUID: in.SkuId, WarehouseID: in.WarehouseId,
-		Sq: in.Sq, Wq: in.Wq,
+		Sq: in.Sq,
 	})
 	if err != nil {
 		return nil, mapError(err)
 	}
 	return &v1.AddInventoryReply{
 		InventoryId: inv.ID, Created: created,
-		Sq: inv.Sq, Wq: inv.Wq, Oq: inv.Oq, Lq: inv.Lq, Version: inv.Version,
+		Sq: inv.Sq, Version: inv.Version,
 	}, nil
 }
 
@@ -50,13 +47,13 @@ func (s *Service) BatchAddInventory(ctx context.Context, in *v1.BatchAddInventor
 		if it == nil {
 			continue
 		}
-		if it.TenantId <= 0 || it.SkuId <= 0 || it.WarehouseId <= 0 || it.Sq < 0 || it.Wq < 0 {
+		if it.TenantId <= 0 || it.SkuId <= 0 || it.WarehouseId <= 0 || it.Sq < 0 {
 			continue // 逐条判无效，不整批拒绝
 		}
 		valid[i] = true
 		ins = append(ins, biz.NewInventory{
 			TenantID: it.TenantId, SKUID: it.SkuId, WarehouseID: it.WarehouseId,
-			Sq: it.Sq, Wq: it.Wq,
+			Sq: it.Sq,
 		})
 	}
 	if len(ins) == 0 {
@@ -72,7 +69,7 @@ func (s *Service) BatchAddInventory(ctx context.Context, in *v1.BatchAddInventor
 	for i := range in.Items {
 		if !valid[i] {
 			reply.Outcomes = append(reply.Outcomes, &v1.BatchAddOutcome{
-				Error: "INVALID_ARGUMENT: tenant_id/sku_id/warehouse_id 必须 >0，sq/wq 必须 >=0",
+				Error: "INVALID_ARGUMENT: tenant_id/sku_id/warehouse_id 必须 >0，sq 必须 >=0",
 			})
 			continue
 		}
@@ -126,28 +123,29 @@ func (s *Service) AdjustInventory(ctx context.Context, in *v1.AdjustInventoryReq
 	if err := requireText(in.Reason, "reason", maxReasonLen); err != nil {
 		return nil, mapError(err)
 	}
-	for _, d := range []int64{in.SqDelta, in.WqDelta, in.OqDelta, in.LqDelta} {
-		if err := requireRange(d, -maxAdjustDelta, maxAdjustDelta, "delta"); err != nil {
-			return nil, mapError(err)
-		}
+	// 绝对值语义：只校验"非负 + 在合理上限内"，不做任何 delta 解释。
+	if err := requireRange(in.TargetSq, 0, maxInventorySq, "target_sq"); err != nil {
+		return nil, mapError(err)
+	}
+	if err := requireRange(in.ExpectedVersion, 0, maxVersion, "expected_version"); err != nil {
+		return nil, mapError(err)
 	}
 
 	res, err := s.uc.AdjustInventory(ctx, biz.AdjustCmd{
-		InventoryID: in.InventoryId,
-		Operator:    in.Operator,
-		Reason:      in.Reason,
-		SqDelta:     in.SqDelta,
-		WqDelta:     in.WqDelta,
-		OqDelta:     in.OqDelta,
-		LqDelta:     in.LqDelta,
+		InventoryID:     in.InventoryId,
+		Operator:        in.Operator,
+		Reason:          in.Reason,
+		TargetSq:        in.TargetSq,
+		ExpectedVersion: in.ExpectedVersion,
 	})
 	if err != nil {
 		return nil, mapError(err)
 	}
 	return &v1.AdjustInventoryReply{
 		InventoryId: res.InventoryID,
-		Sq:          res.After.Sq, Wq: res.After.Wq, Oq: res.After.Oq, Lq: res.After.Lq,
-		SqDelta: in.SqDelta, WqDelta: in.WqDelta, OqDelta: in.OqDelta, LqDelta: in.LqDelta,
+		Sq:          res.After.Sq,
+		SqDelta:     res.After.Sq - res.Before.Sq,
+		Version:     res.After.Version,
 	}, nil
 }
 

@@ -63,6 +63,10 @@ func mapError(err error) error {
 		return errs.New(v1.ErrorReason_ERROR_REASON_NOT_FOUND)
 	case errors.Is(err, biz.ErrInvalidState):
 		return errs.New(v1.ErrorReason_ERROR_REASON_STATE_CONFLICT)
+	case errors.Is(err, biz.ErrStaleVersion):
+		// 409 而不是 400：请求本身是合法的，只是基于一个过期视图做的决定。
+		// 正确动作是"重新读一次再改"，不是"改参数重发"。
+		return errs.New(v1.ErrorReason_ERROR_REASON_STALE_VERSION)
 	case errors.Is(err, biz.ErrLockNotReady):
 		// 不是失败，是"还不到时候"：调用方按 retry_after 退避后重试即可。
 		var nr *biz.NotReadyError

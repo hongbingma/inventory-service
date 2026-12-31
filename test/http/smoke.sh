@@ -69,7 +69,15 @@ has "created=false（已存在返回旧行）" "$(body_of "$r")" '"created":fals
 
 echo "== 4. 查询 / 批量查询（缺失 id 要单列）"
 r=$(http GET "/api/v1/inventory/$IID"); eq "get=200" "$(status_of "$r")" 200
-has "db_sellable=100" "$(body_of "$r")" '"db_sellable":"100'
+has "sq=100" "$(body_of "$r")" '"sq":"100'
+# 商户面只暴露一个数量：wq/oq/lq/db_sellable 都是内部记账量，出现在响应里就是契约泄漏。
+for leak in wq oq lq db_sellable; do
+	if body_of "$r" | grep -q "\"$leak\""; then
+		bad "Get 响应泄漏内部字段 $leak" "$(body_of "$r")"
+	else
+		ok "Get 不含内部字段 $leak"
+	fi
+done
 r=$(http POST /api/v1/inventory/batch-get "{\"inventoryIds\":[$IID,999999999]}")
 eq "batch-get=200" "$(status_of "$r")" 200
 has "命中 1 条" "$(body_of "$r")" "\"inventory_id\":\"$IID\""
@@ -80,9 +88,10 @@ r=$(http POST /api/v1/inventory/lock "{\"inventoryId\":$IID,\"lockQuantity\":20,
 eq "lock=200" "$(status_of "$r")" 200
 LID=$(body_of "$r" | sed -n 's/.*"lock_order_id":"\([0-9]*\)".*/\1/p')
 [ -n "$LID" ] && ok "拿到 lock_order_id=$LID" || bad "未拿到 lock_order_id" "$(body_of "$r")"
-r=$(http GET "/api/v1/inventory/$IID")
-has "lq=20" "$(body_of "$r")" '"lq":"20'
-has "可售变 80" "$(body_of "$r")" '"db_sellable":"80'
+r=$(http POST "/api/v1/inventory/$IID/reconcile" '{}')
+eq "reconcile=200（运维面才看四个量）" "$(status_of "$r")" 200
+has "lq=20（已划拨给桶）" "$(body_of "$r")" '"lq":"20'
+has "可售变 80（sq-lq）" "$(body_of "$r")" '"db_sellable":"80'
 
 echo "== 6. 扣减 -> 确认 -> 回滚（同一幂等键不可重复确认）"
 r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$SKU,\"warehouseId\":1,\"quantity\":5,\"orderNo\":\"SO-$RUN\"}" -H "x-request-no: ded-$RUN")
@@ -120,10 +129,18 @@ r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$SKU,\"ware
 eq "超量 -> 412" "$(status_of "$r")" 412
 has "INSUFFICIENT_STOCK" "$(body_of "$r")" INSUFFICIENT_STOCK
 
-echo "== 8. 运营三件套：adjust / merge / recycle"
-r=$(http POST /api/v1/inventory/adjust "{\"inventoryId\":$IID,\"operator\":\"smoke\",\"reason\":\"盘盈\",\"sqDelta\":10}" -H "x-request-no: adj-$RUN")
+echo "== 8. 运营三件套：adjust（绝对值 + 版本 CAS）/ merge / recycle"
+r=$(http GET "/api/v1/inventory/$IID")
+VER=$(body_of "$r" | sed -n 's/.*"version":"\([0-9]*\)".*/\1/p')
+[ -n "$VER" ] && ok "拿到 version=$VER" || bad "未拿到 version" "$(body_of "$r")"
+# 版本对不上必须 409：盲目覆盖会抹掉别人刚做的修改。
+r=$(http POST /api/v1/inventory/adjust "{\"inventoryId\":$IID,\"operator\":\"smoke\",\"reason\":\"盘盈\",\"targetSq\":110,\"expectedVersion\":$((VER+999))}" -H "x-request-no: adj-$RUN-stale")
+eq "版本过期 -> 409" "$(status_of "$r")" 409
+has "STALE_VERSION" "$(body_of "$r")" STALE_VERSION
+r=$(http POST /api/v1/inventory/adjust "{\"inventoryId\":$IID,\"operator\":\"smoke\",\"reason\":\"盘盈\",\"targetSq\":110,\"expectedVersion\":$VER}" -H "x-request-no: adj-$RUN")
 eq "adjust=200" "$(status_of "$r")" 200
 has "sq 变 110" "$(body_of "$r")" '"sq":"110"'
+has "sq_delta=10（服务端算差值）" "$(body_of "$r")" '"sq_delta":"10"'
 r=$(http POST "/api/v1/inventory/$IID/merge" '{}')
 eq "merge=200" "$(status_of "$r")" 200
 has "有 lock_orders 字段" "$(body_of "$r")" lock_orders

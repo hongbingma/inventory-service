@@ -98,6 +98,7 @@ func (u *Usecase) ReconcileInventory(ctx context.Context, inventoryID int64) (Re
 	rep := ReconcileReport{
 		Scope: "inventory", ID: inventoryID, OK: true, LockQuantity: inv.Sq,
 		SettledQuantity: expected, Expected: expected, Actual: inv.Lq, CheckedAt: time.Now(),
+		Inv: inv,
 	}
 	if inv.Lq != expected {
 		rep.OK = false

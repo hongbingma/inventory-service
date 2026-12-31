@@ -42,6 +42,7 @@ var messages = map[v1.ErrorReason]string{
 	v1.ErrorReason_ERROR_REASON_INTERNAL:           "内部错误",
 	v1.ErrorReason_ERROR_REASON_CLIENT_CLOSED:      "调用方已关闭请求",
 	v1.ErrorReason_ERROR_REASON_TIMEOUT:            "请求超出预算，请用同一 x-request-no 重试",
+	v1.ErrorReason_ERROR_REASON_STALE_VERSION:      "版本号已过期，请重新读取后再调整",
 }
 
 var (

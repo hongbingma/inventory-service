@@ -69,12 +69,12 @@ func (d *Data) ListInventoryByIDs(ctx context.Context, ids []int64) ([]biz.Inven
 // 两步都是幂等的，所以它不需要事务（不强求 Created 与读之间的一致性 ——
 // 无论哪一步命中，返回的都是那一行的事实）。
 func (d *Data) CreateInventory(ctx context.Context, in biz.NewInventory) (biz.Inventory, bool, error) {
-	if in.TenantID <= 0 || in.SKUID <= 0 || in.WarehouseID <= 0 || in.Sq < 0 || in.Wq < 0 {
-		return biz.Inventory{}, false, biz.Invalid("inventory", "租户/SKU/仓必须为正，sq/wq 不能为负")
+	if in.TenantID <= 0 || in.SKUID <= 0 || in.WarehouseID <= 0 || in.Sq < 0 {
+		return biz.Inventory{}, false, biz.Invalid("inventory", "租户/SKU/仓必须为正，sq 不能为负")
 	}
 	row, err := d.queries(ctx).CreateInventory(ctx, db.CreateInventoryParams{
 		TenantID: in.TenantID, SkuID: in.SKUID, WarehouseID: in.WarehouseID,
-		Sq: in.Sq, Wq: in.Wq,
+		Sq: in.Sq,
 	})
 	if err == nil {
 		return biz.Inventory{ID: row.InventoryID, Sq: row.Sq, Wq: row.Wq, Oq: row.Oq,
@@ -112,13 +112,14 @@ func (d *Data) LockInventoryForUpdate(ctx context.Context, inventoryID int64) (b
 		Lq: row.Lq, Version: row.Version}, nil
 }
 
-func (d *Data) AddInventoryDeltas(ctx context.Context, inventoryID int64, delta biz.InventoryDelta) (biz.Inventory, error) {
+// SetSq 把 sq 设成绝对值。它不做任何判断 —— "不能小于 lq"与版本 CAS 在 biz 的行锁内
+// 完成，因为那两条都必须在"读到的事实"上判断，不能靠这里一条 UPDATE 的 WHERE 猜。
+func (d *Data) SetSq(ctx context.Context, inventoryID, targetSq int64) (biz.Inventory, error) {
 	if err := mustTx(ctx); err != nil {
 		return biz.Inventory{}, err
 	}
-	row, err := d.queries(ctx).AddInventoryDeltas(ctx, db.AddInventoryDeltasParams{
-		InventoryID: inventoryID, SqDelta: delta.Sq, WqDelta: delta.Wq,
-		OqDelta: delta.Oq, LqDelta: delta.Lq,
+	row, err := d.queries(ctx).SetInventorySq(ctx, db.SetInventorySqParams{
+		InventoryID: inventoryID, TargetSq: targetSq,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return biz.Inventory{}, biz.ErrNotFound
@@ -126,7 +127,8 @@ func (d *Data) AddInventoryDeltas(ctx context.Context, inventoryID int64, delta 
 	if err != nil {
 		return biz.Inventory{}, mapErr(err)
 	}
-	return biz.Inventory{ID: inventoryID, Sq: row.Sq, Wq: row.Wq, Oq: row.Oq, Lq: row.Lq}, nil
+	return biz.Inventory{ID: row.InventoryID, Sq: row.Sq, Wq: row.Wq, Oq: row.Oq,
+		Lq: row.Lq, Version: row.Version}, nil
 }
 
 // DeductToWQ 是条件更新：不足则 0 行，不做"先读后判"（那是 TOCTOU，热点上必然多卖）。
@@ -260,16 +262,16 @@ func (d *Data) judgeNoRows(ctx context.Context, inventoryID int64) error {
 	return biz.ErrInsufficientStock
 }
 
-// InsertAdjustAudit 落审计。它必须和"改四个量"在同一个事务里，
+// InsertAdjustAudit 落审计。它必须和"改 sq"在同一个事务里，
 // 否则会出现"账改了但没有审计"的窗口。
-func (d *Data) InsertAdjustAudit(ctx context.Context, cmd biz.AdjustCmd, before, after biz.Inventory) error {
+func (d *Data) InsertAdjustAudit(ctx context.Context, a biz.AdjustAudit) error {
 	if err := mustTx(ctx); err != nil {
 		return err
 	}
 	return mapErr(d.queries(ctx).InsertAdjustAudit(ctx, db.InsertAdjustAuditParams{
-		InventoryID: cmd.InventoryID, Operator: cmd.Operator, Reason: cmd.Reason,
-		SqDelta: cmd.SqDelta, WqDelta: cmd.WqDelta, OqDelta: cmd.OqDelta, LqDelta: cmd.LqDelta,
-		SqBefore: before.Sq, WqBefore: before.Wq, OqBefore: before.Oq, LqBefore: before.Lq,
-		SqAfter: after.Sq, WqAfter: after.Wq, OqAfter: after.Oq, LqAfter: after.Lq,
+		InventoryID: a.InventoryID, Operator: a.Operator, Reason: a.Reason,
+		SqDelta: a.Delta.Sq, WqDelta: a.Delta.Wq, OqDelta: a.Delta.Oq, LqDelta: a.Delta.Lq,
+		SqBefore: a.Before.Sq, WqBefore: a.Before.Wq, OqBefore: a.Before.Oq, LqBefore: a.Before.Lq,
+		SqAfter: a.After.Sq, WqAfter: a.After.Wq, OqAfter: a.After.Oq, LqAfter: a.After.Lq,
 	}))
 }

@@ -95,15 +95,31 @@ func reportProgress(ctx context.Context, start time.Time, every time.Duration) {
 	}
 }
 
-// printReconcile 把"成功扣减量"和库存字段摆在一起：
+// printReconcile 把"成功扣减量"和库存记账量摆在一起：
 // 扣了没记账、或者记账了没扣，一眼能看出来。
-func printReconcile(w io.Writer, res *result, final *v1.GetReply, qty int64) {
+//
+// 数据来自运维面 ReconcileInventory（商户面 Get 只剩 sq，看不了 wq/oq/lq）。
+// 口径：扣减只加 wq、不动 sq；分桶路径同时减 lq。
+// 判断"扣了没记账"要用**本轮增量**（base → rep），因为备料常常复用同一个库存行，
+// 绝对值里含历史轮次的账。
+func printReconcile(w io.Writer, res *result, base, rep *v1.ReconcileInventoryReply, qty int64) {
 	deducted := int64(res.ok) * qty
+	delta := rep.GetWq() - base.GetWq()
 	fmt.Fprintf(w, "\n== 收尾对账 ==\n")
 	fmt.Fprintf(w, "成功扣减 %d 笔 × %d = %d\n", res.ok, qty, deducted)
-	fmt.Fprintf(w, "库存 sq=%d wq=%d oq=%d lq=%d db_sellable=%d version=%d\n",
-		final.GetSq(), final.GetWq(), final.GetOq(), final.GetLq(), final.GetDbSellable(), final.GetVersion())
-	fmt.Fprintf(w, "口径: 扣减只加 wq、不动 sq；分桶路径同时减 lq。wq 与成功扣减量对得上 = 没有「扣了没记账」。\n")
+	fmt.Fprintf(w, "库存 sq=%d wq=%d oq=%d lq=%d db_sellable=%d\n",
+		rep.GetSq(), rep.GetWq(), rep.GetOq(), rep.GetLq(), rep.GetDbSellable())
+	fmt.Fprintf(w, "口径: 对外可售 = sq；DB 路径可卖 = sq - lq；本轮 wq 增量 = %d（基线 %d）\n",
+		delta, base.GetWq())
+	if delta != deducted {
+		fmt.Fprintf(w, "⚠ 本轮 wq 增量(%d) ≠ 成功扣减(%d)：差 %+d，先查明细是否还在 in-flight\n",
+			delta, deducted, delta-deducted)
+	} else {
+		fmt.Fprintf(w, "✓ 本轮 wq 增量与成功扣减一致 = 没有「扣了没记账」\n")
+	}
+	for _, f := range rep.GetFindings() {
+		fmt.Fprintf(w, "对账发现 %s: %s (expected %d, actual %d)\n", f.GetCode(), f.GetDetail(), f.GetExpected(), f.GetActual())
+	}
 }
 
 // writeLoadCSV 输出每秒时序（load 用）。

@@ -1411,14 +1411,21 @@ message RebuildBucketsReply {
   int64 total_quantity = 3;
 }
 
+// GetReply 是商户能看到的**唯一**库存视图：一个可售数字。
+//
+// 内部还有 wq/oq/lq 三个记账量，它们是实现细节（锁单预锁、已扣未确认、
+// 已确认未发货），不对外暴露 —— 让调用方去组合这四个数，等于把记账结构
+// 变成契约，任何内部调整都会变成破坏性变更。
+//
+// sq 的语义是"剩余可售"：已经扣掉所有已入账的扣减与预锁。存在"Redis 已扣、
+// 明细还没合并结算"的在途时，它会比真实可卖多出最多一个落账窗口（毫秒级），
+// 所以**只能用于展示与展示类判断，不能用于下单准入** —— 准入交给 Deduct
+// 自己判（不足返回 412）。
 message GetReply {
   int64 inventory_id = 1;
   int64 sq = 2;
-  int64 wq = 3;
-  int64 oq = 4;
-  int64 lq = 5;
-  // 真正可卖给普通 DB 路径的量 = sq - lq
-  int64 db_sellable = 6;
+  reserved 3, 4, 5, 6;
+  reserved "wq", "oq", "lq", "db_sellable";
   int64 version = 7;
 }
 
@@ -1450,6 +1457,8 @@ message ReconcileInventoryRequest {
   int64 inventory_id = 1;
 }
 
+// ReconcileInventoryReply 是**运维面**回执：这里才允许出现四个记账量。
+// 商户接口给的是 GetReply（只有一个 sq），对账与压测需要看全量才能判断"账实是否一致"。
 message ReconcileInventoryReply {
   int64 inventory_id = 1;
   bool ok = 2;
@@ -1457,6 +1466,10 @@ message ReconcileInventoryReply {
   int64 expected_lq = 4;
   int64 sq = 5;
   repeated ReconcileFinding findings = 6;
+  int64 wq = 7;
+  int64 oq = 8;
+  // DB 路径可卖 = sq - lq（未划拨给分桶的那部分）
+  int64 db_sellable = 9;
 }
 
 message AutoLockPlan {
@@ -1497,9 +1510,10 @@ message AddInventoryItem {
   int64 tenant_id = 1;
   int64 sku_id = 2;
   int64 warehouse_id = 3;
-  // sq 是含划拨的总可售；wq 是预扣。两者都必须非负。
+  // 建库存时的可售量。建库不允许带"已扣未确认"，wq 从 0 起。
   int64 sq = 4;
-  int64 wq = 5;
+  reserved 5;
+  reserved "wq";
 }
 
 message AddInventoryRequest {
@@ -1507,16 +1521,16 @@ message AddInventoryRequest {
   int64 sku_id = 2;
   int64 warehouse_id = 3;
   int64 sq = 4;
-  int64 wq = 5;
+  reserved 5;
+  reserved "wq";
 }
 
 message AddInventoryReply {
   int64 inventory_id = 1;
   bool created = 2;
   int64 sq = 3;
-  int64 wq = 4;
-  int64 oq = 5;
-  int64 lq = 6;
+  reserved 4, 5, 6;
+  reserved "wq", "oq", "lq";
   int64 version = 7;
 }
 
@@ -1547,28 +1561,38 @@ message BatchGetInventoryReply {
   repeated int64 missing_ids = 2;
 }
 
+// AdjustInventoryRequest 是"把库存改成多少"，不是"在现有值上加多少"。
+//
+// 为什么只收绝对值：商家心智是"我把库存改成 100"。delta 语义在并发与在途
+// 扣减下会漂移 —— 他看到 100 是几分钟前的，他减 20，中间又卖了 3，结果变 77，
+// 他会认为库存算错了。绝对值 + 版本号（CAS）让"设成 80"这件事是确定的。
+//
+// 只允许改 sq 一个量：wq/oq/lq 是记账量，改它们等于伪造"已扣未确认"与"已预锁"，
+// 会直接破坏 sq+wq+oq=T 的守恒。需要修正记账量请走对账（Reconcile）与回收。
 message AdjustInventoryRequest {
   int64 inventory_id = 1;
   // 操作人（工号/邮箱），审计必填
   string operator = 2;
   // 调整原因，审计必填；对账发现差异时靠它追责
   string reason = 3;
-  int64 sq_delta = 4;
-  int64 wq_delta = 5;
-  int64 oq_delta = 6;
-  int64 lq_delta = 7;
+  reserved 4, 5, 6, 7;
+  reserved "sq_delta", "wq_delta", "oq_delta", "lq_delta";
+  // 调整后的可售量（绝对值，必须 >= 0）
+  int64 target_sq = 8;
+  // 期望的库存版本号。0 = 不带 CAS（仅限人工应急），非 0 时与当前版本不一致返回 409。
+  int64 expected_version = 9;
 }
 
 message AdjustInventoryReply {
   int64 inventory_id = 1;
   int64 sq = 2;
-  int64 wq = 3;
-  int64 oq = 4;
-  int64 lq = 5;
+  reserved 3, 4, 5;
+  reserved "wq", "oq", "lq";
+  // 实际发生的增量（服务端算的 after-before，不是调用方传的）
   int64 sq_delta = 6;
-  int64 wq_delta = 7;
-  int64 oq_delta = 8;
-  int64 lq_delta = 9;
+  reserved 7, 8, 9;
+  reserved "wq_delta", "oq_delta", "lq_delta";
+  int64 version = 10;
 }
 
 message MergeInventoryRequest {

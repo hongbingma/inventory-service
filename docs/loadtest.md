@@ -35,6 +35,7 @@ bin/loadtest soak --concurrency 100 --duration 30m --interval 30s --fail-on-leak
 | `--timeout` | 3s | 客户端单请求超时（**服务端另有自己的超时**，见下文） |
 | `--progress` | 5s | 进度打印间隔；0 = 不打 |
 | `--csv` | 空 | 时序导出路径 |
+| `--settle-wait` | 2s | 收尾等异步明细落账的时间（取基线前、收尾对账前各等一次） |
 
 ## load 专属参数
 
@@ -107,7 +108,12 @@ elapsed        qps    err%  inflight  goroutines    rss_mb   heap_mb
    所以 `INSUFFICIENT_STOCK` / `RATE_LIMITED` / `BUCKET_CLOSED` 分得清。
 6. **关窗口的尾巴不算账**：窗口结束时在途请求会拿到 `canceled` / `504`，这些既不记成功也不记失败，
    否则 soak 的错误率会凭空多出 0.1%。
-7. **收尾对账**：读一次库存，把"成功扣减量"与 `wq/lq` 摆在一起。
+7. **收尾对账**：`--settle-wait`（默认 2s）等异步明细落账后，走**运维面** `ReconcileInventory`
+   读全量四个量，把"本轮 `wq` 增量"与"成功扣减笔数"摆在一起。用增量而不是绝对值，因为备料会复用同一个库存行，
+   绝对值里含历史轮次；不一致时会打出差额——差额通常意味着"服务端写成功但客户端超时"（`504`/`499`）。
+   注意 `Deduct` 请求的 deadline **不继承压测窗口**（`context.WithoutCancel` + 自己的超时），
+   否则窗口收尾最后一刻发出的请求会带着"即将到期的 deadline"到达服务端，服务端立刻回 `504`，
+   客户端又当真实失败统计，凭空多出几百条 504。
 
 ## 压测前必看的两件事
 

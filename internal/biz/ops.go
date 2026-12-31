@@ -85,50 +85,52 @@ func (u *Usecase) BatchGetInventory(ctx context.Context, ids []int64) ([]Invento
 	return u.inv.ListInventoryByIDs(ctx, ids)
 }
 
-// AdjustInventory 是人工调整 —— **唯一一个允许直接改 sq/wq/oq/lq 的入口**，
-// 所以它必须在同一个事务里做三件事：拿行锁、校验不变量、写审计。
+// AdjustInventory 是人工"把库存改成多少"——唯一一个允许动 sq 的入口。
+//
+// 三条不能破的规则：
+//  1. 只改 sq。wq/oq/lq 是记账量，改它们等于伪造"已扣未确认"与"已预锁"。
+//  2. 目标值不能小于 lq：那部分额度已经划给分桶、正在卖，直接抹掉就是超卖。
+//     要降到 lq 以下，先回收锁单（Recycle/Reclaim）。
+//  3. 带 expected_version 时做 CAS：版本不对就报错，绝不"猜着改"。
 func (u *Usecase) AdjustInventory(ctx context.Context, cmd AdjustCmd) (AdjustResult, error) {
 	if cmd.InventoryID <= 0 {
 		return AdjustResult{}, Invalid("inventory_id", "库存 id 必须为正")
 	}
-	if cmd.SqDelta == 0 && cmd.WqDelta == 0 && cmd.OqDelta == 0 && cmd.LqDelta == 0 {
-		return AdjustResult{}, Invalid("delta", "四个增量都为 0，没有可执行的调整")
+	if cmd.TargetSq < 0 {
+		return AdjustResult{}, Invalid("target_sq", "调整后的可售量不能为负")
 	}
 	if cmd.Operator == "" {
 		return AdjustResult{}, Invalid("operator", "必须记录操作人")
 	}
+	if cmd.Reason == "" {
+		return AdjustResult{}, Invalid("reason", "必须记录调整原因")
+	}
 
 	var res AdjustResult
+	var audit AdjustAudit
 	err := u.tx.InTx(ctx, func(ctx context.Context) error {
 		before, err := u.inv.LockInventoryForUpdate(ctx, cmd.InventoryID)
 		if err != nil {
 			return err
 		}
-		// 不变量必须在行锁内用真值判断：只靠"调整前快照 + 客户端算"会被并发撕开。
-		nSq := before.Sq + cmd.SqDelta
-		nWq := before.Wq + cmd.WqDelta
-		nOq := before.Oq + cmd.OqDelta
-		nLq := before.Lq + cmd.LqDelta
-		switch {
-		case nSq < 0:
-			return Invalid("sq_delta", "调整后 sq 为负")
-		case nWq < 0:
-			return Invalid("wq_delta", "调整后 wq 为负")
-		case nOq < 0:
-			return Invalid("oq_delta", "调整后 oq 为负")
-		case nLq < 0:
-			return Invalid("lq_delta", "调整后 lq 为负（划拨中的额度不能凭空抹掉）")
-		case nLq > nSq:
-			return Invalid("lq_delta", "调整后 lq 大于 sq（会凭空多卖）")
+		if cmd.ExpectedVersion != 0 && cmd.ExpectedVersion != before.Version {
+			return ErrStaleVersion
+		}
+		// lq 是 sq 的子集：设到比 lq 还小 = 把已经划出去、正在卖的额度凭空抹掉。
+		if cmd.TargetSq < before.Lq {
+			return Invalid("target_sq",
+				"调整后 sq 小于已划拨额度 lq，请先回收锁单再调整")
 		}
 
-		after, err := u.inv.AddInventoryDeltas(ctx, cmd.InventoryID, InventoryDelta{
-			Sq: cmd.SqDelta, Wq: cmd.WqDelta, Oq: cmd.OqDelta, Lq: cmd.LqDelta,
-		})
+		after, err := u.inv.SetSq(ctx, cmd.InventoryID, cmd.TargetSq)
 		if err != nil {
 			return err
 		}
-		if err = u.inv.InsertAdjustAudit(ctx, cmd, before, after); err != nil {
+		// 增量由服务端算：调用方传的增量在并发下没有意义。
+		delta := InventoryDelta{Sq: after.Sq - before.Sq}
+		audit = AdjustAudit{InventoryID: cmd.InventoryID, Operator: cmd.Operator,
+			Reason: cmd.Reason, Delta: delta, Before: before, After: after}
+		if err = u.inv.InsertAdjustAudit(ctx, audit); err != nil {
 			return err
 		}
 		res = AdjustResult{InventoryID: cmd.InventoryID, Before: before, After: after}

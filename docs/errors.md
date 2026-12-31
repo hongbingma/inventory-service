@@ -20,6 +20,7 @@
 | `INTERNAL` | 500 | 内部错误（不可归因） | 上报，附 trace id | 全部接口 |
 | `CLIENT_CLOSED` | 499 | 调用方已关闭请求（客户端取消、连接断开、压测窗口收尾） | 不要重试；这不是服务端故障 | 全部接口 |
 | `TIMEOUT` | 504 | 请求超出预算（调用方 deadline 或服务端处理超时） | 用同一 x-request-no 重试，落账按幂等键判定 | 全部接口 |
+| `STALE_VERSION` | 409 | 版本号已过期（expected_version 与当前 version 不一致） | 重新读一次库存再决定改什么，不要盲目重试 | AdjustInventory |
 
 > 状态码来自 `[(errors.code) = N]` 注解，不是注释文本；本表的 HTTP 列与运行时读的是同一份数据。
 

@@ -10,7 +10,7 @@ select inventory_id
 
 -- name: CreateInventory :one
 insert into inventory (inventory_id, tenant_id, sku_id, warehouse_id, sq, wq)
-values (nextval('inventory_id_seq'), $1, $2, $3, $4, $5)
+values (nextval('inventory_id_seq'), $1, $2, $3, $4, 0)
 on conflict (tenant_id, sku_id, warehouse_id) do nothing
 returning inventory_id, sq, wq, oq, lq, version;
 
@@ -85,6 +85,12 @@ returning lq;
 
 -- name: GetInventoryCredit :one
 select lq from inventory where inventory_id = $1;
+
+-- name: SetInventorySq :one
+update inventory
+   set sq = sqlc.arg(target_sq), version = version + 1, updated_at = now()
+ where inventory_id = sqlc.arg(inventory_id)
+returning inventory_id, sq, wq, oq, lq, version;
 
 -- name: InsertAdjustAudit :exec
 insert into inventory_adjust

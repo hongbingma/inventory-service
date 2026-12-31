@@ -130,14 +130,12 @@ func validateDeduct(in *v1.DeductRequest) error {
 	return requireText(in.OrderNo, "order_no", maxOrderNoLen)
 }
 
+// toGetReply 只吐一个数：剩余可售。wq/oq/lq 是内部记账量，不进商户契约 ——
+// 让调用方去拼四个数，等于把记账结构变成对外契约。
 func toGetReply(inv biz.Inventory) *v1.GetReply {
 	return &v1.GetReply{
 		InventoryId: inv.ID,
-		Sq:          inv.Sq,
-		Wq:          inv.Wq,
-		Oq:          inv.Oq,
-		Lq:          inv.Lq,
-		DbSellable:  inv.Sellable(),
+		Sq:          inv.Available(),
 		Version:     inv.Version,
 	}
 }

@@ -48,16 +48,23 @@ type Inventory struct {
 	Version int64
 }
 
-// Sellable 是 DB 路径可售量。
+// Sellable 是 DB 路径可售量（未划拨给分桶的那部分）。**只用于内部**：
+// 商户看到的"剩余可售"是 Available。
 func (i Inventory) Sellable() int64 { return i.Sq - i.Lq }
 
-// NewInventory 是建库存行的入参。
+// Available 是对外唯一的"剩余可售"：sq 本身。
+//
+// 为什么不用 sq-wq：SettleInventory 入库时已经做过 sq -= x，wq 同步 += x，
+// 也就是说 wq 是"已经从 sq 里扣掉的已入账量"，再减一次就是重复扣。
+// 守恒式 sq + wq + oq = T 也说明这一点。
+func (i Inventory) Available() int64 { return i.Sq }
+
+// NewInventory 是建库存行的入参。wq 固定从 0 起 —— 建库存不该带"已扣未确认"。
 type NewInventory struct {
 	TenantID    int64
 	SKUID       int64
 	WarehouseID int64
 	Sq          int64
-	Wq          int64
 }
 
 // Deduction 是一张扣减单据。
@@ -174,21 +181,32 @@ type BatchAddOutcome struct {
 	Err         error
 }
 
-// AdjustCmd 是人工调整的入参（唯一允许直接改四个量的入口）。
+// AdjustCmd 是人工调整的入参：把 sq **设成** TargetSq（绝对值），不是加一个增量。
+//
+// 只允许改 sq：wq/oq/lq 是记账量，改它们等于伪造"已扣未确认"与"已预锁"，
+// 会直接破坏 sq+wq+oq=T。要修正记账量走 Reconcile / Recycle。
 type AdjustCmd struct {
-	InventoryID int64
-	Operator    string
-	Reason      string
-	SqDelta     int64
-	WqDelta     int64
-	OqDelta     int64
-	LqDelta     int64
+	InventoryID     int64
+	Operator        string
+	Reason          string
+	TargetSq        int64
+	ExpectedVersion int64 // 0 = 不做 CAS（人工应急）
 }
 
 // AdjustResult 是调整前后的快照（审计与回执共用）。
 type AdjustResult struct {
 	InventoryID   int64
 	Before, After Inventory
+}
+
+// AdjustAudit 是一次调整要落审计的内容。Delta 由服务端算，取调用方传的值没有意义。
+type AdjustAudit struct {
+	InventoryID int64
+	Operator    string
+	Reason      string
+	Delta       InventoryDelta
+	Before      Inventory
+	After       Inventory
 }
 
 // SettleResult 是一次结算的结论。
@@ -235,10 +253,13 @@ type Finding struct {
 }
 
 type ReconcileReport struct {
-	Scope            string
-	ID               int64
-	OK               bool
-	Status           int16
+	Scope  string
+	ID     int64
+	OK     bool
+	Status int16
+	// Inv 是该库存的记账快照（只在 Scope=="inventory" 时有值）。
+	// 它是**运维面**的东西：商户接口只给 Available，对账要看得见四个量。
+	Inv              Inventory
 	LockQuantity     int64
 	SettledQuantity  int64
 	DetailQuantity   int64

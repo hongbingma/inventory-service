@@ -65,6 +65,7 @@ type commonFlags struct {
 	readyTimeout time.Duration
 	progress     time.Duration
 	csv          string
+	settleWait   time.Duration
 }
 
 func newRootCmd() *cobra.Command {
@@ -95,6 +96,8 @@ func newRootCmd() *cobra.Command {
 	root.PersistentFlags().DurationVar(&cf.readyTimeout, "ready-timeout", 60*time.Second, "等目标服务就绪的最长时间（容器刚起时端口通了不代表能处理请求）")
 	root.PersistentFlags().DurationVar(&cf.progress, "progress", 5*time.Second, "进度打印间隔；0 = 不打印")
 	root.PersistentFlags().StringVar(&cf.csv, "csv", "", "把时序写到 csv")
+	root.PersistentFlags().DurationVar(&cf.settleWait, "settle-wait", 2*time.Second,
+		"压测结束后等待在途明细落账的时间（服务端 quiet_period + 批量 flush 需要一点时间）")
 
 	root.AddCommand(newLoadCmd(cf), newSoakCmd(cf))
 	return root
