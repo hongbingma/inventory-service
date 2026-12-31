@@ -69,6 +69,11 @@ func (u *Usecase) Deduct(ctx context.Context, in DeductInput) (DeductOutput, err
 		return DeductOutput{}, err
 	}
 
+	// 售完短路：命中就到此为止，Redis 准入和 DB 事务都不必走。
+	if u.soldout.hit(invID) {
+		return DeductOutput{}, ErrSoldOut
+	}
+
 	if u.buckets != nil {
 		lo, ok, err := u.lo.GetActiveLockOrder(ctx, invID)
 		if err != nil {
@@ -86,10 +91,32 @@ func (u *Usecase) Deduct(ctx context.Context, in DeductInput) (DeductOutput, err
 
 	res, err := retry(ctx, func() (DeductResult, error) { return u.deductDBOnce(ctx, in, invID) })
 	if err != nil {
-		return DeductOutput{}, err
+		return DeductOutput{}, u.classifyShortage(ctx, invID, err)
 	}
 	return DeductOutput{RequestNo: res.RequestNo, Path: res.Path,
 		Quantity: res.Quantity, Remaining: res.Remaining}, nil
+}
+
+// classifyShortage 把 DB 路径的"扣不动"分成两种，调用方的动作完全不同：
+//
+//	库存不足(412)：这一单要得太多，换小单可能成；
+//	售完(409)    ：这个 SKU 一件都没有了，重试没有意义，该把商品置灰。
+//
+// 只在失败路径上多读一次库存（一次主键读），成功路径零成本。
+// 不用"售完缓存"：库存回填后一秒内还在报售完，对商家来说比没有缓存更糟。
+func (u *Usecase) classifyShortage(ctx context.Context, invID int64, err error) error {
+	if !errors.Is(err, ErrInsufficientStock) {
+		return err
+	}
+	inv, ierr := u.inv.GetInventory(ctx, invID)
+	if ierr != nil {
+		return err // 分类不出来就保留原错，不要用一个新错误盖掉真正的原因
+	}
+	if inv.Sellable() <= 0 {
+		u.soldout.mark(invID)
+		return ErrSoldOut
+	}
+	return err
 }
 
 // deductDBOnce 是 DB 路径的完整事务脚本。
@@ -219,6 +246,25 @@ func (u *Usecase) deductViaBucket(ctx context.Context, in DeductInput, invID int
 		return DeductResult{}, ErrBucketClosed
 	}
 	if adm.Code == BucketInsufficient {
+		// 桶卖空了。这里不能一律当"库存不足"：桶余和 DB 侧可卖是**两个口袋**，
+		// 单看任何一个都不够、加起来够，是很常见的临界场景（桶 1 件 + DB 1 件、下单 2 件）。
+		avail := adm.Remaining + adm.DBSellable
+		if avail <= 0 {
+			// 两个口袋都空了：全局售完。不碰 DB —— 这时候唯一能给的答案就是"没货"，
+			// 再开一次事务只会把 DB 打热、顺便给收银台加几十毫秒。
+			u.soldout.mark(invID)
+			return DeductResult{}, ErrSoldOut
+		}
+		if avail >= in.Quantity {
+			// 收拢：把桶余还给 lq（sq 不动），锁单关掉，再走 DB 一次性全额扣。
+			ok, cerr := u.collapseIfPossible(ctx, lo, adm.Remaining, adm.DBSellable, in.Quantity)
+			if cerr != nil {
+				return DeductResult{}, cerr
+			}
+			if ok {
+				return retry(ctx, func() (DeductResult, error) { return u.deductDBOnce(ctx, in, invID) })
+			}
+		}
 		return DeductResult{}, ErrInsufficientStock
 	}
 

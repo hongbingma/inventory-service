@@ -275,7 +275,9 @@ func (u *Usecase) rebuildOnce(ctx context.Context, lockOrderID int64) (int, int6
 	if !ok {
 		return 0, 0, ErrNotFound
 	}
-	if lo.Status == StatusReclaimed {
+	// 只有 Active 的锁单该有桶。已关（Closed）说明桶正在被收口，
+	// 这时候重建等于把刚关掉的桶又开回来，和回收/编辑抢同一份额度。
+	if lo.Status != StatusActive {
 		return 0, 0, ErrInvalidState
 	}
 	if u.buckets == nil {

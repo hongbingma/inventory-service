@@ -99,11 +99,29 @@ lq  ── 已划拨给锁单、还没结账的额度（lq ⊂ sq）
 
 实测（30 并发在打、`targetSq=0`）：关闸前要 `14804 ms` 才拿到行锁、必然 504；关闸后 `3301 ms` 完成，期间新扣减落成 118 条 `503 BUCKET_CLOSED`（可重试），收尾 `lq=0`、`wq 增量 = 成功笔数`。
 
+### 3.3.2 两个口袋：桶卖空了怎么办
+
+桶余和 DB 可卖是两个口袋，单看任何一个都可能不够，加起来却够——「桶剩 1 件、DB 侧 `sq-lq` 也剩 1 件、订单要 2 件」是最常见的临界场景。
+所以桶路径拿到"不足"之后不是直接回 412，而是先算 `精确可售 = Σ桶余 + (sq-lq)`（`sq-lq` 就是建桶时缓存的 DB 侧可卖快照）：
+
+| 情况 | 动作 | 给调用方 |
+| --- | --- | --- |
+| `精确可售 = 0` | 一件都没有：**不碰 DB** | `409 SOLD_OUT`（该把商品置灰，重试无意义） |
+| `精确可售 >= 订单量` | **收拢**：关闸 → flush → 结算在途 → 还额度（只动 `lq`）→ 锁单进终态 → 删桶，然后走 DB 全额扣减 | `200`，`path=DB` |
+| 其余 | 真不够 | `412 INSUFFICIENT_STOCK`（这单要太多，换小单可能成） |
+
+收拢**只动 `lq`，`sq` 一分不动**：桶里的余量本来就是 `sq` 的一部分，还回 `lq` 之后 `sq-lq` 自动变大，不需要 `sq += 桶余` 这种补偿写法。
+收拢后锁单进终态，选路自动改走 DB，桶不会再被重建（`rebuildOnce` 只接受 Active 的锁单）。
+
+**售完短路**：`SOLD_OUT` 还会被记成进程内标记（1 秒 TTL，建库存/调整/编辑/开锁单/回收立刻清掉）。
+售完之后的重试风暴是最难看的流量——客户端按退避重试，每个请求都要打一次 Redis 准入再开一次注定回滚的事务；
+带标记后单机售完路径从 **485 QPS 提到 2428 QPS**（同样 50 并发），DB 一次都不碰。
+
 ### 3.4 错误契约写在 proto 里
 
 错误码集中在 `api/inventory/v1/errors.proto` 的 enum，HTTP 语义码用 `(errors.code)` 注解声明，Go 侧运行时从描述符读：
 
-`INSUFFICIENT_STOCK` · `BUCKET_CLOSED` · `DUPLICATE_CONFLICT` · `OUTCOME_UNKNOWN` · `LOCK_NOT_READY` · `LOCK_BUSY` · `REQUEST_NO_MISSING` · `REQUEST_NO_INVALID` · `RATE_LIMITED` · `STATE_CONFLICT` · `STALE_VERSION` · `NOT_FOUND` · `INVALID_ARGUMENT` · `INTERNAL` · `CLIENT_CLOSED` · `TIMEOUT`
+`INSUFFICIENT_STOCK` · `SOLD_OUT` · `BUCKET_CLOSED` · `DUPLICATE_CONFLICT` · `OUTCOME_UNKNOWN` · `LOCK_NOT_READY` · `LOCK_BUSY` · `REQUEST_NO_MISSING` · `REQUEST_NO_INVALID` · `RATE_LIMITED` · `STATE_CONFLICT` · `STALE_VERSION` · `NOT_FOUND` · `INVALID_ARGUMENT` · `INTERNAL` · `CLIENT_CLOSED` · `TIMEOUT`
 
 于是三件事同时成立：调用方按 reason 分支处理、文档（`docs/errors.md` + openapi）自动同步、日志与指标共用同一个 reason 维度。
 

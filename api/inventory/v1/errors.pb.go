@@ -80,6 +80,10 @@ const (
 	// 与 LOCK_BUSY 的区别：LOCK_BUSY 是"等会儿再来"，这里是"你看到的数据过期了"。
 	// 盲目重试会把别人刚做的修改覆盖掉，所以必须让调用方先重新读。
 	ErrorReason_ERROR_REASON_STALE_VERSION ErrorReason = 1016
+	// 全局售完（桶余与 DB 可卖都为 0） | 重试无意义，别再拿同一个键来 | Deduct
+	// 与 INSUFFICIENT_STOCK(412) 分开：412 是"这一单要得太多"，换小单可能成；
+	// 售完是"这个 SKU 一件都没了"，让调用方据此把商品置灰，而不是继续重试。
+	ErrorReason_ERROR_REASON_SOLD_OUT ErrorReason = 1017
 )
 
 // Enum value maps for ErrorReason.
@@ -102,6 +106,7 @@ var (
 		1014: "ERROR_REASON_CLIENT_CLOSED",
 		1015: "ERROR_REASON_TIMEOUT",
 		1016: "ERROR_REASON_STALE_VERSION",
+		1017: "ERROR_REASON_SOLD_OUT",
 	}
 	ErrorReason_value = map[string]int32{
 		"ERROR_REASON_UNSPECIFIED":        0,
@@ -121,6 +126,7 @@ var (
 		"ERROR_REASON_CLIENT_CLOSED":      1014,
 		"ERROR_REASON_TIMEOUT":            1015,
 		"ERROR_REASON_STALE_VERSION":      1016,
+		"ERROR_REASON_SOLD_OUT":           1017,
 	}
 )
 
@@ -239,7 +245,7 @@ const file_inventory_v1_errors_proto_rawDesc = "" +
 	"\bmetadata\x18\x04 \x03(\v2!.inventory.v1.Error.MetadataEntryR\bmetadata\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*\xa8\x05\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*\xca\x05\n" +
 	"\vErrorReason\x12\x1c\n" +
 	"\x18ERROR_REASON_UNSPECIFIED\x10\x00\x12*\n" +
 	"\x1fERROR_REASON_INSUFFICIENT_STOCK\x10\xe9\a\x1a\x04\xa8E\x9c\x03\x12%\n" +
@@ -257,7 +263,8 @@ const file_inventory_v1_errors_proto_rawDesc = "" +
 	"\x15ERROR_REASON_INTERNAL\x10\xf5\a\x1a\x04\xa8E\xf4\x03\x12%\n" +
 	"\x1aERROR_REASON_CLIENT_CLOSED\x10\xf6\a\x1a\x04\xa8E\xf3\x03\x12\x1f\n" +
 	"\x14ERROR_REASON_TIMEOUT\x10\xf7\a\x1a\x04\xa8E\xf8\x03\x12%\n" +
-	"\x1aERROR_REASON_STALE_VERSION\x10\xf8\a\x1a\x04\xa8E\x99\x03\x1a\x04\xa0E\xf4\x03B=Z;github.com/hongbingma/inventory-service/api/inventory/v1;v1b\x06proto3"
+	"\x1aERROR_REASON_STALE_VERSION\x10\xf8\a\x1a\x04\xa8E\x99\x03\x12 \n" +
+	"\x15ERROR_REASON_SOLD_OUT\x10\xf9\a\x1a\x04\xa8E\x99\x03\x1a\x04\xa0E\xf4\x03B=Z;github.com/hongbingma/inventory-service/api/inventory/v1;v1b\x06proto3"
 
 var (
 	file_inventory_v1_errors_proto_rawDescOnce sync.Once

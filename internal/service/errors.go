@@ -47,6 +47,10 @@ func mapError(err error) error {
 		// 预算用尽（调用方 deadline 或本服务 request_timeout）。
 		// 同样是"等的时候超了"，不是"算错了"，所以给可重试的 504 而不是 500。
 		return errs.NewCause(v1.ErrorReason_ERROR_REASON_TIMEOUT, err)
+	case errors.Is(err, biz.ErrSoldOut):
+		// 409：请求合法、参数也没错，只是这个 SKU 一件都没有了。
+		// 不复用 412 —— 412 的语义是"这一单要得太多，换小单可能成"，两者给调用方的动作不同。
+		return errs.New(v1.ErrorReason_ERROR_REASON_SOLD_OUT)
 	case errors.Is(err, biz.ErrInsufficientStock):
 		return errs.New(v1.ErrorReason_ERROR_REASON_INSUFFICIENT_STOCK)
 	case errors.Is(err, biz.ErrBucketClosed):

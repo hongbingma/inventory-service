@@ -42,6 +42,8 @@ type Usecase struct {
 	autoRebuild bool
 	// healer 保证"同一个锁单同时只有一个重建在跑"：否则几百个请求会把 Redis 打穿。
 	healer *healer
+	// soldout 是售完标记（见 soldout.go）：售完后的重试风暴不该打到 Redis/DB。
+	soldout *soldOutMark
 }
 
 // NewUsecase 是唯一的构造入口。依赖全部是接口，由 internal/app 显式装配。
@@ -59,6 +61,7 @@ func NewUsecase(
 		quiet:       durationOr(c.GetQuietPeriod(), 10*time.Second),
 		autoRebuild: c.GetAutoRebuild(),
 		healer:      newHealer(),
+		soldout:     newSoldOutMark(),
 	}
 	if c.GetBatchSize() >= 2 {
 		u.batcher = newBatchWriter(u, int(c.GetBatchSize()),

@@ -93,6 +93,8 @@ func (u *Usecase) BatchGetInventory(ctx context.Context, ids []int64) ([]Invento
 //     要降到 lq 以下，先回收锁单（Recycle/Reclaim）。
 //  3. 带 expected_version 时做 CAS：版本不对就报错，绝不"猜着改"。
 func (u *Usecase) AdjustInventory(ctx context.Context, cmd AdjustCmd) (AdjustResult, error) {
+	// 调整是"可能加货"的写操作，先把售完标记清掉（否则加货后一秒内还报售完）。
+	defer u.soldout.clear(cmd.InventoryID)
 	if cmd.InventoryID <= 0 {
 		return AdjustResult{}, Invalid("inventory_id", "库存 id 必须为正")
 	}
@@ -174,6 +176,8 @@ func (u *Usecase) Merge(ctx context.Context, inventoryID int64) (MergeResult, er
 // 这是自动回收 loop 的 HTTP 触发器：同一个判定（静默期 + 非 hold），
 // 区别只是"运维现在就要收"，而不是等 loop 的心跳。
 func (u *Usecase) Recycle(ctx context.Context, inventoryID int64) (RecycleResult, error) {
+	// 回收会把锁单余量还回 sq，可能让"已售完"重新有货。
+	defer u.soldout.clear(inventoryID)
 	ids, err := u.lo.ListReclaimable(ctx, u.quiet.Milliseconds(), maxReclaimPerRun*2)
 	if err != nil {
 		return RecycleResult{}, err

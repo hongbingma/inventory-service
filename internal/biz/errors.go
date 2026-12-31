@@ -8,6 +8,9 @@ import (
 // 哨兵错误：策略（重试/降级/放弃）在 biz 决定，语义到传输码的映射在 service 完成。
 var (
 	ErrInsufficientStock = errors.New("insufficient stock")
+	// ErrSoldOut 是"全局售完"（桶余和 DB 可卖都为 0）：和"这单要太多"区分开，
+	// 前者重试无意义，后者换小单可能成功。
+	ErrSoldOut           = errors.New("sold out")
 	ErrBucketClosed      = errors.New("bucket closed, please retry with same request-no")
 	ErrLockNotReady      = errors.New("lock order not ready for closure yet")
 	ErrDuplicateConflict = errors.New("duplicate request-no with different payload")

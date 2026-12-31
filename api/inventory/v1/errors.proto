@@ -80,6 +80,11 @@ enum ErrorReason {
   // 与 LOCK_BUSY 的区别：LOCK_BUSY 是"等会儿再来"，这里是"你看到的数据过期了"。
   // 盲目重试会把别人刚做的修改覆盖掉，所以必须让调用方先重新读。
   ERROR_REASON_STALE_VERSION = 1016 [(errors.code) = 409];
+
+  // 全局售完（桶余与 DB 可卖都为 0） | 重试无意义，别再拿同一个键来 | Deduct
+  // 与 INSUFFICIENT_STOCK(412) 分开：412 是"这一单要得太多"，换小单可能成；
+  // 售完是"这个 SKU 一件都没了"，让调用方据此把商品置灰，而不是继续重试。
+  ERROR_REASON_SOLD_OUT = 1017 [(errors.code) = 409];
 }
 
 // Error 是所有失败响应的响应体（HTTP 与 gRPC 的 ErrorInfo 对应同一份内容）。

@@ -174,9 +174,11 @@ has "编辑后 lq=0（预锁清干净）" "$(body_of "$r")" '"lq":"0'
 has "编辑后 wq=3（明细已结账）" "$(body_of "$r")" '"wq":"3"'
 has "编辑后 sq=0" "$(body_of "$r")" '"sq":"0'
 
-# 清空之后扣减必须是 412，而不是"跑到桶里再失败"
+# 清空之后扣减：不是"跑到桶里再失败"，也不该是 412（那是"这单要太多"）。
+# 一件都没有 = 售完，409 SOLD_OUT，调用方据此把商品置灰。
 r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$E_SKU,\"warehouseId\":1,\"quantity\":1,\"orderNo\":\"E2-$RUN\"}" -H "x-request-no: e-ded2-$RUN")
-eq "清空后扣减 -> 412" "$(status_of "$r")" 412
+eq "清空后扣减 -> 409" "$(status_of "$r")" 409
+has "reason=SOLD_OUT" "$(body_of "$r")" SOLD_OUT
 EQ_V=$(http GET "/api/v1/inventory/$EID" | sed -n 's/.*"version":"\([0-9]*\)".*/\1/p')
 
 # 再编辑回 50：这次也用版本 CAS，过期版本必须 409
@@ -190,6 +192,50 @@ r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$E_SKU,\"wa
 eq "重新上架后扣 1 = 200" "$(status_of "$r")" 200
 has "走 DB 路径（桶已删）" "$(body_of "$r")" '"path":"DEDUCTION_PATH_DB"'
 has "remaining=49" "$(body_of "$r")" '"remaining":"49'
+
+echo "== 8c. 收拢回落：桶 1 件 + DB 1 件，下单 2 件照样卖得出去"
+# 两个口袋单看都不够（桶余 1、sq-lq=1），加起来够 2。设计上必须收拢后走 DB 全额扣，
+# 而不是回一个 412 把订单拒掉。
+C_SKU=$((SKU + 2))
+r=$(http POST /api/v1/inventory "{\"tenantId\":$TID,\"skuId\":$C_SKU,\"warehouseId\":1,\"sq\":2}" -H "x-request-no: c-add-$RUN")
+eq "collapse 备料 add=200" "$(status_of "$r")" 200
+CID=$(body_of "$r" | sed -n 's/.*"inventory_id":"\([0-9]*\)".*/\1/p')
+r=$(http POST /api/v1/inventory/lock "{\"inventoryId\":$CID,\"lockQuantity\":1,\"bucketSize\":1}" -H "x-request-no: c-lock-$RUN")
+eq "collapse 备料 lock=200" "$(status_of "$r")" 200
+CLID=$(body_of "$r" | sed -n 's/.*"lock_order_id":"\([0-9]*\)".*/\1/p')
+r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$C_SKU,\"warehouseId\":1,\"quantity\":2,\"orderNo\":\"C-$RUN\"}" -H "x-request-no: c-ded-$RUN")
+eq "临界（1+1 下单 2）=200" "$(status_of "$r")" 200
+has "收拢后走 DB 全额扣" "$(body_of "$r")" '"path":"DEDUCTION_PATH_DB"'
+has "扣完 remaining=0" "$(body_of "$r")" '"remaining":"0"'
+r=$(http POST "/api/v1/inventory/$CID/reconcile" '{}')
+has "收拢后 lq=0（桶余已还回）" "$(body_of "$r")" '"lq":"0"'
+has "收拢后 sq=0" "$(body_of "$r")" '"sq":"0"'
+has "两件都进 wq" "$(body_of "$r")" '"wq":"2"'
+r=$(http POST "/api/v1/inventory/lock/$CLID/reconcile" '{}')
+has "锁单已进终态（status=2 Reclaimed）" "$(body_of "$r")" '"status":2'
+
+echo "== 8d. 全局售完短路：桶空 + DB 空 -> 409 SOLD_OUT，不再开事务"
+S_SKU=$((SKU + 3))
+r=$(http POST /api/v1/inventory "{\"tenantId\":$TID,\"skuId\":$S_SKU,\"warehouseId\":1,\"sq\":1}" -H "x-request-no: s-add-$RUN")
+eq "soldout 备料 add=200" "$(status_of "$r")" 200
+SID=$(body_of "$r" | sed -n 's/.*"inventory_id":"\([0-9]*\)".*/\1/p')
+r=$(http POST /api/v1/inventory/lock "{\"inventoryId\":$SID,\"lockQuantity\":1,\"bucketSize\":1}" -H "x-request-no: s-lock-$RUN")
+eq "soldout 备料 lock=200" "$(status_of "$r")" 200
+r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$S_SKU,\"warehouseId\":1,\"quantity\":1,\"orderNo\":\"S1-$RUN\"}" -H "x-request-no: s-ded1-$RUN")
+eq "卖掉最后一件=200" "$(status_of "$r")" 200
+has "最后一件走桶路径" "$(body_of "$r")" DEDUCTION_PATH_REDIS_BUCKET
+has "remaining=0" "$(body_of "$r")" '"remaining":"0"'
+# 桶余 0、sq-lq 0：桶路径这一轮就该给"售完"，不是 412、不碰 DB
+r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$S_SKU,\"warehouseId\":1,\"quantity\":1,\"orderNo\":\"S2-$RUN\"}" -H "x-request-no: s-ded2-$RUN")
+eq "售完 -> 409" "$(status_of "$r")" 409
+has "reason=SOLD_OUT" "$(body_of "$r")" SOLD_OUT
+# 售完标记（进程内，TTL 1s）不能粘住加货：商家回填后必须立刻能卖，
+# 否则"上架了还在报售完"，比没有标记更糟。
+r=$(http POST "/api/v1/inventory/$SID/quantity" '{"targetSq":10,"operator":"smoke","reason":"重新上架"}' -H "x-request-no: s-edit-$RUN")
+eq "回填 10 件=200" "$(status_of "$r")" 200
+r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$S_SKU,\"warehouseId\":1,\"quantity\":1,\"orderNo\":\"S3-$RUN\"}" -H "x-request-no: s-ded3-$RUN")
+eq "回填后立刻能卖=200" "$(status_of "$r")" 200
+has "remaining=9" "$(body_of "$r")" '"remaining":"9'
 
 echo "== 9. 关桶 / 回收 / 交接"
 # 关桶时声明"要交接"：否则静默期一过，后台自动回收会把单子收掉，交接方永远抢不到。

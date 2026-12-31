@@ -35,6 +35,8 @@ func (u *Usecase) Lock(ctx context.Context, in LockInput) (LockOutput, error) {
 	if in.LockQuantity <= 0 {
 		return LockOutput{}, Invalid("lock_quantity", "划拨数量必须为正")
 	}
+	// 开锁单意味着"这片额度要重新卖"，先把售完标记清掉。
+	defer u.soldout.clear(in.InventoryID)
 	plan := bucketPlan(in.LockQuantity, in.BucketSize)
 
 	// 快路径：同键重放（返回同一张锁单，不重复划拨）

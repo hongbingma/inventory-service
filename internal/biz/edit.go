@@ -60,6 +60,8 @@ type SetQuantityResult struct {
 const maxEditLockOrders = 100
 
 func (u *Usecase) SetInventoryQuantity(ctx context.Context, cmd SetQuantityCmd) (SetQuantityResult, error) {
+	// 商家改数是明确的"可能加货"，先清售完标记。
+	defer u.soldout.clear(cmd.InventoryID)
 	if cmd.InventoryID <= 0 {
 		return SetQuantityResult{}, Invalid("inventory_id", "库存 id 必须为正")
 	}

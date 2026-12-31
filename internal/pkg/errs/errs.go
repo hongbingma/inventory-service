@@ -28,6 +28,7 @@ const ReasonPrefix = "ERROR_REASON_"
 // 状态码/失败语义一律以 proto 注解为准，不要在这里再写一遍。
 var messages = map[v1.ErrorReason]string{
 	v1.ErrorReason_ERROR_REASON_INSUFFICIENT_STOCK: "库存不足",
+	v1.ErrorReason_ERROR_REASON_SOLD_OUT:           "库存已售完",
 	v1.ErrorReason_ERROR_REASON_BUCKET_CLOSED:      "分桶已关闭，请用同一 x-request-no 重试",
 	v1.ErrorReason_ERROR_REASON_DUPLICATE_CONFLICT: "幂等键重复但请求参数不一致",
 	v1.ErrorReason_ERROR_REASON_OUTCOME_UNKNOWN:    "结局未知，请用同一 x-request-no 重试",
