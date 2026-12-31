@@ -203,11 +203,14 @@ func (x *DeductRequest) GetOrderNo() string {
 }
 
 type DeductReply struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RequestNo     string                 `protobuf:"bytes,1,opt,name=request_no,json=requestNo,proto3" json:"request_no,omitempty"`
-	Path          DeductionPath          `protobuf:"varint,2,opt,name=path,proto3,enum=inventory.v1.DeductionPath" json:"path,omitempty"`
-	Quantity      int64                  `protobuf:"varint,3,opt,name=quantity,proto3" json:"quantity,omitempty"`
-	Remaining     int64                  `protobuf:"varint,4,opt,name=remaining,proto3" json:"remaining,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	RequestNo string                 `protobuf:"bytes,1,opt,name=request_no,json=requestNo,proto3" json:"request_no,omitempty"`
+	Path      DeductionPath          `protobuf:"varint,2,opt,name=path,proto3,enum=inventory.v1.DeductionPath" json:"path,omitempty"`
+	Quantity  int64                  `protobuf:"varint,3,opt,name=quantity,proto3" json:"quantity,omitempty"`
+	// 扣减成功后的**全局**剩余可售（桶路径 = 桶余 + DB 可卖，DB 路径 = sq-lq）。
+	// 同一个 request-no 的重放返回与首次完全相同的值与同一套口径，
+	// 调用方可以拿它做展示，但不要拿它做下单准入判定（判断交给 Deduct 自己）。
+	Remaining     int64 `protobuf:"varint,4,opt,name=remaining,proto3" json:"remaining,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }

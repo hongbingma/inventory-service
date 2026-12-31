@@ -115,9 +115,11 @@ type PlanRepo interface {
 type BucketStore interface {
 	// Admit 原子扣减（跨桶 all-or-nothing），返回码见 BucketCode*。
 	Admit(ctx context.Context, req BucketRequest) (BucketResult, error)
-	Init(ctx context.Context, lockOrderID int64, caps []int64) (int, error)
-	Rebuild(ctx context.Context, lockOrderID int64, caps []int64) (int, error)
+	Init(ctx context.Context, lockOrderID int64, caps []int64, dbSellable int64) (int, error)
+	Rebuild(ctx context.Context, lockOrderID int64, caps []int64, dbSellable int64) (int, error)
 	Remaining(ctx context.Context, lockOrderID int64, bucketCount int32) (int64, error)
+	// SetDBSellable 刷新"DB 可卖量"快照（sq-lq），用于把桶余折成对外全局剩余。
+	SetDBSellable(ctx context.Context, lockOrderID int64, dbSellable int64) error
 	Drop(ctx context.Context, lockOrderID int64) error
 }
 
@@ -129,15 +131,19 @@ type BucketRequest struct {
 	Quantity    int64
 }
 
+// BucketResult.Remaining 是**桶余量**，DBSellable 是同期的 DB 可卖量（sq-lq）。
+// 对外剩余 = Remaining + DBSellable，由 biz 拼装 —— 单看桶余会把库存报少。
 type BucketResult struct {
-	Code      int
-	Remaining int64
+	Code       int
+	Remaining  int64
+	DBSellable int64
 }
 
-// Lua 脚本的返回码约定（与 internal/data/bucket/admit.lua 一一对应）。
+// Lua 脚本的返回码约定（与 internal/data/bucket/deduct.lua 一一对应）。
 const (
-	BucketOK           = 0
-	BucketReplayed     = 2
-	BucketLost         = -1
-	BucketInsufficient = -2
+	BucketOK             = 0
+	BucketReplayed       = 2
+	BucketDBSnapshotLost = 3
+	BucketLost           = -1
+	BucketInsufficient   = -2
 )

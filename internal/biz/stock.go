@@ -184,9 +184,19 @@ func (u *Usecase) deductViaBucket(ctx context.Context, in DeductInput, invID int
 		RequestNo: in.RequestNo, Quantity: in.Quantity}
 	adm, err := u.buckets.Admit(ctx, req)
 
-	// 自愈：桶 key 丢了（驱逐/Redis 重启）就地按 DB 事实重建，再重试一次。
+	// 自愈一：桶 key 丢了（驱逐/Redis 重启）就地按 DB 事实重建，再重试一次。
 	if errors.Is(err, ErrBucketLost) && u.autoRebuild {
 		if _, _, herr := u.healBuckets(ctx, lo.ID); herr == nil {
+			adm, err = u.buckets.Admit(ctx, req)
+		}
+	}
+
+	// 自愈二：db 可卖量快照缺失。它不是"桶丢了"，成本低得多 ——
+	// 读一次 DB 的 sq-lq 写回快照即可，不必重建桶。
+	if err == nil && adm.Code == BucketDBSnapshotLost {
+		if nerr := u.reseedDBSnapshot(ctx, invID, lo.ID); nerr != nil {
+			err = nerr
+		} else {
 			adm, err = u.buckets.Admit(ctx, req)
 		}
 	}
@@ -199,19 +209,56 @@ func (u *Usecase) deductViaBucket(ctx context.Context, in DeductInput, invID int
 		slog.WarnContext(ctx, "bucket admit outcome unknown", "err", err, "request_no", in.RequestNo)
 		return DeductResult{}, ErrUnknownOutcome
 	}
+	if adm.Code == BucketDBSnapshotLost {
+		// 回填失败：状态不可判定，同样要求同键重试
+		return DeductResult{}, ErrBucketClosed
+	}
 	if adm.Code == BucketInsufficient {
 		return DeductResult{}, ErrInsufficientStock
 	}
 
-	// 落账：RemainingAfter 直接用 Lua 的返回值，保证"首次响应"与"重放响应"一致
+	// 落账：RemainingAfter 直接用 Lua 的返回值，保证"首次响应"与"重放响应"一致。
+	// 对外剩余必须是全局口径：桶余 + DB 可卖，只报桶余会把库存说少。
+	remaining := adm.Remaining + adm.DBSellable
 	cmd := BatchDeductCmd{RequestNo: in.RequestNo, InventoryID: invID,
 		OrderNo: in.OrderNo, Quantity: in.Quantity,
-		LockOrderID: lo.ID, RemainingAfter: adm.Remaining}
+		LockOrderID: lo.ID, RemainingAfter: remaining}
 
 	if u.batcher != nil {
 		return u.batcher.Submit(ctx, cmd)
 	}
 	return retry(ctx, func() (DeductResult, error) { return u.writeBucketLedger(ctx, cmd) })
+}
+
+// reseedDBSnapshot 用 DB 事实回填桶的"db 可卖量"快照（sq-lq）。
+//
+// sq-lq 在锁单存续期内稳定（结算同时 sq-=x、lq-=x），所以这份快照只在
+// 建桶、重建、以及改动 sq/lq 的管理动作之后才会变；缺失即回填，幂等。
+func (u *Usecase) reseedDBSnapshot(ctx context.Context, inventoryID, lockOrderID int64) error {
+	inv, err := u.inv.GetInventory(ctx, inventoryID)
+	if err != nil {
+		return err
+	}
+	return u.buckets.SetDBSellable(ctx, lockOrderID, inv.Sellable())
+}
+
+// refreshDBSnapshot 是"某个 SKU 的 sq 或 lq 变了"之后的统一收口：
+// 若该 SKU 还有 active 锁单，就把快照刷成最新的 sq-lq。
+//
+// 为什么必须做：桶路径算的是"桶余 + 快照"，快照落后会让对外剩余报少
+// （安全方向，但不准确）。回滚、调整这类低频动作之后调它。
+func (u *Usecase) refreshDBSnapshot(ctx context.Context, inventoryID int64) {
+	if u.buckets == nil {
+		return
+	}
+	lo, ok, err := u.lo.GetActiveLockOrder(ctx, inventoryID)
+	if err != nil || !ok {
+		return
+	}
+	if err = u.reseedDBSnapshot(ctx, inventoryID, lo.ID); err != nil {
+		slog.WarnContext(ctx, "refresh db snapshot failed", "err", err,
+			"inventory_id", inventoryID, "lock_order_id", lo.ID)
+	}
 }
 
 // writeBucketLedger 是桶路径的落账事务脚本：单据（带状态栅栏）+ 明细。
@@ -321,11 +368,13 @@ func (u *Usecase) Rollback(ctx context.Context, in RollbackInput) (StateOutput, 
 
 	res, err := retry(ctx, func() (StateOutput, error) {
 		var out StateOutput
+		var invID int64
 		terr := u.tx.InTx(ctx, func(ctx context.Context) error {
 			row, err := u.ded.LockDeductionForUpdate(ctx, in.DeductionRequestNo)
 			if err != nil {
 				return err
 			}
+			invID = row.InventoryID
 			if in.OrderNo != "" && in.OrderNo != row.OrderNo {
 				return Invalid("order_no", "订单号与扣减单据不一致")
 			}
@@ -348,6 +397,11 @@ func (u *Usecase) Rollback(ctx context.Context, in RollbackInput) (StateOutput, 
 			out = StateOutput{RequestNo: row.RequestNo, Quantity: row.Quantity, State: StateRolledBack}
 			return nil
 		})
+		if terr == nil && invID > 0 {
+			// 回补把 sq 加回来了，而 lq 不动 —— sq-lq 变大。
+			// 桶路径的"全局剩余"快照要跟上，否则会一直报少。
+			u.refreshDBSnapshot(ctx, invID)
+		}
 		return out, terr
 	})
 	return res, err

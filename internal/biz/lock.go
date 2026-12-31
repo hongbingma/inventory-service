@@ -50,6 +50,7 @@ func (u *Usecase) Lock(ctx context.Context, in LockInput) (LockOutput, error) {
 	}
 
 	var out LockOutput
+	var dbSellable int64
 	err := u.tx.InTx(ctx, func(ctx context.Context) error {
 		id, err := u.lo.CreateLockOrder(ctx, in.RequestNo, in.InventoryID, in.LockQuantity, plan.count, plan.size)
 		if err != nil {
@@ -60,14 +61,15 @@ func (u *Usecase) Lock(ctx context.Context, in LockInput) (LockOutput, error) {
 		if err != nil {
 			return err
 		}
-		out = LockOutput{LockOrderID: id, LockQuantity: in.LockQuantity, Remaining: sq - lq}
+		dbSellable = sq - lq
+		out = LockOutput{LockOrderID: id, LockQuantity: in.LockQuantity, Remaining: dbSellable}
 		return nil
 	})
 	if err == nil {
 		if u.buckets != nil {
 			// 划拨单已提交但桶没建好 → 分桶暂时不可用。调用方用同一个 request-no 重试：
 			// 锁单幂等（返回同一 id），Init 也幂等（SETNX）。
-			if ierr := u.initBuckets(ctx, out.LockOrderID, plan); ierr != nil {
+			if ierr := u.initBuckets(ctx, out.LockOrderID, plan, dbSellable); ierr != nil {
 				slog.ErrorContext(ctx, "bucket init failed after lock", "err", ierr, "lock_order_id", out.LockOrderID)
 				return LockOutput{}, ErrUnknownOutcome
 			}
@@ -104,9 +106,9 @@ func (u *Usecase) replayLock(ctx context.Context, in LockInput) (LockOrder, bool
 	return lo, true, nil
 }
 
-func (u *Usecase) initBuckets(ctx context.Context, lockOrderID int64, plan bucketPlanResult) error {
+func (u *Usecase) initBuckets(ctx context.Context, lockOrderID int64, plan bucketPlanResult, dbSellable int64) error {
 	_, err := retry(ctx, func() (int, error) {
-		return u.buckets.Init(ctx, lockOrderID, plan.caps)
+		return u.buckets.Init(ctx, lockOrderID, plan.caps, dbSellable)
 	})
 	return err
 }

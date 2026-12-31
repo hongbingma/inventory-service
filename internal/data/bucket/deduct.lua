@@ -2,51 +2,68 @@
 --
 -- KEYS[1]      = 幂等标记 key（同一锁单同一 slot）
 -- KEYS[2..N+1] = 桶 key，顺序由客户端按 request-no 旋转得到（打散热点桶）
+-- KEYS[N+2]    = db 可卖量快照 key（值 = 建桶时的 sq-lq）
 -- ARGV[1]      = 数量
 -- ARGV[2]      = 标记 TTL（秒）
 --
--- 返回 {code, totalAfter, bucketIndex}
---   code  0 = 成功，2 = 同键重放，-1 = 桶丢失，-2 = 总量不足
+-- 返回 {code, totalAfter, bucketIndex, dbSellable}
+--   code  0 = 成功，2 = 同键重放，3 = db 快照缺失（需调用方回填），
+--         -1 = 桶丢失，-2 = 总量不足
 --
 -- 三条设计要点：
 --  1) 先算总量再写：跨桶扣减必须 all-or-nothing，否则会留下"扣了半个订单"的脏额度；
 --  2) 幂等标记写在同一个脚本里、同一个 slot 里：GET-then-SET 两步会被并发撕开，
 --     而 Redis 单线程 + 同 slot 保证了"查标记 → 扣桶 → 写标记"是原子的；
---  3) 标记里存的是扣完后的总量，所以重放能返回与首次**完全相同**的结果，
---     调用方不会因为重试看到两个不同的余量而怀疑自己扣了两次。
+--  3) 标记里存的是扣完后的总量与当时的 db 可卖量，所以重放能返回与首次**完全相同**的
+--     结果，调用方不会因为重试看到两个不同的余量而怀疑自己扣了两次。
+--
+-- 为什么要有 db 快照（KEYS[N+2]）：对外"剩余可售"是**全局**口径（桶余 + DB 可卖），
+-- 不是桶余。sq-lq 在锁单存续期内稳定（结算同时做 sq-=x / lq-=x，差额不变），所以建桶时
+-- 存一份就够；任何改动 sq 或 lq 的管理动作负责刷新它。缺失时返回 code=3 让上层从 DB 回填，
+-- 属于自愈路径，不会长期缺。
 
 local marker = redis.call('GET', KEYS[1])
 if marker then
-  local b, total = string.match(marker, '^(%-?%d+)|(%-?%d+)$')
+  local b, total, db = string.match(marker, '^(%-?%d+)|(%-?%d+)|(%-?%d+)$')
   if b then
-    return {2, tonumber(total), tonumber(b)}
+    return {2, tonumber(total), tonumber(b), tonumber(db)}
   end
-  -- 标记损坏：当作没有，让这一次重新扣（最坏是多扣，收口回收会兜住）
+  -- 旧格式（只有 bucket|total，没有 db）或标记损坏：无法给出全局口径，
+  -- 让上层回填 db 快照后重来（扣减本身仍幂等，标记已存在就不会多扣）。
+end
+
+local dbraw = redis.call('GET', KEYS[#KEYS])
+if not dbraw then
+  return {3, 0, 0, 0}
+end
+local dbv = tonumber(dbraw)
+if dbv == nil then
+  return {3, 0, 0, 0}
 end
 
 local qty = tonumber(ARGV[1])
 if qty == nil or qty <= 0 then
-  return {-2, 0, 0}
+  return {-2, 0, 0, dbv}
 end
 
-local n = #KEYS - 1
+local n = #KEYS - 2
 local per = {}
 local total = 0
 for i = 1, n do
   local raw = redis.call('GET', KEYS[i + 1])
   if not raw then
-    return {-1, 0, 0}
+    return {-1, 0, 0, dbv}
   end
   local v = tonumber(raw)
   if v == nil then
-    return {-1, 0, 0}
+    return {-1, 0, 0, dbv}
   end
   per[i] = v
   total = total + v
 end
 
 if total < qty then
-  return {-2, total, 0}
+  return {-2, total, 0, dbv}
 end
 
 -- 从客户端给定的起点顺序取，取满为止
@@ -68,5 +85,7 @@ for i = 1, n do
 end
 
 local after = total - qty
-redis.call('SET', KEYS[1], tostring(last) .. '|' .. tostring(after), 'EX', ARGV[2])
-return {0, after, last}
+redis.call('SET', KEYS[1],
+  tostring(last) .. '|' .. tostring(after) .. '|' .. tostring(dbv),
+  'EX', ARGV[2])
+return {0, after, last, dbv}

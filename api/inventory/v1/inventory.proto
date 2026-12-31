@@ -1316,6 +1316,9 @@ message DeductReply {
   string request_no = 1;
   DeductionPath path = 2;
   int64 quantity = 3;
+  // 扣减成功后的**全局**剩余可售（桶路径 = 桶余 + DB 可卖，DB 路径 = sq-lq）。
+  // 同一个 request-no 的重放返回与首次完全相同的值与同一套口径，
+  // 调用方可以拿它做展示，但不要拿它做下单准入判定（判断交给 Deduct 自己）。
   int64 remaining = 4;
 }
 

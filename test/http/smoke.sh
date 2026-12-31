@@ -88,12 +88,32 @@ echo "== 6. 扣减 -> 确认 -> 回滚（同一幂等键不可重复确认）"
 r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$SKU,\"warehouseId\":1,\"quantity\":5,\"orderNo\":\"SO-$RUN\"}" -H "x-request-no: ded-$RUN")
 eq "deduct=200" "$(status_of "$r")" 200
 has "走桶路径" "$(body_of "$r")" DEDUCTION_PATH_REDIS_BUCKET
+# 对外 remaining 是**全局**口径：桶余 15 + DB 可卖 80 = 95（只报桶余会报成 15）。
+has "remaining=95（桶余 15 + DB 80）" "$(body_of "$r")" '"remaining":"95'
 r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$SKU,\"warehouseId\":1,\"quantity\":5,\"orderNo\":\"SO-$RUN\"}" -H "x-request-no: ded-$RUN")
 eq "同键重放=200" "$(status_of "$r")" 200
+has "重放 remaining 与首次一致" "$(body_of "$r")" '"remaining":"95'
 r=$(http POST /api/v1/inventory/confirm "{\"orderNo\":\"SO-$RUN\",\"deductionRequestNo\":\"ded-$RUN\"}" -H "x-request-no: cfm-$RUN")
 eq "confirm=200" "$(status_of "$r")" 200
 r=$(http POST /api/v1/inventory/rollback "{\"orderNo\":\"SO-$RUN\",\"deductionRequestNo\":\"ded-$RUN\"}" -H "x-request-no: rbk-$RUN")
 eq "确认后回滚=200" "$(status_of "$r")" 200
+
+echo "== 6b. 对外剩余是全局口径（桶余 + DB 可卖），回滚后要跟着回来"
+RD_SKU=$((SKU + 5000))
+r=$(http POST /api/v1/inventory "{\"tenantId\":$TID,\"skuId\":$RD_SKU,\"warehouseId\":1,\"sq\":100}" -H "x-request-no: add-rd-$RUN")
+eq "add(rd)=200" "$(status_of "$r")" 200
+RD_ID=$(body_of "$r" | sed -n 's/.*"inventory_id":"\([0-9]*\)".*/\1/p')
+r=$(http POST /api/v1/inventory/lock "{\"inventoryId\":$RD_ID,\"lockQuantity\":20,\"bucketSize\":5}" -H "x-request-no: lock-rd-$RUN")
+eq "lock(rd)=200" "$(status_of "$r")" 200
+r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$RD_SKU,\"warehouseId\":1,\"quantity\":5,\"orderNo\":\"SO-RD-$RUN\"}" -H "x-request-no: ded-rd-$RUN")
+has "扣 5 后 remaining=95（15 桶 + 80 DB）" "$(body_of "$r")" '"remaining":"95'
+r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$RD_SKU,\"warehouseId\":1,\"quantity\":5,\"orderNo\":\"SO-RD-$RUN\"}" -H "x-request-no: ded-rd-$RUN")
+has "同键重放 remaining 不变" "$(body_of "$r")" '"remaining":"95'
+sleep 1
+r=$(http POST /api/v1/inventory/rollback "{\"orderNo\":\"SO-RD-$RUN\",\"deductionRequestNo\":\"ded-rd-$RUN\"}" -H "x-request-no: rbk-rd-$RUN")
+eq "回滚(rd)=200" "$(status_of "$r")" 200
+r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$RD_SKU,\"warehouseId\":1,\"quantity\":1,\"orderNo\":\"SO-RD2-$RUN\"}" -H "x-request-no: ded-rd2-$RUN")
+has "回滚后再扣 1 => remaining=99（回补给 sq）" "$(body_of "$r")" '"remaining":"99'
 
 echo "== 7. 库存不足（412）"
 r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$SKU,\"warehouseId\":1,\"quantity\":10000,\"orderNo\":\"SO-BIG-$RUN\"}" -H "x-request-no: ded-big-$RUN")

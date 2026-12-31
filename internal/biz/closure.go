@@ -165,9 +165,14 @@ func (u *Usecase) Handoff(ctx context.Context, in HandoffInput) (HandoffResult, 
 	}
 
 	if u.buckets != nil && res.ToLockOrderID > 0 && res.Carried > 0 {
+		// 交接只搬额度、不动 sq/lq 总和，所以新单的 db 可卖量快照就是当前 sq-lq。
+		inv, ierr := u.inv.GetInventory(ctx, from.InventoryID)
+		if ierr != nil {
+			return HandoffResult{}, ierr
+		}
 		// 新单先建桶，再删旧桶：反过来的话中间有一段时间没有任何桶，
 		// 所有请求都会掉进 409 BUCKET_CLOSED。
-		if ierr := u.initBuckets(ctx, res.ToLockOrderID, plan); ierr != nil {
+		if ierr = u.initBuckets(ctx, res.ToLockOrderID, plan, inv.Sellable()); ierr != nil {
 			slog.ErrorContext(ctx, "handoff bucket init failed", "err", ierr, "to", res.ToLockOrderID)
 			return HandoffResult{}, ErrUnknownOutcome
 		}
@@ -289,8 +294,13 @@ func (u *Usecase) rebuildOnce(ctx context.Context, lockOrderID int64) (int, int6
 		return 0, 0, ErrInvalidState
 	}
 	caps := splitEvenly(remaining, n, lo.BucketSize)
+	// 重建同时刷新 db 可卖量快照：桶路径要靠它把"桶余"折成对外全局剩余。
+	inv, err := u.inv.GetInventory(ctx, lo.InventoryID)
+	if err != nil {
+		return 0, 0, err
+	}
 	created, err := retry(ctx, func() (int, error) {
-		return u.buckets.Rebuild(ctx, lockOrderID, caps)
+		return u.buckets.Rebuild(ctx, lockOrderID, caps, inv.Sellable())
 	})
 	if err != nil {
 		return 0, 0, err

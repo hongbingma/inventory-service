@@ -3,7 +3,8 @@
 // 键布局（全部带同一个 hash tag，保证一个锁单的所有键落在同一 slot）：
 //
 //	inv:{ld<id>}:b<idx>      桶余量
-//	inv:{ld<id>}:r:<reqNo>   幂等标记，值 "bucket|totalAfter"，带 TTL
+//	inv:{ld<id>}:r:<reqNo>   幂等标记，值 "bucket|totalAfter|dbSellable"，带 TTL
+//	inv:{ld<id>}:db          db 可卖量快照（sq-lq），用于把"桶余"折成全局剩余
 //
 // 为什么是"一个锁单一个 slot"：跨桶 all-or-nothing 只能在同一个 Lua 脚本、
 // 同一 slot 里原子完成。代价是单锁单 TPS 被单 slot 限制（约 2–4 万/s），
@@ -101,7 +102,17 @@ func markerKey(lockOrderID int64, requestNo string) string {
 	return keyPrefix + tag(lockOrderID) + ":r:" + requestNo
 }
 
-func (b *Bucket) Init(ctx context.Context, lockOrderID int64, caps []int64) (int, error) {
+// dbKey 存这个锁单的"DB 可卖量"快照（sq-lq）。
+//
+// 为什么需要它：对外"剩余可售"是全局口径（桶余 + DB 可卖），而桶里只有自己那一份。
+// sq-lq 在锁单存续期内是稳定的（结算同时 sq-=x、lq-=x），所以建桶时写一次即可，
+// 由改动 sq 或 lq 的管理动作（划拨/回收/回填/调整）负责刷新。缺失时 Admit 返回
+// 快照缺失码，由 biz 从 DB 回填后重试，属于自愈路径。
+func dbKey(lockOrderID int64) string {
+	return keyPrefix + tag(lockOrderID) + ":db"
+}
+
+func (b *Bucket) Init(ctx context.Context, lockOrderID int64, caps []int64, dbSellable int64) (int, error) {
 	if len(caps) == 0 {
 		return 0, nil
 	}
@@ -111,6 +122,8 @@ func (b *Bucket) Init(ctx context.Context, lockOrderID int64, caps []int64) (int
 		keys[i] = bucketKey(lockOrderID, i)
 		args[i] = c
 	}
+	keys = append(keys, dbKey(lockOrderID))
+	args = append(args, dbSellable)
 	n, err := b.init.Run(ctx, b.rdb, keys, args...).Int()
 	if err != nil {
 		return 0, fmt.Errorf("%w: init: %v", biz.ErrBucketUnavailable, err)
@@ -118,7 +131,7 @@ func (b *Bucket) Init(ctx context.Context, lockOrderID int64, caps []int64) (int
 	return n, nil
 }
 
-func (b *Bucket) Rebuild(ctx context.Context, lockOrderID int64, caps []int64) (int, error) {
+func (b *Bucket) Rebuild(ctx context.Context, lockOrderID int64, caps []int64, dbSellable int64) (int, error) {
 	if len(caps) == 0 {
 		return 0, nil
 	}
@@ -128,11 +141,22 @@ func (b *Bucket) Rebuild(ctx context.Context, lockOrderID int64, caps []int64) (
 		keys[i] = bucketKey(lockOrderID, i)
 		args[i] = c
 	}
+	keys = append(keys, dbKey(lockOrderID))
+	args = append(args, dbSellable)
 	n, err := b.rebuild.Run(ctx, b.rdb, keys, args...).Int()
 	if err != nil {
 		return 0, fmt.Errorf("%w: rebuild: %v", biz.ErrBucketUnavailable, err)
 	}
 	return n, nil
+}
+
+// SetDBSellable 刷新 db 可卖量快照。任何改动 sq 或 lq 的管理动作在提交后调它，
+// 保证桶路径算出的"全局剩余"不落后于 DB 事实。
+func (b *Bucket) SetDBSellable(ctx context.Context, lockOrderID int64, dbSellable int64) error {
+	if err := b.rdb.Set(ctx, dbKey(lockOrderID), dbSellable, b.markerTTL).Err(); err != nil {
+		return fmt.Errorf("%w: set db snapshot: %v", biz.ErrBucketUnavailable, err)
+	}
+	return nil
 }
 
 // startIndex 用 request-no 决定从哪个桶开始扣，把并发摊到不同桶上。
@@ -153,11 +177,12 @@ func (b *Bucket) Admit(ctx context.Context, req biz.BucketRequest) (biz.BucketRe
 	n := int(req.BucketCount)
 	start := startIndex(req.RequestNo, req.BucketCount)
 
-	keys := make([]string, 0, n+1)
+	keys := make([]string, 0, n+2)
 	keys = append(keys, markerKey(req.LockOrderID, req.RequestNo))
 	for i := 0; i < n; i++ {
 		keys = append(keys, bucketKey(req.LockOrderID, (start+i)%n))
 	}
+	keys = append(keys, dbKey(req.LockOrderID))
 
 	raw, err := b.deduct.Run(ctx, b.rdb, keys, req.Quantity, int(b.markerTTL.Seconds())).Result()
 	if err != nil {
@@ -167,15 +192,16 @@ func (b *Bucket) Admit(ctx context.Context, req biz.BucketRequest) (biz.BucketRe
 	}
 
 	arr, ok := raw.([]any)
-	if !ok || len(arr) < 2 {
+	if !ok || len(arr) < 4 {
 		return biz.BucketResult{}, fmt.Errorf("%w: 脚本返回值异常 %v", biz.ErrBucketUnavailable, raw)
 	}
 	code, ok1 := arr[0].(int64)
 	total, ok2 := arr[1].(int64)
-	if !ok1 || !ok2 {
+	dbSellable, ok3 := arr[3].(int64)
+	if !ok1 || !ok2 || !ok3 {
 		return biz.BucketResult{}, fmt.Errorf("%w: 脚本返回值类型异常 %v", biz.ErrBucketUnavailable, raw)
 	}
-	res := biz.BucketResult{Code: int(code), Remaining: total}
+	res := biz.BucketResult{Code: int(code), Remaining: total, DBSellable: dbSellable}
 	if res.Code == biz.BucketLost {
 		return res, biz.ErrBucketLost
 	}
@@ -209,9 +235,12 @@ func (b *Bucket) Remaining(ctx context.Context, lockOrderID int64, bucketCount i
 	return total, nil
 }
 
-// Drop 只删桶键，保留 :r: 幂等标记：桶里的余量已经作废，
+// Drop 只删桶键与 db 快照，保留 :r: 幂等标记：桶里的余量已经作废，
 // 但"哪些 request-no 已经扣过"必须还记得（否则回收后同键重试会再扣一次额度）。
 func (b *Bucket) Drop(ctx context.Context, lockOrderID int64) error {
+	if err := b.rdb.Del(ctx, dbKey(lockOrderID)).Err(); err != nil {
+		return fmt.Errorf("%w: del db snapshot: %v", biz.ErrBucketUnavailable, err)
+	}
 	return b.scanDel(ctx, keyPrefix+tag(lockOrderID)+":b*")
 }
 

@@ -134,6 +134,10 @@ func (u *Usecase) AdjustInventory(ctx context.Context, cmd AdjustCmd) (AdjustRes
 		res = AdjustResult{InventoryID: cmd.InventoryID, Before: before, After: after}
 		return nil
 	})
+	if err == nil {
+		// sq 被改了：桶路径的"全局剩余"快照必须重算，否则对外剩余会一直用旧值。
+		u.refreshDBSnapshot(ctx, cmd.InventoryID)
+	}
 	return res, err
 }
 
