@@ -148,13 +148,17 @@ func emitAccess(logger *slog.Logger, ctx context.Context, kind, op string, req a
 	// 级别按语义分档，而不是"有错就 ERROR"：
 	// 4xx 是客户端/业务正常分支（库存不足、幂等键缺失），打成 ERROR 会让告警天天响；
 	// 5xx 才是服务自己的问题，必须 ERROR + 进告警通道。
+	//
+	// 两个例外，都属于"调用方/预算"侧而不是服务端缺陷：
+	//   499 CLIENT_CLOSED —— 对面先走了（客户端取消、压测窗口收尾），应答根本没人读；
+	//   504 TIMEOUT       —— 等的时候预算用尽，降级为 WARN，但仍计进指标看比例。
 	switch {
 	case panicked:
 		attrs = append(attrs, "err", err)
 		logger.Error("handler panicked", attrs...)
 	case err == nil:
 		logger.Warn("slow request", attrs...)
-	case code >= 500:
+	case code >= 500 && code != 504:
 		attrs = append(attrs, "err", err)
 		logger.Error("request failed", attrs...)
 	default:

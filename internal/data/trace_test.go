@@ -35,12 +35,12 @@ func (f *fakeSink) ObserveRedis(cmd string, seconds float64) {
 	}
 }
 
-func newRecorder(t *testing.T) (*tracetest.SpanRecorder, sdktrace.TracerProvider) {
+func newRecorder(t *testing.T) (*tracetest.SpanRecorder, *sdktrace.TracerProvider) {
 	t.Helper()
 	rec := tracetest.NewSpanRecorder()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
 	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
-	return rec, *tp
+	return rec, tp
 }
 
 func attrMap(s sdktrace.ReadOnlySpan) map[string]string {

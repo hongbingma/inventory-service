@@ -40,6 +40,8 @@ var messages = map[v1.ErrorReason]string{
 	v1.ErrorReason_ERROR_REASON_REQUEST_NO_INVALID: "幂等键 x-request-no 不合法：仅允许字母数字与 -_，长度 8..64",
 	v1.ErrorReason_ERROR_REASON_RATE_LIMITED:       "请求受限，请退避后用同一 x-request-no 重试",
 	v1.ErrorReason_ERROR_REASON_INTERNAL:           "内部错误",
+	v1.ErrorReason_ERROR_REASON_CLIENT_CLOSED:      "调用方已关闭请求",
+	v1.ErrorReason_ERROR_REASON_TIMEOUT:            "请求超出预算，请用同一 x-request-no 重试",
 }
 
 var (

@@ -68,6 +68,14 @@ const (
 	ErrorReason_ERROR_REASON_RATE_LIMITED ErrorReason = 1012
 	// 内部错误（不可归因） | 上报，附 trace id | *
 	ErrorReason_ERROR_REASON_INTERNAL ErrorReason = 1013
+	// 调用方已关闭请求（客户端取消、连接断开、压测窗口收尾） | 不要重试；这不是服务端故障 | *
+	// 499 是 nginx 的非标准码，kratos 把它映射到 gRPC Canceled；语义是"对面先走了"，
+	// 不是"我们出错"。这条单独存在的意义：别让取消污染 5xx 错误率与告警。
+	ErrorReason_ERROR_REASON_CLIENT_CLOSED ErrorReason = 1014
+	// 请求超出预算（调用方 deadline 或服务端处理超时） | 用同一 x-request-no 重试，落账按幂等键判定 | *
+	// 504 在 kratos 里映射到 gRPC DeadlineExceeded。和 INTERNAL 的区别是"重试安全"：
+	// 这类失败发生在等待阶段，写盘结果由幂等键收敛，不是一个不知道坏在哪的内部错误。
+	ErrorReason_ERROR_REASON_TIMEOUT ErrorReason = 1015
 )
 
 // Enum value maps for ErrorReason.
@@ -87,6 +95,8 @@ var (
 		1011: "ERROR_REASON_REQUEST_NO_INVALID",
 		1012: "ERROR_REASON_RATE_LIMITED",
 		1013: "ERROR_REASON_INTERNAL",
+		1014: "ERROR_REASON_CLIENT_CLOSED",
+		1015: "ERROR_REASON_TIMEOUT",
 	}
 	ErrorReason_value = map[string]int32{
 		"ERROR_REASON_UNSPECIFIED":        0,
@@ -103,6 +113,8 @@ var (
 		"ERROR_REASON_REQUEST_NO_INVALID": 1011,
 		"ERROR_REASON_RATE_LIMITED":       1012,
 		"ERROR_REASON_INTERNAL":           1013,
+		"ERROR_REASON_CLIENT_CLOSED":      1014,
+		"ERROR_REASON_TIMEOUT":            1015,
 	}
 )
 
@@ -221,7 +233,7 @@ const file_inventory_v1_errors_proto_rawDesc = "" +
 	"\bmetadata\x18\x04 \x03(\v2!.inventory.v1.Error.MetadataEntryR\bmetadata\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*\xb9\x04\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*\x81\x05\n" +
 	"\vErrorReason\x12\x1c\n" +
 	"\x18ERROR_REASON_UNSPECIFIED\x10\x00\x12*\n" +
 	"\x1fERROR_REASON_INSUFFICIENT_STOCK\x10\xe9\a\x1a\x04\xa8E\x9c\x03\x12%\n" +
@@ -236,7 +248,9 @@ const file_inventory_v1_errors_proto_rawDesc = "" +
 	"\x1fERROR_REASON_REQUEST_NO_MISSING\x10\xf2\a\x1a\x04\xa8E\x90\x03\x12*\n" +
 	"\x1fERROR_REASON_REQUEST_NO_INVALID\x10\xf3\a\x1a\x04\xa8E\x90\x03\x12$\n" +
 	"\x19ERROR_REASON_RATE_LIMITED\x10\xf4\a\x1a\x04\xa8E\xad\x03\x12 \n" +
-	"\x15ERROR_REASON_INTERNAL\x10\xf5\a\x1a\x04\xa8E\xf4\x03\x1a\x04\xa0E\xf4\x03B=Z;github.com/hongbingma/inventory-service/api/inventory/v1;v1b\x06proto3"
+	"\x15ERROR_REASON_INTERNAL\x10\xf5\a\x1a\x04\xa8E\xf4\x03\x12%\n" +
+	"\x1aERROR_REASON_CLIENT_CLOSED\x10\xf6\a\x1a\x04\xa8E\xf3\x03\x12\x1f\n" +
+	"\x14ERROR_REASON_TIMEOUT\x10\xf7\a\x1a\x04\xa8E\xf8\x03\x1a\x04\xa0E\xf4\x03B=Z;github.com/hongbingma/inventory-service/api/inventory/v1;v1b\x06proto3"
 
 var (
 	file_inventory_v1_errors_proto_rawDescOnce sync.Once

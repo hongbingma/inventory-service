@@ -2,7 +2,7 @@
   "swagger": "2.0",
   "info": {
     "title": "热点库存服务 API",
-    "description": "Redis 分桶扣减 + PostgreSQL 合并结算的热点库存服务。\n\n## 三条必须先读懂的设计约束\n\n1. **只有 `deduct`（以及 `lock`）在热路径上**：Redis 只做计数准入，DB 只做单据做账，两边靠水位幂等结算对齐。\n2. **`sq` 含 `lq`**：`lq` 是已划拨未结算的信用额度。结算做 `sq -= δ` 且 `lq -= δ`；回收只做 `lq -= released`，`sq` 不动 —— 把回收写成 `sq += released` 会凭空多卖。\n3. **幂等键只在请求头 `x-request-no`**：长度 8..64、字符集 `[A-Za-z0-9-_]`。只读与运营接口不要求它，它们靠自身状态幂等。\n\n## int64 的序列化\n\n用 protojson 编解码，`int64` 在 JSON 里是**字符串**（如 `\"123\"`），这是 proto 规范要求，不是笔误。\n\n错误码统一在 `api/inventory/v1/errors.proto` 定义，见 [错误码目录](/docs/errors.md)。\n\n## 字段命名\n\n本文件里的字段用 proto 原名（snake_case）。protojson 解析时不区分 snake_case 与 lowerCamel，响应默认输出 lowerCamel —— 生成客户端时按你所用工具的规范来，别拿文档里的字段名去硬拼接。\n\n## 错误语义\n\n| HTTP | reason | 含义 |\n|---|---|---|\n| 400 | `DUPLICATE_CONFLICT` | 幂等键重复但请求体不一致 |\n| 400 | `INVALID_ARGUMENT` | 请求参数不合法（metadata.field 给出字段名） |\n| 400 | `REQUEST_NO_INVALID` | 幂等键格式非法（仅字母数字与 -_，长度 8..64） |\n| 400 | `REQUEST_NO_MISSING` | 缺少幂等键 x-request-no |\n| 404 | `NOT_FOUND` | 库存/锁单不存在 |\n| 409 | `LOCK_BUSY` | 库存行正忙（锁等待超时或死锁被回滚） |\n| 409 | `LOCK_NOT_READY` | 静默期未过，锁单还不到可回收时刻 |\n| 409 | `STATE_CONFLICT` | 单据状态不允许该操作（如已确认的单不能回滚） |\n| 412 | `INSUFFICIENT_STOCK` | 可售库存不足 |\n| 429 | `RATE_LIMITED` | 触发限流 |\n| 500 | `INTERNAL` | 内部错误（不可归因） |\n| 503 | `BUCKET_CLOSED` | 分桶已关闭（锁单进入结算） |\n| 503 | `OUTCOME_UNKNOWN` | 结局未知（事务提交结果无法判定） |\n\n完整目录（含 metadata 约定与使用纪律）见 [错误码目录](/docs/errors.md)。\n",
+    "description": "Redis 分桶扣减 + PostgreSQL 合并结算的热点库存服务。\n\n## 三条必须先读懂的设计约束\n\n1. **只有 `deduct`（以及 `lock`）在热路径上**：Redis 只做计数准入，DB 只做单据做账，两边靠水位幂等结算对齐。\n2. **`sq` 含 `lq`**：`lq` 是已划拨未结算的信用额度。结算做 `sq -= δ` 且 `lq -= δ`；回收只做 `lq -= released`，`sq` 不动 —— 把回收写成 `sq += released` 会凭空多卖。\n3. **幂等键只在请求头 `x-request-no`**：长度 8..64、字符集 `[A-Za-z0-9-_]`。只读与运营接口不要求它，它们靠自身状态幂等。\n\n## int64 的序列化\n\n用 protojson 编解码，`int64` 在 JSON 里是**字符串**（如 `\"123\"`），这是 proto 规范要求，不是笔误。\n\n错误码统一在 `api/inventory/v1/errors.proto` 定义，见 [错误码目录](/docs/errors.md)。\n\n## 字段命名\n\n本文件里的字段用 proto 原名（snake_case）。protojson 解析时不区分 snake_case 与 lowerCamel，响应默认输出 lowerCamel —— 生成客户端时按你所用工具的规范来，别拿文档里的字段名去硬拼接。\n\n## 错误语义\n\n| HTTP | reason | 含义 |\n|---|---|---|\n| 400 | `DUPLICATE_CONFLICT` | 幂等键重复但请求体不一致 |\n| 400 | `INVALID_ARGUMENT` | 请求参数不合法（metadata.field 给出字段名） |\n| 400 | `REQUEST_NO_INVALID` | 幂等键格式非法（仅字母数字与 -_，长度 8..64） |\n| 400 | `REQUEST_NO_MISSING` | 缺少幂等键 x-request-no |\n| 404 | `NOT_FOUND` | 库存/锁单不存在 |\n| 409 | `LOCK_BUSY` | 库存行正忙（锁等待超时或死锁被回滚） |\n| 409 | `LOCK_NOT_READY` | 静默期未过，锁单还不到可回收时刻 |\n| 409 | `STATE_CONFLICT` | 单据状态不允许该操作（如已确认的单不能回滚） |\n| 412 | `INSUFFICIENT_STOCK` | 可售库存不足 |\n| 429 | `RATE_LIMITED` | 触发限流 |\n| 499 | `CLIENT_CLOSED` | 调用方已关闭请求（客户端取消、连接断开、压测窗口收尾） |\n| 500 | `INTERNAL` | 内部错误（不可归因） |\n| 503 | `BUCKET_CLOSED` | 分桶已关闭（锁单进入结算） |\n| 503 | `OUTCOME_UNKNOWN` | 结局未知（事务提交结果无法判定） |\n| 504 | `TIMEOUT` | 请求超出预算（调用方 deadline 或服务端处理超时） |\n\n完整目录（含 metadata 约定与使用纪律）见 [错误码目录](/docs/errors.md)。\n",
     "version": "0.7.0"
   },
   "tags": [
@@ -47,7 +47,7 @@
     "/api/v1/auto-lock-plans": {
       "get": {
         "summary": "列出排期",
-        "description": "limit 0 取默认，上限 500。\n\n列出排期。\n路径不能挂在 /api/v1/inventory/ 下：GET /api/v1/inventory/{inventory_id} 会把\n\"plans\" 当成 inventory_id 解析，直接 400 CODEC（踩过）。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "limit 0 取默认，上限 500。\n\n列出排期。\n路径不能挂在 /api/v1/inventory/ 下：GET /api/v1/inventory/{inventory_id} 会把\n\"plans\" 当成 inventory_id 解析，直接 400 CODEC（踩过）。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `CLIENT_CLOSED`（499）：调用方已关闭请求（客户端取消、连接断开、压测窗口收尾）\n- `INTERNAL`（500）：内部错误（不可归因）\n- `TIMEOUT`（504）：请求超出预算（调用方 deadline 或服务端处理超时）\n",
         "operationId": "Inventory_ListAutoLockPlans",
         "responses": {
           "200": {
@@ -116,7 +116,7 @@
     "/api/v1/inventory": {
       "post": {
         "summary": "新建库存",
-        "description": "业务键 (tenant,sku,warehouse) 冲突时返回既有行并 created=false，不报错。\n\n===== 阶段 6：库存维护 + 运营三件套（merge / recycle / adjust）=====\n新建库存行（业务键重复时返回现有行，created=false）\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "业务键 (tenant,sku,warehouse) 冲突时返回既有行并 created=false，不报错。\n\n===== 阶段 6：库存维护 + 运营三件套（merge / recycle / adjust）=====\n新建库存行（业务键重复时返回现有行，created=false）\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `RATE_LIMITED`（429）：触发限流\n- `CLIENT_CLOSED`（499）：调用方已关闭请求（客户端取消、连接断开、压测窗口收尾）\n- `INTERNAL`（500）：内部错误（不可归因）\n- `TIMEOUT`（504）：请求超出预算（调用方 deadline 或服务端处理超时）\n",
         "operationId": "Inventory_AddInventory",
         "responses": {
           "200": {
@@ -193,7 +193,7 @@
     "/api/v1/inventory/adjust": {
       "post": {
         "summary": "人工调整",
-        "description": "唯一允许直接改 sq/wq/oq/lq 的入口：行锁 + 不变量校验 + 审计表留痕，三件事同一事务。\n\n人工调整（唯一允许直接改 sq/wq/oq/lq 的入口，强制审计）\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
+        "description": "唯一允许直接改 sq/wq/oq/lq 的入口：行锁 + 不变量校验 + 审计表留痕，三件事同一事务。\n\n人工调整（唯一允许直接改 sq/wq/oq/lq 的入口，强制审计）\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `CLIENT_CLOSED`（499）：调用方已关闭请求（客户端取消、连接断开、压测窗口收尾）\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n- `TIMEOUT`（504）：请求超出预算（调用方 deadline 或服务端处理超时）\n",
         "operationId": "Inventory_AdjustInventory",
         "responses": {
           "200": {
@@ -270,7 +270,7 @@
     "/api/v1/inventory/batch": {
       "post": {
         "summary": "批量新建库存",
-        "description": "逐条给结论（outcomes 与 items 等长）；一条脏数据不连坐整批。\n\n批量新建（逐条结论，不连坐）\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
+        "description": "逐条给结论（outcomes 与 items 等长）；一条脏数据不连坐整批。\n\n批量新建（逐条结论，不连坐）\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `RATE_LIMITED`（429）：触发限流\n- `CLIENT_CLOSED`（499）：调用方已关闭请求（客户端取消、连接断开、压测窗口收尾）\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n- `TIMEOUT`（504）：请求超出预算（调用方 deadline 或服务端处理超时）\n",
         "operationId": "Inventory_BatchAddInventory",
         "responses": {
           "200": {
@@ -347,7 +347,7 @@
     "/api/v1/inventory/batch-get": {
       "post": {
         "summary": "批量查询库存",
-        "description": "按 id 批量查；查不到的落 missing_ids，不伪造空行。\n\n批量查询（按 id）\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "按 id 批量查；查不到的落 missing_ids，不伪造空行。\n\n批量查询（按 id）\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `CLIENT_CLOSED`（499）：调用方已关闭请求（客户端取消、连接断开、压测窗口收尾）\n- `INTERNAL`（500）：内部错误（不可归因）\n- `TIMEOUT`（504）：请求超出预算（调用方 deadline 或服务端处理超时）\n",
         "operationId": "Inventory_BatchGetInventory",
         "responses": {
           "200": {
@@ -417,7 +417,7 @@
     "/api/v1/inventory/confirm": {
       "post": {
         "summary": "确认扣减",
-        "description": "把已扣减的单据置为确认终态。\n\n支付确认：wq -> oq\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
+        "description": "把已扣减的单据置为确认终态。\n\n支付确认：wq -> oq\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `CLIENT_CLOSED`（499）：调用方已关闭请求（客户端取消、连接断开、压测窗口收尾）\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n- `TIMEOUT`（504）：请求超出预算（调用方 deadline 或服务端处理超时）\n",
         "operationId": "Inventory_Confirm",
         "responses": {
           "200": {
@@ -494,7 +494,7 @@
     "/api/v1/inventory/deduct": {
       "post": {
         "summary": "扣减",
-        "description": "热路径：Redis 分桶准入 + DB 单据记账。bucket 路径不落明细行，db 路径落一行明细。\n\n下单扣减\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `INSUFFICIENT_STOCK`（412）：可售库存不足\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `BUCKET_CLOSED`（503）：分桶已关闭（锁单进入结算）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
+        "description": "热路径：Redis 分桶准入 + DB 单据记账。bucket 路径不落明细行，db 路径落一行明细。\n\n下单扣减\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `INSUFFICIENT_STOCK`（412）：可售库存不足\n- `RATE_LIMITED`（429）：触发限流\n- `CLIENT_CLOSED`（499）：调用方已关闭请求（客户端取消、连接断开、压测窗口收尾）\n- `INTERNAL`（500）：内部错误（不可归因）\n- `BUCKET_CLOSED`（503）：分桶已关闭（锁单进入结算）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n- `TIMEOUT`（504）：请求超出预算（调用方 deadline 或服务端处理超时）\n",
         "operationId": "Inventory_Deduct",
         "responses": {
           "200": {
@@ -571,7 +571,7 @@
     "/api/v1/inventory/lock": {
       "post": {
         "summary": "创建锁单",
-        "description": "把库存的一部分额度划给一次活动：DB 记 lq，Redis 建桶。\n\n预锁库存：sq 不动，lq 增加，初始化 Redis 分桶\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `INSUFFICIENT_STOCK`（412）：可售库存不足\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
+        "description": "把库存的一部分额度划给一次活动：DB 记 lq，Redis 建桶。\n\n预锁库存：sq 不动，lq 增加，初始化 Redis 分桶\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `INSUFFICIENT_STOCK`（412）：可售库存不足\n- `RATE_LIMITED`（429）：触发限流\n- `CLIENT_CLOSED`（499）：调用方已关闭请求（客户端取消、连接断开、压测窗口收尾）\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n- `TIMEOUT`（504）：请求超出预算（调用方 deadline 或服务端处理超时）\n",
         "operationId": "Inventory_Lock",
         "responses": {
           "200": {
@@ -648,7 +648,7 @@
     "/api/v1/inventory/lock/{lock_order_id}/buckets/rebuild": {
       "post": {
         "summary": "重建桶",
-        "description": "桶丢了（Redis 重启/被驱逐）时按 DB 水位重建，幂等。\n\n桶重建：以 DB 事实为准恢复桶（桶被驱逐/Redis 丢数据时用）。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "桶丢了（Redis 重启/被驱逐）时按 DB 水位重建，幂等。\n\n桶重建：以 DB 事实为准恢复桶（桶被驱逐/Redis 丢数据时用）。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `CLIENT_CLOSED`（499）：调用方已关闭请求（客户端取消、连接断开、压测窗口收尾）\n- `INTERNAL`（500）：内部错误（不可归因）\n- `TIMEOUT`（504）：请求超出预算（调用方 deadline 或服务端处理超时）\n",
         "operationId": "Inventory_RebuildBuckets",
         "responses": {
           "200": {
@@ -725,7 +725,7 @@
     "/api/v1/inventory/lock/{lock_order_id}/close": {
       "post": {
         "summary": "关桶",
-        "description": "停止往桶里放新额度并进入静默期；静默期内仍允许落账。\n\n关桶：此后不再有新请求走这个锁单的桶路径，静默期内仍允许在途落账。\n幂等：已关/已回收都返回当前状态，不报错。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "停止往桶里放新额度并进入静默期；静默期内仍允许落账。\n\n关桶：此后不再有新请求走这个锁单的桶路径，静默期内仍允许在途落账。\n幂等：已关/已回收都返回当前状态，不报错。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `CLIENT_CLOSED`（499）：调用方已关闭请求（客户端取消、连接断开、压测窗口收尾）\n- `INTERNAL`（500）：内部错误（不可归因）\n- `TIMEOUT`（504）：请求超出预算（调用方 deadline 或服务端处理超时）\n",
         "operationId": "Inventory_CloseLockOrder",
         "responses": {
           "200": {
@@ -802,7 +802,7 @@
     "/api/v1/inventory/lock/{lock_order_id}/handoff": {
       "post": {
         "summary": "交接",
-        "description": "把未结算量继承给一个新锁单，旧锁单直接置回收态。\n\n交接：把已关桶锁单的剩余额度转给新锁单，lq 不动。前置同回收（已关桶 + 静默期已过）。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `LOCK_NOT_READY`（409）：静默期未过，锁单还不到可回收时刻\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "把未结算量继承给一个新锁单，旧锁单直接置回收态。\n\n交接：把已关桶锁单的剩余额度转给新锁单，lq 不动。前置同回收（已关桶 + 静默期已过）。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `LOCK_NOT_READY`（409）：静默期未过，锁单还不到可回收时刻\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `CLIENT_CLOSED`（499）：调用方已关闭请求（客户端取消、连接断开、压测窗口收尾）\n- `INTERNAL`（500）：内部错误（不可归因）\n- `TIMEOUT`（504）：请求超出预算（调用方 deadline 或服务端处理超时）\n",
         "operationId": "Inventory_HandoffLockOrder",
         "responses": {
           "200": {
@@ -879,7 +879,7 @@
     "/api/v1/inventory/lock/{lock_order_id}/reclaim": {
       "post": {
         "summary": "回收",
-        "description": "静默期后把桶里剩余额度归还库存：只减 lq，sq 不动。\n\n回收：静默期后结算最后一批，把未售出的额度从 lq 摘掉。\n静默期未过返回 409 LOCK_NOT_READY（语义是\"稍后重试\"，不是失败）。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `LOCK_NOT_READY`（409）：静默期未过，锁单还不到可回收时刻\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "静默期后把桶里剩余额度归还库存：只减 lq，sq 不动。\n\n回收：静默期后结算最后一批，把未售出的额度从 lq 摘掉。\n静默期未过返回 409 LOCK_NOT_READY（语义是\"稍后重试\"，不是失败）。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `LOCK_NOT_READY`（409）：静默期未过，锁单还不到可回收时刻\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `CLIENT_CLOSED`（499）：调用方已关闭请求（客户端取消、连接断开、压测窗口收尾）\n- `INTERNAL`（500）：内部错误（不可归因）\n- `TIMEOUT`（504）：请求超出预算（调用方 deadline 或服务端处理超时）\n",
         "operationId": "Inventory_ReclaimLockOrder",
         "responses": {
           "200": {
@@ -956,7 +956,7 @@
     "/api/v1/inventory/lock/{lock_order_id}/reconcile": {
       "post": {
         "summary": "对账锁单",
-        "description": "只读只报不修；findings 为空表示一致。\n\n===== 阶段 5：对账与排期自动锁 =====\n对账是只读的：发现差异只报告，不自动修。自动修会把\"有人直连改库\"这类\n需要人看的证据擦掉。修账动作只允许 rebuild（以 DB 为准恢复缓存）。\n对账一张锁单：DB 账目 + Redis 桶余量\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "只读只报不修；findings 为空表示一致。\n\n===== 阶段 5：对账与排期自动锁 =====\n对账是只读的：发现差异只报告，不自动修。自动修会把\"有人直连改库\"这类\n需要人看的证据擦掉。修账动作只允许 rebuild（以 DB 为准恢复缓存）。\n对账一张锁单：DB 账目 + Redis 桶余量\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `RATE_LIMITED`（429）：触发限流\n- `CLIENT_CLOSED`（499）：调用方已关闭请求（客户端取消、连接断开、压测窗口收尾）\n- `INTERNAL`（500）：内部错误（不可归因）\n- `TIMEOUT`（504）：请求超出预算（调用方 deadline 或服务端处理超时）\n",
         "operationId": "Inventory_ReconcileLockOrder",
         "responses": {
           "200": {
@@ -1025,7 +1025,7 @@
     "/api/v1/inventory/plans": {
       "post": {
         "summary": "建自动锁排期",
-        "description": "按周期自动建锁单。next_run_at 由一条认领语句原子推进（FOR UPDATE SKIP LOCKED），多实例安全。\n\n建一条排期自动划拨（到点才建锁单，不提前冻结额度）\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "按周期自动建锁单。next_run_at 由一条认领语句原子推进（FOR UPDATE SKIP LOCKED），多实例安全。\n\n建一条排期自动划拨（到点才建锁单，不提前冻结额度）\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `CLIENT_CLOSED`（499）：调用方已关闭请求（客户端取消、连接断开、压测窗口收尾）\n- `INTERNAL`（500）：内部错误（不可归因）\n- `TIMEOUT`（504）：请求超出预算（调用方 deadline 或服务端处理超时）\n",
         "operationId": "Inventory_CreateAutoLockPlan",
         "responses": {
           "200": {
@@ -1095,7 +1095,7 @@
     "/api/v1/inventory/rollback": {
       "post": {
         "summary": "回滚扣减",
-        "description": "把已扣减的量归还到原池（bucket 归还桶，db 归还库存行）。\n\n取消回补：wq/oq -> sq\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
+        "description": "把已扣减的量归还到原池（bucket 归还桶，db 归还库存行）。\n\n取消回补：wq/oq -> sq\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `CLIENT_CLOSED`（499）：调用方已关闭请求（客户端取消、连接断开、压测窗口收尾）\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n- `TIMEOUT`（504）：请求超出预算（调用方 deadline 或服务端处理超时）\n",
         "operationId": "Inventory_Rollback",
         "responses": {
           "200": {
@@ -1172,7 +1172,7 @@
     "/api/v1/inventory/{inventory_id}": {
       "get": {
         "summary": "查询库存",
-        "description": "只读，走 DB 状态读（FOR SHARE）；不要求幂等键，也不单独限流。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "只读，走 DB 状态读（FOR SHARE）；不要求幂等键，也不单独限流。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `RATE_LIMITED`（429）：触发限流\n- `CLIENT_CLOSED`（499）：调用方已关闭请求（客户端取消、连接断开、压测窗口收尾）\n- `INTERNAL`（500）：内部错误（不可归因）\n- `TIMEOUT`（504）：请求超出预算（调用方 deadline 或服务端处理超时）\n",
         "operationId": "Inventory_Get",
         "responses": {
           "200": {
@@ -1241,7 +1241,7 @@
     "/api/v1/inventory/{inventory_id}/merge": {
       "post": {
         "summary": "合并结算",
-        "description": "把该库存下所有生效锁单的未结算明细现在一次性搬进 DB，不等后台结算周期。\n\n合并结算：把该库存下所有生效锁单的未结算明细现在就搬进 DB\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "把该库存下所有生效锁单的未结算明细现在一次性搬进 DB，不等后台结算周期。\n\n合并结算：把该库存下所有生效锁单的未结算明细现在就搬进 DB\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `CLIENT_CLOSED`（499）：调用方已关闭请求（客户端取消、连接断开、压测窗口收尾）\n- `INTERNAL`（500）：内部错误（不可归因）\n- `TIMEOUT`（504）：请求超出预算（调用方 deadline 或服务端处理超时）\n",
         "operationId": "Inventory_MergeInventory",
         "responses": {
           "200": {
@@ -1310,7 +1310,7 @@
     "/api/v1/inventory/{inventory_id}/reconcile": {
       "post": {
         "summary": "对账库存",
-        "description": "核对 sq/wq/oq/lq 恒等式与各锁单；只读。\n\n对账一个库存：inventory.lq 是否等于所有未终态锁单的剩余额度之和\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "核对 sq/wq/oq/lq 恒等式与各锁单；只读。\n\n对账一个库存：inventory.lq 是否等于所有未终态锁单的剩余额度之和\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `RATE_LIMITED`（429）：触发限流\n- `CLIENT_CLOSED`（499）：调用方已关闭请求（客户端取消、连接断开、压测窗口收尾）\n- `INTERNAL`（500）：内部错误（不可归因）\n- `TIMEOUT`（504）：请求超出预算（调用方 deadline 或服务端处理超时）\n",
         "operationId": "Inventory_ReconcileInventory",
         "responses": {
           "200": {
@@ -1379,7 +1379,7 @@
     "/api/v1/inventory/{inventory_id}/recycle": {
       "post": {
         "summary": "批量回收",
-        "description": "静默期已过的锁单现在收掉；inventory_id=0 表示全部。\n\n批量回收：静默期已过的锁单现在收掉（inventory_id=0 表示全部）\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "静默期已过的锁单现在收掉；inventory_id=0 表示全部。\n\n批量回收：静默期已过的锁单现在收掉（inventory_id=0 表示全部）\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `CLIENT_CLOSED`（499）：调用方已关闭请求（客户端取消、连接断开、压测窗口收尾）\n- `INTERNAL`（500）：内部错误（不可归因）\n- `TIMEOUT`（504）：请求超出预算（调用方 deadline 或服务端处理超时）\n",
         "operationId": "Inventory_RecycleInventory",
         "responses": {
           "200": {
@@ -1926,7 +1926,9 @@
         "REQUEST_NO_MISSING",
         "REQUEST_NO_INVALID",
         "RATE_LIMITED",
-        "INTERNAL"
+        "INTERNAL",
+        "CLIENT_CLOSED",
+        "TIMEOUT"
       ],
       "description": "错误码目录。调用方按 reason 分支；完整语义见 /docs/errors.md。",
       "title": "错误目录（单一真源）。",
@@ -1943,7 +1945,9 @@
         "400 · 缺少幂等键 x-request-no",
         "400 · 幂等键格式非法（仅字母数字与 -_，长度 8..64）",
         "429 · 触发限流",
-        "500 · 内部错误（不可归因）"
+        "500 · 内部错误（不可归因）",
+        "499 · 调用方已关闭请求（客户端取消、连接断开、压测窗口收尾）",
+        "504 · 请求超出预算（调用方 deadline 或服务端处理超时）"
       ]
     },
     "GetReply": {

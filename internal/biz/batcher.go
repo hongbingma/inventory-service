@@ -3,6 +3,7 @@ package biz
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sort"
 	"sync"
@@ -72,7 +73,13 @@ func (b *BatchWriter) Submit(ctx context.Context, cmd BatchDeductCmd) (DeductRes
 	case r := <-it.resp:
 		return r.res, r.err
 	case <-ctx.Done():
-		return DeductResult{}, ctx.Err()
+		// 走到这里说明条目**已经进批**（run 循环取走了它，写盘一定会发生），
+		// 只是我们没等到结果 —— 对调用方来说是"结局未知"。
+		//
+		// 两个事实都要留在错误链上：ErrUnknownOutcome 表示"可能已落账、同键重试安全"，
+		// ctx.Err() 表示"是它先走的"。service 侧按 ctx 优先映射成 499/504（可重试的
+		// 调用方/预算语义），日志与测试仍能用 errors.Is 认出"可能已落账"。
+		return DeductResult{}, fmt.Errorf("%w: %w", ErrUnknownOutcome, ctx.Err())
 	case <-b.quit:
 		return DeductResult{}, ErrRetryable
 	}

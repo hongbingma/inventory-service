@@ -18,6 +18,8 @@
 | `REQUEST_NO_INVALID` | 400 | 幂等键格式非法（仅字母数字与 -_，长度 8..64） | 修正请求头 | 所有写接口（带 x-request-no 的接口） |
 | `RATE_LIMITED` | 429 | 触发限流 | 按 metadata.retry_after 秒退避后用同一 x-request-no 重试 | 全部接口 |
 | `INTERNAL` | 500 | 内部错误（不可归因） | 上报，附 trace id | 全部接口 |
+| `CLIENT_CLOSED` | 499 | 调用方已关闭请求（客户端取消、连接断开、压测窗口收尾） | 不要重试；这不是服务端故障 | 全部接口 |
+| `TIMEOUT` | 504 | 请求超出预算（调用方 deadline 或服务端处理超时） | 用同一 x-request-no 重试，落账按幂等键判定 | 全部接口 |
 
 > 状态码来自 `[(errors.code) = N]` 注解，不是注释文本；本表的 HTTP 列与运行时读的是同一份数据。
 

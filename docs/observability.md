@@ -84,6 +84,8 @@ observability:
 | 场景 | 级别 | 说明 |
 | --- | --- | --- |
 | 5xx | ERROR | 进告警通道 |
+| **499 `CLIENT_CLOSED`** | WARN | 对面先走了（客户端取消、连接断开、压测窗口收尾）。应答没人读，也不是服务端故障 |
+| **504 `TIMEOUT`** | WARN | 等的时候预算用尽（调用方 deadline 或本服务 `request_timeout`）。计进指标看比例，但不该进"服务端缺陷"告警 |
 | 4xx（库存不足/幂等键缺失/限流） | WARN | 业务正常分支，不该告警 |
 | 成功但 > 50ms | WARN `slow request` | 慢请求独立一条，用于定位"慢在哪一段" |
 | handler panic | ERROR `handler panicked`，`code=500` `reason=PANIC` | 在 `defer` 里打，随后把 panic 上抛给 recovery（错误转换与栈打印仍归它） |
@@ -238,7 +240,7 @@ OTLP 导出失败只丢链路，不影响请求（batch exporter 自己重试，
 
 ### 什么时候会打日志
 
-只有两种情况：**失败**（4xx→WARN、5xx→ERROR）和**慢请求**（成功但超过 50ms→WARN）。
+只有两种情况：**失败**（4xx→WARN、5xx→ERROR；499/504 例外，见上表一律 WARN）和**慢请求**（成功但超过 50ms→WARN）。
 成功且不慢的请求一行都不打——所以日志量不会随 QPS 线性涨，压测 200 QPS 跑完可能一条都没有。
 
 ### 一行日志里有什么

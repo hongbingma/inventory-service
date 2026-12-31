@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"math"
 	"strconv"
@@ -22,12 +23,30 @@ import (
 //	400 INVALID_ARGUMENT     幂等冲突 / 参数不合法（message 里带字段名）
 //	503 UNAVAILABLE          结局未知（必须同 request-no 重试）
 //	429 RESOURCE_EXHAUSTED   限流
+//	499 CLIENT_CLOSED        调用方自己取消/断开（压测收尾也走这条）
+//	504 TIMEOUT              等的时候预算用尽（调用方 deadline 或本服务 request_timeout）
 //
 // 绝不把"库存不足"映射成 429 —— 那是限流语义，调用方会误以为"退避一下就有货"。
 func mapError(err error) error {
 	switch {
 	case err == nil:
 		return nil
+	// ctx 错误最先判：它是"谁先走的"这个最强事实，优先级高于任何领域哨兵。
+	//
+	// 为什么放在这里而不是末尾：batcher 在"条目已进批但没等到结果"时，会把
+	// ErrUnknownOutcome 与 ctx.Err() 同时挂在错误链上。若按领域哨兵先判，
+	// 这类取消会落成 503 OUTCOME_UNKNOWN，取消照样污染 5xx 错误率与告警。
+	case errors.Is(err, context.Canceled):
+		// 调用方走了：客户端取消、连接断开、压测窗口收尾。
+		//
+		// 落到 INTERNAL 会有两个实际后果：5xx 错误率与告警被污染；调用方拿到
+		// "内部错误"会以为"服务端坏了，别重试"——而实际写盘是按幂等键做的，
+		// 用同一个 x-request-no 重试是安全的。
+		return errs.NewCause(v1.ErrorReason_ERROR_REASON_CLIENT_CLOSED, err)
+	case errors.Is(err, context.DeadlineExceeded):
+		// 预算用尽（调用方 deadline 或本服务 request_timeout）。
+		// 同样是"等的时候超了"，不是"算错了"，所以给可重试的 504 而不是 500。
+		return errs.NewCause(v1.ErrorReason_ERROR_REASON_TIMEOUT, err)
 	case errors.Is(err, biz.ErrInsufficientStock):
 		return errs.New(v1.ErrorReason_ERROR_REASON_INSUFFICIENT_STOCK)
 	case errors.Is(err, biz.ErrBucketClosed):

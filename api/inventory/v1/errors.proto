@@ -65,6 +65,16 @@ enum ErrorReason {
 
   // 内部错误（不可归因） | 上报，附 trace id | *
   ERROR_REASON_INTERNAL = 1013 [(errors.code) = 500];
+
+  // 调用方已关闭请求（客户端取消、连接断开、压测窗口收尾） | 不要重试；这不是服务端故障 | *
+  // 499 是 nginx 的非标准码，kratos 把它映射到 gRPC Canceled；语义是"对面先走了"，
+  // 不是"我们出错"。这条单独存在的意义：别让取消污染 5xx 错误率与告警。
+  ERROR_REASON_CLIENT_CLOSED = 1014 [(errors.code) = 499];
+
+  // 请求超出预算（调用方 deadline 或服务端处理超时） | 用同一 x-request-no 重试，落账按幂等键判定 | *
+  // 504 在 kratos 里映射到 gRPC DeadlineExceeded。和 INTERNAL 的区别是"重试安全"：
+  // 这类失败发生在等待阶段，写盘结果由幂等键收敛，不是一个不知道坏在哪的内部错误。
+  ERROR_REASON_TIMEOUT = 1015 [(errors.code) = 504];
 }
 
 // Error 是所有失败响应的响应体（HTTP 与 gRPC 的 ErrorInfo 对应同一份内容）。

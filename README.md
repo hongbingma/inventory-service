@@ -67,9 +67,11 @@ inventory:{id}:closed_buckets  → set（已关闭、不再接收新扣减的桶
 
 错误码集中在 `api/inventory/v1/errors.proto` 的 enum，HTTP 语义码用 `(errors.code)` 注解声明，Go 侧运行时从描述符读：
 
-`INSUFFICIENT_STOCK` · `BUCKET_CLOSED` · `DUPLICATE_CONFLICT` · `OUTCOME_UNKNOWN` · `LOCK_NOT_READY` · `LOCK_BUSY` · `REQUEST_NO_MISSING` · `REQUEST_NO_INVALID` · `RATE_LIMITED` · `STATE_CONFLICT` · `NOT_FOUND` · `INVALID_ARGUMENT` · `INTERNAL`
+`INSUFFICIENT_STOCK` · `BUCKET_CLOSED` · `DUPLICATE_CONFLICT` · `OUTCOME_UNKNOWN` · `LOCK_NOT_READY` · `LOCK_BUSY` · `REQUEST_NO_MISSING` · `REQUEST_NO_INVALID` · `RATE_LIMITED` · `STATE_CONFLICT` · `NOT_FOUND` · `INVALID_ARGUMENT` · `INTERNAL` · `CLIENT_CLOSED` · `TIMEOUT`
 
 于是三件事同时成立：调用方按 reason 分支处理、文档（`docs/errors.md` + openapi）自动同步、日志与指标共用同一个 reason 维度。
+
+**取消和超时不是服务端错误**：调用方取消（客户端断开、压测窗口收尾）映射成 `499 CLIENT_CLOSED`，预算用尽映射成 `504 TIMEOUT`，都不落 `INTERNAL`。这两条看着像洁癖，实际直接影响两件事——5xx 错误率与告警不被打扫尾的取消刷满；调用方不会被"内部错误"吓到而放弃重试。压测实测：10s × 50 并发收尾时，改前 58 条 `500 INTERNAL`，改后 0 条（同类失败落成 19 条 499 + 46 条 504，全是 WARN）。
 
 **机器要读的东西放 metadata，不塞进 message**（message 只给人看，随时会改）：
 
