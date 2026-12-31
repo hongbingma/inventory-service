@@ -56,8 +56,11 @@ observability:
 | 5xx | ERROR | 进告警通道 |
 | 4xx（库存不足/幂等键缺失/限流） | WARN | 业务正常分支，不该告警 |
 | 成功但 > 50ms | WARN `slow request` | 慢请求独立一条，用于定位"慢在哪一段" |
+| handler panic | ERROR `handler panicked`，`code=500` `reason=PANIC` | 在 `defer` 里打，随后把 panic 上抛给 recovery（错误转换与栈打印仍归它） |
 
 每条都带 `kind`、`operation`、`code`、`reason`、`latency_ms`、`trace_id`，有幂等键时带 `request_no`——**日志与链路用同一个 trace_id**，可以从一条慢日志直接跳到完整链路。
+
+**日志必须写在 defer 里**：顺序执行（先调 handler 再记日志）的写法在 handler panic 时永远走不到日志 —— 调用方拿到 500、指标里有这次请求，日志却一行没有，只剩"有个 500"这种无从下手的证据。
 
 没有用 kratos 自带的 `middleware/logging.Server`：它对每条请求打一行，且级别一刀切。这是**有意偏离**，成本是少一点"框架一致性"，收益是日志量可控。
 

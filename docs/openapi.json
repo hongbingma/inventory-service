@@ -2092,7 +2092,18 @@
         ],
         "summary": "列出排期",
         "description": "limit 0 取默认，上限 500。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（message 里带字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
-        "parameters": [],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "返回条数上限，0 取默认，上限 500"
+          }
+        ],
         "responses": {
           "200": {
             "description": "成功",
@@ -2203,14 +2214,14 @@
             "type": "string",
             "format": "int64"
           },
-          "order_no": {
-            "type": "string",
-            "description": "业务单号；同一单号只能扣一次"
-          },
           "quantity": {
             "type": "string",
             "format": "int64",
             "description": "单次上限 1000000"
+          },
+          "order_no": {
+            "type": "string",
+            "description": "业务单号；同一单号只能扣一次"
           }
         }
       },
@@ -2373,6 +2384,10 @@
           "lock_order_id": {
             "type": "string",
             "format": "int64"
+          },
+          "hold_for_handoff": {
+            "type": "boolean",
+            "description": "true = 声明这单要交接：自动回收跳过它，等人工 handoff"
           }
         }
       },
@@ -2386,7 +2401,21 @@
           "status": {
             "type": "integer",
             "format": "int32",
-            "description": "0=closed"
+            "description": "锁单状态：1=active，2=closed，3=reclaimed（protojson 里是枚举名字符串，这里按整数记录）"
+          },
+          "lock_quantity": {
+            "type": "string",
+            "format": "int64",
+            "description": "锁单当前锁定总量（含已结算）"
+          },
+          "settled_quantity": {
+            "type": "string",
+            "format": "int64",
+            "description": "已结算量（明细里已落账的 δ 累计）"
+          },
+          "hold_for_handoff": {
+            "type": "boolean",
+            "description": "true = 声明这单要交接：自动回收跳过它，等人工 handoff"
           }
         }
       },
@@ -2406,10 +2435,20 @@
             "type": "string",
             "format": "int64"
           },
-          "released": {
+          "settled_quantity": {
             "type": "string",
             "format": "int64",
-            "description": "回收归还的额度（只减 lq）"
+            "description": "已结算量（明细里已落账的 δ 累计）"
+          },
+          "released_quantity": {
+            "type": "string",
+            "format": "int64",
+            "description": "本次回收归还的额度（只减 lq，s 不动）"
+          },
+          "remaining_lq": {
+            "type": "string",
+            "format": "int64",
+            "description": "回收后该库存的剩余划拨额度"
           }
         }
       },
@@ -2430,15 +2469,17 @@
       "HandoffLockOrderReply": {
         "type": "object",
         "properties": {
-          "lock_order_id": {
+          "from_lock_order_id": {
             "type": "string",
-            "format": "int64"
+            "format": "int64",
+            "description": "源锁单（被交接的）"
           },
-          "new_lock_order_id": {
+          "to_lock_order_id": {
             "type": "string",
-            "format": "int64"
+            "format": "int64",
+            "description": "新锁单（接手锁定的）"
           },
-          "carried": {
+          "carried_quantity": {
             "type": "string",
             "format": "int64",
             "description": "继承的未结算量"
@@ -2466,29 +2507,10 @@
             "format": "int32",
             "description": "重建出的桶数"
           },
-          "remaining": {
+          "total_quantity": {
             "type": "string",
-            "format": "int64"
-          }
-        }
-      },
-      "Finding": {
-        "type": "object",
-        "properties": {
-          "code": {
-            "type": "string",
-            "description": "SETTLED_GT_DETAIL / TERMINAL_NOT_SETTLED / ACCOUNTING_MISMATCH / DETAIL_GT_LOCK / LQ_MISMATCH / BUCKET_REMAINING_MISMATCH / BUCKET_UNREADABLE"
-          },
-          "message": {
-            "type": "string"
-          },
-          "expected": {
-            "type": "string",
-            "format": "int64"
-          },
-          "actual": {
-            "type": "string",
-            "format": "int64"
+            "format": "int64",
+            "description": "该锁单重建后的总锁定库存"
           }
         }
       },
@@ -2504,12 +2526,10 @@
       "ReconcileLockOrderReply": {
         "type": "object",
         "properties": {
-          "scope": {
-            "type": "string"
-          },
-          "id": {
+          "lock_order_id": {
             "type": "string",
-            "format": "int64"
+            "format": "int64",
+            "description": "锁单 id"
           },
           "ok": {
             "type": "boolean",
@@ -2518,8 +2538,33 @@
           "findings": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/Finding"
+              "$ref": "#/components/schemas/ReconcileFinding"
             }
+          },
+          "detail_quantity": {
+            "type": "string",
+            "format": "int64",
+            "description": "明细表按单据统计的量"
+          },
+          "settled_quantity": {
+            "type": "string",
+            "format": "int64",
+            "description": "已结算量（明细里已落账的 δ 累计）"
+          },
+          "lock_quantity": {
+            "type": "string",
+            "format": "int64",
+            "description": "锁单当前锁定总量（含已结算）"
+          },
+          "bucket_remaining": {
+            "type": "string",
+            "format": "int64",
+            "description": "各桶剩余量之和"
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "description": "锁单状态"
           }
         }
       },
@@ -2535,21 +2580,34 @@
       "ReconcileInventoryReply": {
         "type": "object",
         "properties": {
-          "scope": {
-            "type": "string"
-          },
-          "id": {
+          "inventory_id": {
             "type": "string",
-            "format": "int64"
+            "format": "int64",
+            "description": "库存 id"
           },
           "ok": {
             "type": "boolean",
             "description": "只报不修：true 表示没发现问题"
           },
+          "lq": {
+            "type": "string",
+            "format": "int64",
+            "description": "DB 里的 lq"
+          },
+          "expected_lq": {
+            "type": "string",
+            "format": "int64",
+            "description": "按桶剩余量推算出的 lq"
+          },
+          "sq": {
+            "type": "string",
+            "format": "int64",
+            "description": "DB 里的 sq（含 lq）"
+          },
           "findings": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/Finding"
+              "$ref": "#/components/schemas/ReconcileFinding"
             }
           }
         }
@@ -2578,68 +2636,19 @@
             "type": "string",
             "format": "int64",
             "description": "周期秒数，60 .. 2592000"
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "是否参与排期执行"
           }
         }
       },
       "CreateAutoLockPlanReply": {
         "type": "object",
         "properties": {
-          "plan_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "inventory_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "lock_quantity": {
-            "type": "string",
-            "format": "int64"
-          },
-          "bucket_size": {
-            "type": "string",
-            "format": "int64"
-          },
-          "interval_seconds": {
-            "type": "string",
-            "format": "int64"
-          },
-          "next_run_at": {
-            "type": "string",
-            "format": "int64",
-            "description": "Unix 秒；多实例认领以此为准"
-          }
-        }
-      },
-      "LockPlan": {
-        "type": "object",
-        "properties": {
-          "plan_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "inventory_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "lock_quantity": {
-            "type": "string",
-            "format": "int64"
-          },
-          "bucket_size": {
-            "type": "string",
-            "format": "int64"
-          },
-          "interval_seconds": {
-            "type": "string",
-            "format": "int64"
-          },
-          "next_run_at": {
-            "type": "string",
-            "format": "int64"
-          },
-          "enabled": {
-            "type": "boolean"
+          "plan": {
+            "$ref": "#/components/schemas/AutoLockPlan",
+            "description": "新建的排期计划"
           }
         }
       },
@@ -2649,7 +2658,7 @@
           "plans": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/LockPlan"
+              "$ref": "#/components/schemas/AutoLockPlan"
             }
           }
         }
@@ -3080,6 +3089,69 @@
           "429 · 触发限流",
           "500 · 内部错误（不可归因）"
         ]
+      },
+      "ReconcileFinding": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "SETTLED_GT_DETAIL / TERMINAL_NOT_SETTLED / ACCOUNTING_MISMATCH / DETAIL_GT_LOCK / LQ_MISMATCH / BUCKET_REMAINING_MISMATCH / BUCKET_UNREADABLE"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "expected": {
+            "type": "string",
+            "format": "int64"
+          },
+          "actual": {
+            "type": "string",
+            "format": "int64"
+          }
+        }
+      },
+      "AutoLockPlan": {
+        "type": "object",
+        "properties": {
+          "plan_id": {
+            "type": "string",
+            "format": "int64"
+          },
+          "inventory_id": {
+            "type": "string",
+            "format": "int64"
+          },
+          "lock_quantity": {
+            "type": "string",
+            "format": "int64"
+          },
+          "bucket_size": {
+            "type": "string",
+            "format": "int64"
+          },
+          "interval_seconds": {
+            "type": "string",
+            "format": "int64"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "next_run_at_unix": {
+            "type": "string",
+            "format": "int64"
+          },
+          "last_run_at_unix": {
+            "type": "string",
+            "format": "int64"
+          },
+          "last_lock_order_id": {
+            "type": "string",
+            "format": "int64"
+          },
+          "last_error": {
+            "type": "string"
+          }
+        }
       }
     },
     "securitySchemes": {

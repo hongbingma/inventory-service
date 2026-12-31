@@ -22,8 +22,13 @@ import (
 	"github.com/hongbingma/inventory-service/internal/observability"
 )
 
-// version 进 resource 与 build_info：链路和指标里都要能回答"这条慢的是哪版"。
-const version = "v2-kratos-obs"
+// version 进 resource、kratos.Version 与 build_info 指标：链路和指标里都要能回答
+// "这条慢的是哪版"。它是 var 而不是 const，因为要在编译期由 ldflags 注入：
+//
+//	go build -ldflags "-X main.version=$(git describe --tags --always --dirty)"
+//
+// 硬编码常量的问题是它永远不随 tag 变，最后谁也不知道线上跑的到底是哪一版。
+var version = "dev"
 
 var (
 	flagconf string
@@ -56,7 +61,7 @@ func main() {
 		}
 	}()
 
-	kapp, cleanup, err := app.New(bc.Server, bc.Data, bc.App, bc.GetObservability(), logger, obs)
+	kapp, cleanup, err := app.New(bc.Server, bc.Data, bc.App, bc.GetObservability(), logger, obs, version)
 	if err != nil {
 		panic(err)
 	}

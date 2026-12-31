@@ -9,8 +9,8 @@ import (
 	"net/http/pprof"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/go-kratos/kratos/v3/transport"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 // DiagServer 是诊断端口，实现 kratos 的 transport.Server 接口，

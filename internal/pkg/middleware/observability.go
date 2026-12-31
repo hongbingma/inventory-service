@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -85,57 +86,80 @@ func Metrics(m *observability.Metrics) middleware.Middleware {
 // 只有真的要打日志时才渲染（WARN/ERROR/慢请求），正常请求不付任何序列化成本。
 func AccessLog(logger *slog.Logger, slow time.Duration, withReq bool) middleware.Middleware {
 	return func(next middleware.Handler) middleware.Handler {
-		return func(ctx context.Context, req any) (any, error) {
+		// 命名返回值 + defer 记录：handler panic 时这一行日志仍然要打出来。
+		// 顺序执行（先 next 再记日志）的写法在 panic 时永远走不到日志 —— 外层 recovery
+		// 会把它变成 500 回给调用方，指标里有这次请求、日志里一行都没有，这种"半边证据"
+		// 恰恰是排查 500 时最要命的。这里在 defer 里记完再 panic(p) 交回外层 recovery。
+		return func(ctx context.Context, req any) (reply any, err error) {
 			kind, op := transportInfo(ctx)
 			start := time.Now()
-
-			reply, err := next(ctx, req)
-
-			dur := time.Since(start)
-			if err == nil && dur < slow {
-				return reply, nil // 成功且不慢：一条日志都不打
-			}
-
-			code, reason := errorCode(err)
-			attrs := []any{
-				"kind", kind,
-				"operation", op,
-				"code", code,
-				"reason", reason,
-				"latency_ms", float64(dur.Microseconds()) / 1000,
-			}
-			// trace_id 直接把日志和链路粘在一起；没有采样到的请求这里是空串（不打印）。
-			if sc := trace.SpanFromContext(ctx).SpanContext(); sc.IsValid() {
-				attrs = append(attrs, "trace_id", sc.TraceID().String())
-			}
-			// 幂等键是排查"重放/冲突"的唯一线索，放在日志里（不进指标）。
-			if rn, ok := requestno.RequestNoFromContext(ctx); ok && rn != "" {
-				attrs = append(attrs, "request_no", rn)
-			}
-
-			// 参数与 metadata 只在"需要排查"的日志里出现：失败（4xx/5xx）与慢请求。
-			// 成功且不慢的请求一行都不打，也就不会带参数——日志量不随 QPS 线性增长。
-			if withReq {
-				snap := reqsnap.New(kind, op, req)
-				snap.Meta = reqMeta(ctx)
-				attrs = append(attrs, snap.Attrs()...)
-			}
-
-			// 级别按语义分档，而不是"有错就 ERROR"：
-			// 4xx 是客户端/业务正常分支（库存不足、幂等键缺失），打成 ERROR 会让告警天天响；
-			// 5xx 才是服务自己的问题，必须 ERROR + 进告警通道。
-			switch {
-			case err == nil:
-				logger.Warn("slow request", attrs...)
-			case code >= 500:
-				attrs = append(attrs, "err", err)
-				logger.Error("request failed", attrs...)
-			default:
-				attrs = append(attrs, "err", err)
-				logger.Warn("request rejected", attrs...)
-			}
-			return reply, err
+			defer func() {
+				if p := recover(); p != nil {
+					emitAccess(logger, ctx, kind, op, req, time.Since(start), errPanic{p}, withReq, slow, true)
+					panic(p) // 继续上抛：错误的转换/栈打印仍归 recovery 中间件
+				}
+				emitAccess(logger, ctx, kind, op, req, time.Since(start), err, withReq, slow, false)
+			}()
+			return next(ctx, req)
 		}
+	}
+}
+
+// errPanic 是"handler 崩了"在日志里的表示。它不实现任何接口，只用来把 panic 值带进
+// 统一的 attrs 构造流程（panic 值本身可能是任意类型，直接拼字符串会丢掉类型信息）。
+type errPanic struct{ v any }
+
+func (e errPanic) Error() string { return "panic: " + fmt.Sprint(e.v) }
+
+// emitAccess 是 accesslog 的唯一出口：只有"失败"或"慢"才真的打日志，
+// 正常请求一条不打（日志量不随 QPS 线性增长）。
+func emitAccess(logger *slog.Logger, ctx context.Context, kind, op string, req any,
+	dur time.Duration, err error, withReq bool, slow time.Duration, panicked bool) {
+	if err == nil && !panicked && dur < slow {
+		return // 成功且不慢：一条日志都不打
+	}
+
+	code, reason := errorCode(err)
+	if panicked {
+		code, reason = 500, "PANIC" // 与 recovery 之后返回的 500 对齐
+	}
+	attrs := []any{
+		"kind", kind,
+		"operation", op,
+		"code", code,
+		"reason", reason,
+		"latency_ms", float64(dur.Microseconds()) / 1000,
+	}
+	// trace_id 直接把日志和链路粘在一起；没有采样到的请求这里是空串（不打印）。
+	if sc := trace.SpanFromContext(ctx).SpanContext(); sc.IsValid() {
+		attrs = append(attrs, "trace_id", sc.TraceID().String())
+	}
+	// 幂等键是排查"重放/冲突"的唯一线索，放在日志里（不进指标）。
+	if rn, ok := requestno.RequestNoFromContext(ctx); ok && rn != "" {
+		attrs = append(attrs, "request_no", rn)
+	}
+	// 参数与 metadata 只在"需要排查"的日志里出现：失败（4xx/5xx）、慢请求、panic。
+	if withReq {
+		snap := reqsnap.New(kind, op, req)
+		snap.Meta = reqMeta(ctx)
+		attrs = append(attrs, snap.Attrs()...)
+	}
+
+	// 级别按语义分档，而不是"有错就 ERROR"：
+	// 4xx 是客户端/业务正常分支（库存不足、幂等键缺失），打成 ERROR 会让告警天天响；
+	// 5xx 才是服务自己的问题，必须 ERROR + 进告警通道。
+	switch {
+	case panicked:
+		attrs = append(attrs, "err", err)
+		logger.Error("handler panicked", attrs...)
+	case err == nil:
+		logger.Warn("slow request", attrs...)
+	case code >= 500:
+		attrs = append(attrs, "err", err)
+		logger.Error("request failed", attrs...)
+	default:
+		attrs = append(attrs, "err", err)
+		logger.Warn("request rejected", attrs...)
 	}
 }
 
@@ -197,14 +221,14 @@ func recordSpanResult(span trace.Span, err error) {
 
 // carrier 把不同协议的 header 适配成 otel 的 TextMapCarrier。
 type carrierFunc struct {
-	get func(string) string
-	set func(string, string)
+	get  func(string) string
+	set  func(string, string)
 	keys func() []string
 }
 
-func (c carrierFunc) Get(k string) string        { return c.get(k) }
-func (c carrierFunc) Set(k, v string)            { c.set(k, v) }
-func (c carrierFunc) Keys() []string             { return c.keys() }
+func (c carrierFunc) Get(k string) string { return c.get(k) }
+func (c carrierFunc) Set(k, v string)     { c.set(k, v) }
+func (c carrierFunc) Keys() []string      { return c.keys() }
 
 func carrier(ctx context.Context) carrierFunc {
 	tr, ok := transport.FromServerContext(ctx)

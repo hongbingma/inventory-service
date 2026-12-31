@@ -118,6 +118,20 @@ def write_markdown(items):
         "2. **412 与 429 语义完全不同**：412 是业务失败（没货），重试无意义；429 是限流，退避后可用同一键重试。",
         "3. **503 `OUTCOME_UNKNOWN` 必须用同一 `x-request-no` 重试**：换键会造成重复扣减，这是本服务唯一的强一致要求。",
         "",
+        # 下面这段是"人写的正文"，必须留在模板里：docs/errors.md 是整文件新写的，
+        # 手写补充直接改 md 会被下一次生成冲掉（v0.0.3 就丢过一次）。
+        "## 常见疑问：为什么测试脚本里会看到很多 `LOCK_NOT_READY`",
+        "",
+        "`reclaim` 与 `handoff` 的前置条件都是\"**已关桶 + 静默期已过**\"（`quiet_period`，默认 10s）。",
+        "`test/http/smoke.sh` 每轮都在 close 之后立刻调这两个接口来验证护栏，所以每轮必然产出 2 条 409：",
+        "这是预期行为，不是缺陷。判断方式很简单——看 `reason`：",
+        "",
+        "- `LOCK_NOT_READY`：静默期没过，重试即可（这是\"稍后重试\"，不是失败）；",
+        "- 其它 409（如 `INVALID_STATE`）：状态真的不对，需要人看。",
+        "",
+        "想看到交接成功的那条路径：把 `quiet_period` 调成 1s，再以 `QUIET_WAIT=1.5` 跑脚本，",
+        "脚本会额外断言 `handoff=200` 并检查新锁单 id。",
+        "",
     ]
     DOC.write_text("\n".join(lines), encoding="utf-8")
     return len(items)

@@ -226,7 +226,8 @@ docs/                      观测、压测、错误码、ADR、图片
 | 层 | 命令 | 覆盖 |
 | --- | --- | --- |
 | 单元 | `make test` | 合批、桶脚本参数、错误映射、日志脱敏、压测工具解析与泄漏判定、分区边界解析与滚动计划 |
-| 集成 | `make test-integration` | 分区 janitor 连真库：边界接续、幂等、default 告警、DETACH、单实例互斥、无空洞路由 |
+| 集成 | `make test-integration` | 分区 janitor 连真库：边界接续、幂等、default 告警、DETACH、单实例互斥、无空洞路由；事务 savepoint：坏的一条只回滚自己 |
+| 静态 | `make check` | 文档与 proto 一致性（错误码目录 + openapi 路由/字段）、gofmt、`go vet` |
 | 契约 | `make test-http` | 48 项 HTTP 断言：主链路、幂等、锁单生命周期、静默期、错误码、查询 |
 | 容量 | `make load` / `make soak` | 吞吐/分位、reason 分布、收尾对账、泄漏判定（退出码 2/3 可进 CI） |
 
@@ -239,6 +240,9 @@ docs/                      观测、压测、错误码、ADR、图片
 - **单机验证口径**：服务、PG、Redis、压测工具同机，容量数字偏保守；未做多机、跨 AZ 验证。
 - **观测栈边界**：未含 cAdvisor / node_exporter，宿主与容器资源指标不在看板内；Promtail 可由 Grafana Alloy 接替。
 - **`sq` 不动是刻意的**：扣减只写 `wq`，`sq` 保持稳定基准，让对账退化成一次减法。
+- **批量接口用 SAVEPOINT 而不是"整批一事务 + 靠参数校验兜底"**：PG 里任意一条语句报错都会把事务标成 aborted，后面每条都只回 "current transaction is aborted"。不包 savepoint 的"逐条给结论"只在参数校验失败时成立，一个真实的 SQL 错误（唯一约束、锁超时、statement_timeout）会把整批连坐。代价是每条多两次往返（savepoint / release），而建库存是低频运维动作。
+- **accesslog 用 defer 记录**：顺序执行版本在 handler panic 时走不到日志 —— 外层 recovery 会给调用方 500、指标也有这次请求，日志却一行没有。panic 时打 `code=500 reason=PANIC` 再把 panic 上抛，错误转换与栈打印仍归 recovery。
+- **`docs/openapi.json` 是手写文档 + 机器校验**：Gnostic 那类 proto→openapi 生成器会把人工补的错误码表与语义说明全部冲掉，所以保留手写，用 `scripts/check_openapi.py` 反向校验（路由集合、requestBody/响应指向的 schema、字段集合）。改 proto 忘了改文档会直接让 `make check` 失败。
 
 ## 11. Roadmap
 
@@ -252,6 +256,7 @@ docs/                      观测、压测、错误码、ADR、图片
 - `v0.0.1` — 首个可运行版本：分桶扣减、锁单生命周期、合并落账、双协议、观测栈、压测套件。
 - `v0.0.2` — 文档版：README 全量重写，补架构图、容量曲线、观测总览。
 - `v0.0.3` — 明细表月分区自动滚动（janitor），带 9 项集成测试与压测期间的 DDL 验证。
+- `v0.0.4` — 可运维性补丁：accesslog 在 panic 时也留日志、批量建库存逐条 SAVEPOINT、`make check`（openapi 漂移 + gofmt + vet）、`kratos.StopTimeout(15s)`、版本号改为 ldflags 注入。
 
 ## 文档
 

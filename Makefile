@@ -4,17 +4,21 @@ GO ?= go
 TAGS ?= http2legacy
 BIN := bin/inventory-service
 PKG := ./...
+# 版本号只在编译期决定：tag 一发，二进制里的 kratos.Version / build_info / 链路 resource
+# 自动跟着变，不需要改代码（改代码意味着发版还得多一个 commit，且容易忘）。
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+LDFLAGS := -X main.version=$(VERSION)
 
-.PHONY: help build run run-bench test test-integration test-http load load-http load-csv soak sqlc proto errors errors-check fmt vet tidy migrate up down reset ps logs clean zip
+.PHONY: help build run run-bench test test-integration test-http load load-http load-csv soak sqlc proto errors errors-check openapi-check check fmt vet tidy migrate up down reset ps logs clean zip
 
 help:
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed 's/:.*##/\t/' | column -t -s "$$(printf '\t')"
 
-build: ## 编译二进制（带 http2legacy）
-	$(GO) build -tags $(TAGS) -o $(BIN) ./cmd/inventory-service
+build: ## 编译二进制（带 http2legacy，版本号由 ldflags 注入）
+	$(GO) build -tags $(TAGS) -ldflags '$(LDFLAGS)' -o $(BIN) ./cmd/inventory-service
 
 run: ## 本地起服务（读 configs/config.yaml）
-	$(GO) run -tags $(TAGS) ./cmd/inventory-service -conf configs/config.yaml
+	$(GO) run -tags $(TAGS) -ldflags '$(LDFLAGS)' ./cmd/inventory-service -conf configs/config.yaml
 
 # 注意：-conf 指向**文件**而不是目录。kratos 的 file source 遇到目录会把目录下所有文件都读进来
 # 再按文件名顺序合并，configs/ 里同时有 config.yaml / config.docker.yaml / config.bench.yaml 时，
@@ -27,8 +31,8 @@ test: ## 单元测试（无需外部依赖的部分）
 
 # 分区 janitor 需要真库（它做 DDL）。缺 DSN 时集成用例自动 skip，所以 CI 的单元层不受影响。
 DSN ?=
-test-integration: ## 分区 janitor 集成测试：make test-integration DSN=postgresql://postgres@/inventory_test?host=/tmp/invpg
-	INVENTORY_TEST_DSN="$(DSN)" $(GO) test -tags $(TAGS) -count=1 -v ./internal/maintenance/
+test-integration: ## 需要真库的集成测试（分区 janitor + 事务 savepoint）：make test-integration DSN=postgresql://postgres@/inventory_test?host=/tmp/invpg
+	INVENTORY_TEST_DSN="$(DSN)" $(GO) test -tags $(TAGS) -count=1 -v ./internal/maintenance/ ./internal/data/
 
 test-http: ## HTTP 契约冒烟（需要 PG + Redis + 已启动的服务）
 	./test/http/smoke.sh
@@ -80,6 +84,15 @@ errors-check: ## 校验生成物是否与 proto 一致（CI 用）
 	@if diff -q /tmp/.ec.md docs/errors.md >/dev/null && diff -q /tmp/.ec.json docs/openapi.json >/dev/null; then \
 		echo "✓ 文档与 errors.proto 一致"; \
 	else echo "✗ docs/errors.md 或 openapi.json 与 errors.proto 不一致，请先 make errors 并提交"; exit 1; fi
+
+openapi-check: ## 校验 docs/openapi.json 与 proto 是否漂移（CI 用）
+	@python3 scripts/check_openapi.py
+
+check: ## CI 全量静态校验：文档与 proto 一致性 + gofmt + vet
+	@$(MAKE) errors-check
+	@$(MAKE) openapi-check
+	@test -z "$$(gofmt -l ./cmd ./internal ./scripts 2>/dev/null)" || (echo "✗ 有文件未 gofmt，跑 make fmt" && exit 1)
+	@$(GO) vet -tags $(TAGS) ./...
 
 migrate: ## 把 sqlc/schema 的迁移应用到 $(DSN)
 	@test -n "$(DSN)" || (echo "需要 DSN=postgresql://..." && exit 1)

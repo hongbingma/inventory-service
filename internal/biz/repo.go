@@ -8,6 +8,16 @@ import "context"
 // 取不到就报错 —— 所以"忘了包事务"不会静默成功，而是当场失败。
 type Transaction interface {
 	InTx(ctx context.Context, fn func(ctx context.Context) error) error
+	// InSavepoint 在**已开启的事务内**做一次可单独回滚的嵌套操作。
+	//
+	// 为什么需要它：PostgreSQL 里任意一条语句报错都会把整个事务标成 aborted，
+	// 之后每条语句都只返回 "current transaction is aborted"，直到整事务回滚。
+	// 所以"逐条给结论、单条失败不连坐"这种语义，只能靠 SAVEPOINT 实现 ——
+	// 它把"一条语句失败"限制在自己的范围内，外层事务继续可用。
+	//
+	// 契约：fn 返回 error 时内部会 rollback to savepoint 并把该 error 原样返回，
+	// 外层事务**仍然可用**；只有在事务外调用才会返回错误。
+	InSavepoint(ctx context.Context, fn func(ctx context.Context) error) error
 }
 
 // InventoryDelta 是四个量的增量（人工调整与入库用）。

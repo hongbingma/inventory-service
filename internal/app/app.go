@@ -36,7 +36,7 @@ import (
 //
 // 返回的 cleanup 是"进程退出前必须调用一次"的清理链，main 里 defer 它。
 // 若中途任何一步失败，已经建立的资源会在这里就地回滚，不会泄漏连接池/Redis。
-func New(cServer *conf.Server, cData *conf.Data, cApp *conf.App, cObs *conf.Observability, logger *slog.Logger, obs *observability.Provider) (*kratos.App, func(), error) {
+func New(cServer *conf.Server, cData *conf.Data, cApp *conf.App, cObs *conf.Observability, logger *slog.Logger, obs *observability.Provider, version string) (*kratos.App, func(), error) {
 	pool, err := data.NewPgxPool(cData.GetDatabase().GetSource(), cData.GetDatabase().GetMaxConns())
 	if err != nil {
 		return nil, nil, err
@@ -99,7 +99,7 @@ func New(cServer *conf.Server, cData *conf.Data, cApp *conf.App, cObs *conf.Obse
 	// 收到 SIGTERM 后先停循环、再停传输层，避免"HTTP 已关但仍在写库"的半截状态。
 	stopLoops := uc.Start(context.Background(), cApp)
 
-	kapp := newKratosApp(logger, hs, gs, diag, stopLoops)
+	kapp := newKratosApp(logger, version, hs, gs, diag, stopLoops)
 
 	cleanup := func() {
 		stopLoops()
@@ -112,12 +112,16 @@ func New(cServer *conf.Server, cData *conf.Data, cApp *conf.App, cObs *conf.Obse
 	return kapp, cleanup, nil
 }
 
-func newKratosApp(logger *slog.Logger, hs *khttp.Server, gs *kgrpc.Server, diag *observability.DiagServer, stopLoops func()) *kratos.App {
+func newKratosApp(logger *slog.Logger, version string, hs *khttp.Server, gs *kgrpc.Server, diag *observability.DiagServer, stopLoops func()) *kratos.App {
 	return kratos.New(
 		kratos.Name("inventory-service"),
-		kratos.Version("v2-kratos"),
+		kratos.Version(version),
 		kratos.Logger(logger),
 		kratos.Server(hs, gs, diag),
+		// StopTimeout 是"优雅停机最多等多久"，必须短于平台的 stop_grace_period
+		// （compose 里是 20s）—— 否则平台先 SIGKILL，我们等的这 15s 白等，
+		// 而且在途请求是被硬杀而不是被拒绝。
+		kratos.StopTimeout(15*time.Second),
 		kratos.BeforeStop(func(context.Context) error {
 			// stop 幂等：BeforeStop 与 cleanup 都可能触发，重复调用是安全的
 			stopLoops()

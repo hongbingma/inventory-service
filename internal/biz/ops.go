@@ -52,12 +52,25 @@ func (u *Usecase) BatchAddInventory(ctx context.Context, ins []NewInventory) ([]
 	}
 	err := u.tx.InTx(ctx, func(ctx context.Context) error {
 		for i, in := range ins {
-			inv, created, err := u.inv.CreateInventory(ctx, in)
-			if err != nil {
-				out[i] = BatchAddOutcome{Err: err}
-				continue // 单条参数不合法不连坐整批
+			// 每条包一层 SAVEPOINT：PG 里一条语句报错会让整个事务 abort，
+			// 不包的话"单条失败不连坐整批"就只是参数校验级别的假象 —— 一个真实的
+			// SQL 错误（约束、锁超时、statement_timeout）会把后面每条都变成
+			// "current transaction is aborted"，最后 commit 也失败。
+			err := u.tx.InSavepoint(ctx, func(ctx context.Context) error {
+				inv, created, err := u.inv.CreateInventory(ctx, in)
+				if err != nil {
+					out[i] = BatchAddOutcome{Err: err}
+					return err // 只回滚这一条
+				}
+				out[i] = BatchAddOutcome{InventoryID: inv.ID, Created: created}
+				return nil
+			})
+			if err != nil && out[i].Err == nil {
+				// 这句话没记下业务错误，却仍然失败 → 基础设施级问题（savepoint 都建不出来、
+				// 连接断了、事务已被杀）。这时不能继续循环：后面的每条都会失败，
+				// 只是把同一个基础设施故障重复 N 次，还会让调用方以为"这批数据有问题"。
+				return err
 			}
-			out[i] = BatchAddOutcome{InventoryID: inv.ID, Created: created}
 		}
 		return nil
 	})

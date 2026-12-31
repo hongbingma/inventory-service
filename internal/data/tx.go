@@ -40,6 +40,37 @@ func (d *Data) queries(ctx context.Context) *db.Queries {
 	return d.q
 }
 
+// InSavepoint 实现 biz.Transaction：在已开启的事务里套一层 SAVEPOINT。
+//
+// fn 失败时只回滚到 savepoint，外层事务继续可用 —— 这是"批量接口逐条给结论"
+// 能成立的前提（PG 里一条语句失败会让整个事务 abort，不包 savepoint 就没法继续）。
+// savepoint 名字固定、可重复使用：rollback to 永远回到最近一次同名的那个。
+func (d *Data) InSavepoint(ctx context.Context, fn func(ctx context.Context) error) error {
+	tx, ok := TxFromContext(ctx)
+	if !ok {
+		return errors.New("data: InSavepoint 必须在 InTx 内调用")
+	}
+	if _, err := tx.Exec(ctx, "savepoint "+savepointName); err != nil {
+		return mapErr(err)
+	}
+	err := fn(ctx)
+	if err != nil {
+		// 回滚也要用 WithoutCancel：请求 ctx 已取消时仍要能把事务拉回可用状态。
+		if _, rerr := tx.Exec(context.WithoutCancel(ctx), "rollback to savepoint "+savepointName); rerr != nil {
+			// 回滚失败说明事务已经不可用（连接断了/被杀了），这时只能让外层整体失败。
+			return mapErr(errors.Join(err, rerr))
+		}
+		return err
+	}
+	if _, err = tx.Exec(ctx, "release savepoint "+savepointName); err != nil {
+		return mapErr(err)
+	}
+	return nil
+}
+
+// savepointName 全局固定：不嵌套使用，rollback to 取最近一次同名 savepoint 即可。
+const savepointName = "sp_nested"
+
 // InTx 实现 biz.Transaction：Begin -> 设预算 -> fn -> Commit。
 func (d *Data) InTx(ctx context.Context, fn func(ctx context.Context) error) error {
 	tx, err := d.pool.Begin(ctx) // 默认 READ COMMITTED，结算栅栏依赖这一点，不要改成 RR

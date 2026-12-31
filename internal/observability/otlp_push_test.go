@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	collpb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"go.opentelemetry.io/otel"
+	collpb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/grpc"
 
 	"github.com/hongbingma/inventory-service/internal/conf"
