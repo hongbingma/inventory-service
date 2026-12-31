@@ -39,6 +39,29 @@
 - **超时重试要幂等**。CAS 失败时若 `before.sq == target && before.lq == 0`，判为重放成功（`Replayed`），
   不返回 409 —— 客户端超时重试最常见的结果就是"上一次其实成功了"。
 
+## 补：加货走直改（不关闸、不抢锁）
+
+商家最常见的动作是**补货**：`target_sq` 比当前 `sq` 大、带着自己读到的 `expected_version`。这种情况
+上面七步一步都不用做，理由都是硬的：
+
+- 只增大 `sq`，`lq <= sq` 依然成立，谁正在卖的额度都没被影响；
+- 在途明细不用动，所以不需要 flush、不需要结算；
+- 版本没变就说明没人在同时改这一行，一条带版本条件的 `UPDATE`（`sq = target, version = version + 1
+  where inventory_id = ? and version = ?`）就是原子且安全的——它就是 CAS，不需要行锁。
+
+于是加货的代价和普通写一样。判定条件全在 `Usecase.increaseDirect`：`target > sq` 且
+`version == expected_version`；不满足就落到完整流程（改小/归零一定要收预锁）。
+
+两个细节：
+
+- **版本必须给。** 没有 `expected_version` 就没法证明"没人同时改"，两个并发补货会互相覆盖，
+  商家的 N 件凭空消失。所以 `expected_version = 0` 不走这条快路（那是人工应急通道，慢路径处理）。
+- **db 可卖快照要刷新。** 桶路径算的是"桶余 + 快照"，`sq` 涨了快照不涨，桶卖空时会低估可售、
+  把本可收拢的订单判成不足。
+
+回包里用 `mode` 区分两条路（`SET_QUANTITY_MODE_DIRECT` / `SET_QUANTITY_MODE_SETTLE_THEN_SET`），
+因为"补货"和"收口"对线上流量的影响完全不同，日志与看板都需要能分辨。
+
 ## 后果
 
 - 商家改数和运营修账彻底分开：前者动预锁与桶，后者只动总账。

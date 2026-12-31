@@ -42,6 +42,11 @@ type InventoryRepo interface {
 	LockInventoryForUpdate(ctx context.Context, inventoryID int64) (Inventory, error)
 	// SetSq 把 sq 设成绝对值。"不能小于 lq"与版本 CAS 由 biz 在行锁内判断。
 	SetSq(ctx context.Context, inventoryID, targetSq int64) (Inventory, error)
+	// SetSqCAS 是"加货"专用：一条带版本条件的 UPDATE，不需要行锁、不碰 lq/wq/oq。
+	// 版本对不上（别处改过了）返回 ErrStaleVersion。
+	// 为什么能这么省：只增加 sq 时 lq <= sq 恒成立，在途明细也不用动，
+	// 所以它和普通写一样轻 —— 前提是版本没变，即"没人同时在改这一行"。
+	SetSqCAS(ctx context.Context, inventoryID, targetSq, expectedVersion int64) (Inventory, error)
 	// SetSqClearLq 把 sq 设成绝对值、lq 归零。只给"编辑库存"用：调用方必须已经
 	// 把该库存下所有未终态锁单收口（结清明细 + 摘掉未售额度），否则归零就是抹账。
 	SetSqClearLq(ctx context.Context, inventoryID, targetSq int64) (Inventory, error)

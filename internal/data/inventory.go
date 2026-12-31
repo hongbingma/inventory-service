@@ -131,6 +131,23 @@ func (d *Data) SetSq(ctx context.Context, inventoryID, targetSq int64) (biz.Inve
 		Lq: row.Lq, Version: row.Version}, nil
 }
 
+// SetSqCAS 是加货专用的一条 UPDATE：带版本条件，不碰 lq/wq/oq。
+func (d *Data) SetSqCAS(ctx context.Context, inventoryID, targetSq, expectedVersion int64) (biz.Inventory, error) {
+	row, err := d.queries(ctx).SetInventorySqCAS(ctx, db.SetInventorySqCASParams{
+		InventoryID: inventoryID, TargetSq: targetSq, ExpectedVersion: expectedVersion,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		// 0 行只有两种可能：id 不存在，或者版本被人改过。调用方在调之前刚读过这行，
+		// 所以这里统一按"版本过期"返回，让调用方重读再改。
+		return biz.Inventory{}, biz.ErrStaleVersion
+	}
+	if err != nil {
+		return biz.Inventory{}, mapErr(err)
+	}
+	return biz.Inventory{ID: row.InventoryID, Sq: row.Sq, Wq: row.Wq, Oq: row.Oq,
+		Lq: row.Lq, Version: row.Version}, nil
+}
+
 // SetSqClearLq 是编辑库存的收尾：sq 设成绝对值、lq 归零。
 // 判断"能不能归零"由 biz 保证（它已经把该库存下所有未终态锁单收口了）。
 func (d *Data) SetSqClearLq(ctx context.Context, inventoryID, targetSq int64) (biz.Inventory, error) {

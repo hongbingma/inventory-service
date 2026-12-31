@@ -92,6 +92,12 @@ lq  ── 已划拨给锁单、还没结账的额度（lq ⊂ sq）
 3. **抢行锁并结清** —— 逐单 `LockLockOrderForUpdate`（本身就是栅栏，会等掉所有 `FOR KEY SHARE`）→ `settleInTx` 入账 → `ReleaseCredit` 摘掉未卖额度 → `FinalizeReclaim(force)` 收尾。
 4. **写绝对值** —— `sq = target, lq = 0`，带 `expected_version` CAS，冲突回 `409 STALE_VERSION`；随后 `Drop` 删桶、幂等标记、DB 快照、闸门。
 
+**加货是另一条路（直改）。** 商家最常见的动作是补货：`target_sq` 比当前 `sq` 大、且带 `expected_version`。
+这时不需要关闸、不需要 flush、不需要抢行锁——只增大 `sq` 时 `lq <= sq` 恒成立，在途明细也不用动，
+一条带版本条件的 `UPDATE` 就是原子且安全的，代价和普通写一样。回包里的 `mode` 会告诉你是
+`SET_QUANTITY_MODE_DIRECT`（直改）还是 `SET_QUANTITY_MODE_SETTLE_THEN_SET`（走收口），
+因为两者对线上流量的影响完全不同。唯一要补的是桶路径的 db 可卖快照（`sq-lq` 变了），否则桶卖空时会低估可售。
+
 两个容易被忽略的点：
 
 - **失败必须开闸**。闸门留着不会自愈（请求命中闸门就返回，走不到桶重建），等于这个锁单永久 503，比"编辑失败"严重得多。所以失败路径用 `context.WithoutCancel` + 2s 预算逐个 `OpenGate`。
@@ -148,7 +154,7 @@ HTTP 下它就是响应体的 `metadata` 字段；gRPC 下是 `google.rpc.ErrorI
 
 | gRPC | HTTP | 说明 |
 | --- | --- | --- |
-| `Deduct` | `POST /api/v1/inventory/deduct` | 扣减（主链路，需 `x-request-no` 幂等键） |
+| `Deduct` | `POST /api/v1/inventory/deduct` | 扣减（主链路，需 `x-request-no` 幂等键）；成功只回 `200 + request_no`，不回任何账目数字 |
 | `Confirm` / `Rollback` | `POST /api/v1/inventory/confirm`、`/rollback` | 两阶段确认与回滚 |
 | `Get` | `GET /api/v1/inventory/{inventory_id}` | 单条查询 |
 | `BatchGetInventory` | `POST /api/v1/inventory/batch-get` | 批量查询 |
@@ -313,7 +319,8 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
 - **观测栈边界**：未含 cAdvisor / node_exporter，宿主与容器资源指标不在看板内；Promtail 可由 Grafana Alloy 接替。
 - **对外只暴露一个数量 `sq`**：`wq / oq / lq` 是内部记账结构，商户接口一个都不吐，`AdjustInventory` 也只收绝对值。
   让调用方拿四个数自己去拼"还剩多少"，等于把记账结构变成对外契约——一旦内部换算法就是全量破坏性变更。
-  `DeductReply.remaining` 是这条规则的例外且被显式标注为"全球口径、不要用于准入判定"。见 [ADR-0006](docs/adr/0006-single-external-quantity.md)。
+  连"扣减成功还剩多少"也不再随扣减回包返回：`DeductReply` 只回 `request_no`，要剩余请调 `Get`。
+  见 [ADR-0006](docs/adr/0006-single-external-quantity.md)、[ADR-0009](docs/adr/0009-deduct-reply-200-only.md)。
 - **批量接口用 SAVEPOINT 而不是"整批一事务 + 靠参数校验兜底"**：PG 里任意一条语句报错都会把事务标成 aborted，后面每条都只回 "current transaction is aborted"。不包 savepoint 的"逐条给结论"只在参数校验失败时成立，一个真实的 SQL 错误（唯一约束、锁超时、statement_timeout）会把整批连坐。代价是每条多两次往返（savepoint / release），而建库存是低频运维动作。
 - **accesslog 用 defer 记录**：顺序执行版本在 handler panic 时走不到日志 —— 外层 recovery 会给调用方 500、指标也有这次请求，日志却一行没有。panic 时打 `code=500 reason=PANIC` 再把 panic 上抛，错误转换与栈打印仍归 recovery。
 - **`docs/openapi.json` 是生成物，不是手写文档**：早期版本手写它、再写一个反向校验脚本守着，结论是"手写就一定会漂"——校验器上线第一次跑就抓出 9 个字段过时、一个 query 参数漏写。现在改由 `protoc-gen-openapiv2` 从 `inventory.proto` 生成，接口语义写在 rpc 上方注释里，错误响应与 `x-request-no` 契约写在 `openapiv2_operation` 注解里，`make openapi-check` 用"重新生成 + diff"守住生成物已提交。迁移代价是格式从 OpenAPI 3.0 回到 Swagger 2.0（生成器只出 2.0，Swagger UI / Postman / Apifox 都吃），换来的是**描述文字也进了契约**：改接口忘了改文档这件事已经不可能发生，因为它就是同一份文件。
@@ -331,6 +338,7 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
 - `v0.0.2` — 文档版：README 全量重写，补架构图、容量曲线、观测总览。
 - `v0.0.3` — 明细表月分区自动滚动（janitor），带 9 项集成测试与压测期间的 DDL 验证。
 - `v0.0.4` — 可运维性补丁：accesslog 在 panic 时也留日志、批量建库存逐条 SAVEPOINT、`make check`（openapi 漂移 + gofmt + vet）、`kratos.StopTimeout(15s)`、版本号改为 ldflags 注入。
+- `v0.0.5` — 契约收敛：对外只暴露 `sq`、`AdjustInventory` 收绝对值 + 版本 CAS、商家编辑库存 `SetInventoryQuantity`（关闸 → 屏障 → 结清 → 写绝对值）、桶卖空后的收拢回落与 `SOLD_OUT` 短路。
 
 ## 文档
 

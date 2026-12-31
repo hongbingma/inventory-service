@@ -101,6 +101,15 @@ update inventory
  where inventory_id = sqlc.arg(inventory_id)
 returning inventory_id, sq, wq, oq, lq, version;
 
+-- name: SetInventorySqCAS :one
+-- 带版本条件的加货：商家补货走这条，不需要行锁、不需要结算。
+-- 版本对不上（别处改过了）返回 0 行，由上层翻译成 409 STALE_VERSION。
+update inventory
+   set sq = sqlc.arg(target_sq), version = version + 1, updated_at = now()
+ where inventory_id = sqlc.arg(inventory_id)
+   and version = sqlc.arg(expected_version)
+returning inventory_id, sq, wq, oq, lq, version;
+
 -- name: InsertAdjustAudit :exec
 insert into inventory_adjust
     (inventory_id, operator, reason, sq_delta, wq_delta, oq_delta, lq_delta,

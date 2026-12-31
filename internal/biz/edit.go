@@ -42,6 +42,18 @@ type SetQuantityCmd struct {
 	Reason          string
 }
 
+// SetQuantityMode 是"这次编辑走的哪条路"。两者对线上流量的影响完全不同，
+// 所以必须让调用方（和日志）能分辨。
+type SetQuantityMode int32
+
+const (
+	SetQuantityUnspecified SetQuantityMode = 0
+	// SetQuantityDirect 只改 sq：加货，不动任何人正在卖的额度。
+	SetQuantityDirect SetQuantityMode = 1
+	// SetQuantitySettleThenSet 先收预锁：改小/归零/有未终态锁单。
+	SetQuantitySettleThenSet SetQuantityMode = 2
+)
+
 // SetQuantityResult 是编辑库存的回执。三个"被清掉多少"的数字给运营看，
 // 用来判断"这次编辑是不是把正在跑的活动一起收了"。
 type SetQuantityResult struct {
@@ -53,6 +65,7 @@ type SetQuantityResult struct {
 	ReleasedQuantity   int64
 	// Replayed 表示"这次什么都没改，上一轮已经改好了"（超时重试的幂等命中）。
 	Replayed bool
+	Mode     SetQuantityMode
 }
 
 // maxEditLockOrders 一次编辑最多收口多少个锁单。正常情况下一个库存同时只有一两个，
@@ -73,6 +86,23 @@ func (u *Usecase) SetInventoryQuantity(ctx context.Context, cmd SetQuantityCmd) 
 	}
 	if cmd.Reason == "" {
 		return SetQuantityResult{}, Invalid("reason", "必须记录编辑原因")
+	}
+
+	// 快速路径：商家只是**加货**（target > 当前 sq），且版本还是他读到的那一版。
+	//
+	// 这种情况不需要任何收口动作，理由是硬的：
+	//   - 只增大 sq，lq <= sq 依然成立，不用动预锁；
+	//   - 在途明细不动，不用 flush、不用结算；
+	//   - 版本没变 = 没人在同时改这一行，所以一条带版本条件的 UPDATE 就是原子且安全的。
+	// 因此不关闸、不抢行锁 —— 补货是商家最常做的动作，不该触发一次秒级重操作。
+	// 唯一要补的是桶路径的 db 可卖快照（sq-lq 变了），否则桶卖空时会低估可售。
+	if cmd.ExpectedVersion != 0 {
+		if res, ok, ferr := u.increaseDirect(ctx, cmd); ferr != nil {
+			return SetQuantityResult{}, ferr
+		} else if ok {
+			return res, nil
+		}
+		// ok=false：不是加货（或版本已变），落到下面按完整流程处理。
 	}
 
 	ids, err := u.lo.ListOpenLockOrdersByInventory(ctx, cmd.InventoryID, maxEditLockOrders)
@@ -183,6 +213,8 @@ func (u *Usecase) SetInventoryQuantity(ctx context.Context, cmd SetQuantityCmd) 
 		return SetQuantityResult{}, err
 	}
 
+	out.Mode = SetQuantitySettleThenSet
+
 	// ⑦ 删桶：必须在事务提交之后。桶键消失后，仍在桶路径上的请求会拿到 ErrBucketLost
 	// → 服务端重建一次 → 但锁单已是终态，重建直接拒绝，最终回落成 503 BUCKET_CLOSED，
 	// 调用方用同一个键重试就走 DB 路径。
@@ -194,4 +226,48 @@ func (u *Usecase) SetInventoryQuantity(ctx context.Context, cmd SetQuantityCmd) 
 		}
 	}
 	return out, nil
+}
+
+// increaseDirect 是"加货"的快路径：target_sq > 当前 sq 且版本未变时，一条 UPDATE 完成。
+//
+// 为什么不去掉 expected_version 也能做？因为它是唯一能证明"没人同时改这一行"的东西。
+// 少了它，两个并发的补货会互相覆盖（后写的赢），商家的 N 件就凭空消失。
+// 想"不加版本也直接改"的代价是必须加行锁，那就又回到慢路径上了。
+//
+// 返回 ok=false 表示"这条快路径不适用"（不是加货 / 版本已经变了），由调用方走完整流程；
+// 返回 error 表示"版本条件在 UPDATE 时被打败"，直接 409，不再白跑一遍重流程。
+func (u *Usecase) increaseDirect(ctx context.Context, cmd SetQuantityCmd) (SetQuantityResult, bool, error) {
+	before, err := u.inv.GetInventory(ctx, cmd.InventoryID)
+	if err != nil {
+		return SetQuantityResult{}, false, err
+	}
+	if cmd.TargetSq <= before.Sq {
+		return SetQuantityResult{}, false, nil // 不是加货：可能还要收预锁，必须走完整流程
+	}
+	if before.Version != cmd.ExpectedVersion {
+		return SetQuantityResult{}, false, nil // 版本已经变了，慢路径会给出准确的 409
+	}
+
+	var after Inventory
+	err = u.tx.InTx(ctx, func(ctx context.Context) error {
+		a, err := u.inv.SetSqCAS(ctx, cmd.InventoryID, cmd.TargetSq, cmd.ExpectedVersion)
+		if err != nil {
+			return err
+		}
+		after = a
+		// 审计照留：加货同样是"凭空改变可售量"，出问题必须能追到人和原因。
+		return u.inv.InsertAdjustAudit(ctx, AdjustAudit{
+			InventoryID: cmd.InventoryID, Operator: cmd.Operator, Reason: cmd.Reason,
+			Delta:  InventoryDelta{Sq: after.Sq - before.Sq},
+			Before: before, After: after,
+		})
+	})
+	if err != nil {
+		return SetQuantityResult{}, true, err
+	}
+
+	// 桶路径的 db 可卖快照要跟着涨，否则"桶卖空 + 加货"时会把可售量算少。
+	u.refreshDBSnapshot(ctx, cmd.InventoryID)
+	return SetQuantityResult{InventoryID: cmd.InventoryID, Before: before, After: after,
+		Mode: SetQuantityDirect}, true, nil
 }

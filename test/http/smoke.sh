@@ -253,6 +253,67 @@ eq "回填后立刻能卖=200" "$(status_of "$r")" 200
 r=$(http GET "/api/v1/inventory/$SID")
 has "回填 10 卖 1 剩 9" "$(body_of "$r")" '"sq":"9"'
 
+echo "== 8e. 临界：DB 剩 10 + 桶剩 10，扣 15 必须成功"
+# 两个口袋单看都不够（桶 10、sq-lq 10），加起来 20 >= 15。
+# 收拢把桶余 10 还给 lq → db 可卖变 20 → 一次性扣 15 → sq 剩 5、lq 归零。
+T_SKU=$((SKU + 4))
+r=$(http POST /api/v1/inventory "{\"tenantId\":$TID,\"skuId\":$T_SKU,\"warehouseId\":1,\"sq\":20}" -H "x-request-no: t-add-$RUN")
+eq "临界(15) 备料 add=200" "$(status_of "$r")" 200
+TID2=$(body_of "$r" | sed -n 's/.*"inventory_id":"\([0-9]*\)".*/\1/p')
+r=$(http POST /api/v1/inventory/lock "{\"inventoryId\":$TID2,\"lockQuantity\":10,\"bucketSize\":10}" -H "x-request-no: t-lock-$RUN")
+eq "临界(15) 备料 lock=200" "$(status_of "$r")" 200
+r=$(http POST "/api/v1/inventory/$TID2/reconcile" '{}')
+has "备料后 db 可卖 10" "$(body_of "$r")" '"db_sellable":"10"'
+r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$T_SKU,\"warehouseId\":1,\"quantity\":15,\"orderNo\":\"T-$RUN\"}" -H "x-request-no: t-ded-$RUN")
+eq "15 件（10 桶 + 10 DB）=200" "$(status_of "$r")" 200
+r=$(http GET "/api/v1/inventory/$TID2")
+has "扣完 sq 剩 5" "$(body_of "$r")" '"sq":"5"'
+r=$(http POST "/api/v1/inventory/$TID2/reconcile" '{}')
+has "收拢后 lq=0" "$(body_of "$r")" '"lq":"0"'
+has "15 件都进 wq" "$(body_of "$r")" '"wq":"15"'
+has "db 可卖剩 5" "$(body_of "$r")" '"db_sellable":"5"'
+r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$T_SKU,\"warehouseId\":1,\"quantity\":6,\"orderNo\":\"T2-$RUN\"}" -H "x-request-no: t-ded2-$RUN")
+eq "再扣 6（只剩 5）-> 412" "$(status_of "$r")" 412
+
+echo "== 8f. 商家加货：版本没变就直接改 sq（不动预锁、不关闸）"
+G_SKU=$((SKU + 5))
+r=$(http POST /api/v1/inventory "{\"tenantId\":$TID,\"skuId\":$G_SKU,\"warehouseId\":1,\"sq\":10}" -H "x-request-no: g-add-$RUN")
+eq "加货 备料 add=200" "$(status_of "$r")" 200
+GID=$(body_of "$r" | sed -n 's/.*"inventory_id":"\([0-9]*\)".*/\1/p')
+GV=$(http GET "/api/v1/inventory/$GID" | sed -n 's/.*"version":"\([0-9]*\)".*/\1/p')
+r=$(http POST "/api/v1/inventory/$GID/quantity" "{\"targetSq\":50,\"expectedVersion\":$GV,\"operator\":\"smoke\",\"reason\":\"补货\"}" -H "x-request-no: g-edit-$RUN")
+eq "10 -> 50 =200" "$(status_of "$r")" 200
+has "走直改（不碰预锁）" "$(body_of "$r")" SET_QUANTITY_MODE_DIRECT
+has "没有锁单可收" "$(body_of "$r")" '"released_lock_orders":0'
+has "sq=50" "$(body_of "$r")" '"sq":"50"'
+# 同一目标 + 旧版本：库里已经是 50 了，判为幂等重放（客户端超时重试最常见的结果），
+# 不能拿 409 逼调用方"读到成功还要当失败处理"
+r=$(http POST "/api/v1/inventory/$GID/quantity" "{\"targetSq\":50,\"expectedVersion\":$GV,\"operator\":\"smoke\",\"reason\":\"补货\"}" -H "x-request-no: g-edit-again-$RUN")
+eq "同目标 + 旧版本 -> 200（幂等重放）" "$(status_of "$r")" 200
+has "sq 仍是 50" "$(body_of "$r")" '"sq":"50"'
+# 旧版本 + 不同目标：这才是真冲突，必须 409，绝不能默默把别人的改动盖掉
+r=$(http POST "/api/v1/inventory/$GID/quantity" "{\"targetSq\":60,\"expectedVersion\":$GV,\"operator\":\"smoke\",\"reason\":\"补货\"}" -H "x-request-no: g-edit-stale-$RUN")
+eq "旧版本 + 不同目标 -> 409" "$(status_of "$r")" 409
+has "STALE_VERSION" "$(body_of "$r")" STALE_VERSION
+# 改小就不是加货了：必须走"先收预锁"的完整流程
+GV=$(http GET "/api/v1/inventory/$GID" | sed -n 's/.*"version":"\([0-9]*\)".*/\1/p')
+r=$(http POST "/api/v1/inventory/$GID/quantity" "{\"targetSq\":7,\"expectedVersion\":$GV,\"operator\":\"smoke\",\"reason\":\"盘点改小\"}" -H "x-request-no: g-edit-small-$RUN")
+eq "50 -> 7 =200" "$(status_of "$r")" 200
+has "走收口流程" "$(body_of "$r")" SET_QUANTITY_MODE_SETTLE_THEN_SET
+has "sq=7" "$(body_of "$r")" '"sq":"7"'
+# 有 active 锁单时加货也不收单：lq 一分不动，桶照卖
+r=$(http POST /api/v1/inventory/lock "{\"inventoryId\":$GID,\"lockQuantity\":5,\"bucketSize\":5}" -H "x-request-no: g-lock-$RUN")
+eq "加货前先划 5 件给桶=200" "$(status_of "$r")" 200
+GV=$(http GET "/api/v1/inventory/$GID" | sed -n 's/.*"version":"\([0-9]*\)".*/\1/p')
+r=$(http POST "/api/v1/inventory/$GID/quantity" "{\"targetSq\":30,\"expectedVersion\":$GV,\"operator\":\"smoke\",\"reason\":\"再加货\"}" -H "x-request-no: g-edit-plus-$RUN")
+eq "7 -> 30（带锁单）=200" "$(status_of "$r")" 200
+has "仍然是直改" "$(body_of "$r")" SET_QUANTITY_MODE_DIRECT
+r=$(http POST "/api/v1/inventory/$GID/reconcile" '{}')
+has "锁单额度 lq 没被动（还是 5）" "$(body_of "$r")" '"lq":"5"'
+has "加货后 db 可卖 = 30-5 = 25" "$(body_of "$r")" '"db_sellable":"25"'
+r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$G_SKU,\"warehouseId\":1,\"quantity\":5,\"orderNo\":\"G-$RUN\"}" -H "x-request-no: g-ded-$RUN")
+eq "加货后桶照卖 5 件=200" "$(status_of "$r")" 200
+
 echo "== 9. 关桶 / 回收 / 交接"
 # 关桶时声明"要交接"：否则静默期一过，后台自动回收会把单子收掉，交接方永远抢不到。
 r=$(http POST "/api/v1/inventory/lock/$LID/close" '{"holdForHandoff":true}'); eq "close=200" "$(status_of "$r")" 200

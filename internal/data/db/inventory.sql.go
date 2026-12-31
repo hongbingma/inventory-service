@@ -440,6 +440,45 @@ func (q *Queries) SetInventorySq(ctx context.Context, arg SetInventorySqParams) 
 	return i, err
 }
 
+const setInventorySqCAS = `-- name: SetInventorySqCAS :one
+update inventory
+   set sq = $1, version = version + 1, updated_at = now()
+ where inventory_id = $2
+   and version = $3
+returning inventory_id, sq, wq, oq, lq, version
+`
+
+type SetInventorySqCASParams struct {
+	TargetSq        int64
+	InventoryID     int64
+	ExpectedVersion int64
+}
+
+type SetInventorySqCASRow struct {
+	InventoryID int64
+	Sq          int64
+	Wq          int64
+	Oq          int64
+	Lq          int64
+	Version     int64
+}
+
+// 带版本条件的加货：商家补货走这条，不需要行锁、不需要结算。
+// 版本对不上（别处改过了）返回 0 行，由上层翻译成 409 STALE_VERSION。
+func (q *Queries) SetInventorySqCAS(ctx context.Context, arg SetInventorySqCASParams) (SetInventorySqCASRow, error) {
+	row := q.db.QueryRow(ctx, setInventorySqCAS, arg.TargetSq, arg.InventoryID, arg.ExpectedVersion)
+	var i SetInventorySqCASRow
+	err := row.Scan(
+		&i.InventoryID,
+		&i.Sq,
+		&i.Wq,
+		&i.Oq,
+		&i.Lq,
+		&i.Version,
+	)
+	return i, err
+}
+
 const setInventorySqClearLq = `-- name: SetInventorySqClearLq :one
 update inventory
    set sq = $1, lq = 0, version = version + 1, updated_at = now()
