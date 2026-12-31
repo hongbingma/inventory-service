@@ -338,7 +338,8 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
 - `v0.0.2` — 文档版：README 全量重写，补架构图、容量曲线、观测总览。
 - `v0.0.3` — 明细表月分区自动滚动（janitor），带 9 项集成测试与压测期间的 DDL 验证。
 - `v0.0.4` — 可运维性补丁：accesslog 在 panic 时也留日志、批量建库存逐条 SAVEPOINT、`make check`（openapi 漂移 + gofmt + vet）、`kratos.StopTimeout(15s)`、版本号改为 ldflags 注入。
-- `v0.0.5` — 契约收敛：对外只暴露 `sq`、`AdjustInventory` 收绝对值 + 版本 CAS、商家编辑库存 `SetInventoryQuantity`（关闸 → 屏障 → 结清 → 写绝对值）、桶卖空后的收拢回落与 `SOLD_OUT` 短路。
+- `v0.0.5` — OpenAPI 改由 proto 注解 + `protoc-gen-openapiv2` 生成（ADR-0005），`make openapi-check` 用重生成 + diff 守漂移。
+- `v0.0.6` — 契约与语义收敛：对外只暴露 `sq`、`AdjustInventory` 收绝对值 + 版本 CAS、商家编辑库存 `SetInventoryQuantity`（关闸 → 屏障 → 结清 → 写绝对值，加货走直改）、桶卖空后的收拢回落与 `SOLD_OUT` 短路、扣减成功只回 `200 + request_no`、补两个临界用例（1+1 扣 2、10+10 扣 15）。
 
 ## 文档
 
