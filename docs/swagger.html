@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>热点库存服务 API</title>
+<link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5.17.14/swagger-ui.css">
+<style>
+  body { margin: 0; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  #fallback { display: none; padding: 24px; }
+  #fallback h1 { font-size: 20px; }
+  #fallback p { color: #555; line-height: 1.7; }
+  #fallback code { background: #f4f4f5; padding: 2px 6px; border-radius: 4px; }
+  /* 离线时把渲染器藏掉，别让用户对着空白页发呆 */
+</style>
+</head>
+<body>
+<div id="fallback">
+  <h1>openapi.json 就在这里，但 Swagger UI 没加载出来</h1>
+  <p>本页依赖 <code>unpkg.com</code> 上的 swagger-ui 静态资源。当前环境访问不到外网，
+     于是渲染器没起来 —— 规范本身不受影响，直接用浏览器打开
+     <a href="./openapi.json">openapi.json</a>，或用任意支持 OpenAPI 3 的工具（Postman / Apifox / Insomnia）导入即可。</p>
+  <p>接口清单与错误语义的权威说明都在那份 JSON 的 <code>info.description</code> 里。</p>
+</div>
+<p style="margin:8px 0 0;font-size:13px">
+  错误码目录：<a href="./errors.md">errors.md</a>（由 errors.proto 生成，含 HTTP 码与是否该重试）
+</p>
+<div id="swagger-ui"></div>
+<script src="https://unpkg.com/swagger-ui-dist@5.17.14/swagger-ui-bundle.js"></script>
+<script>
+  (function () {
+    var timer = setTimeout(function () { document.getElementById('fallback').style.display = 'block'; }, 3000);
+    if (!window.SwaggerUIBundle) return;
+    clearTimeout(timer);
+    window.SwaggerUIBundle({
+      url: './openapi.json',
+      dom_id: '#swagger-ui',
+      deepLinking: true,
+      docExpansion: 'none',
+      defaultModelsExpandDepth: 1,
+      tryItOutEnabled: true,
+    });
+  })();
+</script>
+</body>
+</html>

@@ -1,0 +1,259 @@
+# 可观测性（kratos v3）
+
+三件事：**日志、指标、链路**。三者都在 `internal/observability` 初始化一次，通过 `internal/pkg/middleware` 里的三个 kratos 中间件注入到 HTTP 与 gRPC —— 一份实现、两个协议共用，不存在"gRPC 有 trace、HTTP 没有"的漂移。
+
+## 1. 配置
+
+```yaml
+observability:
+  metrics_addr: "127.0.0.1:6061"   # 诊断端口：/metrics /livez /debug/pprof，只给内网
+  log_level: "info"                # debug/info/warn/error，空 = info（启动时定，不热改）
+  trace:
+    endpoint: ""                   # OTLP/gRPC collector 的 host:port；空 = 不导出
+    ratio: 0.05                    # 采样比，0 取默认 5%，上限 1.0
+    service_name: "inventory-service"
+```
+
+都能被 `INVENTORY_` 前缀环境变量覆盖（kratos 的 env source），例如 `INVENTORY_OBSERVABILITY_METRICS_ADDR=0.0.0.0:6061`。
+
+## 2. 指标
+
+只挂在**独立 registry** 上（不污染 `prometheus.DefaultRegisterer`），从 `metrics_addr` 的 `/metrics` 暴露：
+
+| 指标 | 类型 | label |
+| --- | --- | --- |
+| `inventory_server_handled_total` | counter | `kind`（http/grpc）、`operation`、`code`、`reason` |
+| `inventory_server_handling_seconds` | histogram | `kind`、`operation` |
+| `inventory_server_inflight_requests` | gauge | `kind` |
+| `inventory_build_info` | gauge=1 | `version` |
+
+**基数纪律**（写进代码注释，也写在这里）：label 只允许这四个维度，它们都是有界的（路由数=代码量、reason 是枚举）。
+`sku_id` / `tenant_id` / `order_no` / `request_no` **一律不进指标** —— 一上就是几百万条时间序列，先把 Prometheus 杀了。
+需要按订单排查的，走日志（那里有 `request_no` 与 `trace_id`）。
+
+延迟直方图刻意不带 `code/reason`：在失败路径上会把桶数乘上 14 个原因，收益远小于成本。分桶用指数（0.5ms 起、倍数 2、14 档到 4s），因为热点路径 p50 在 1~10ms，线性分桶会全挤在第一个桶里看不出变化。
+
+## 3. 链路
+
+- `internal/observability/trace.go`：SDK `TracerProvider` + `ParentBased(TraceIDRatioBased(ratio))`。`ParentBased` 是必须的——上游已经决定采样的链路要跟着采，否则一条 trace 只有半截。
+- 传播器固定 W3C `traceparent` + `baggage`（`otel.SetTextMapPropagator`）。中间件先从 HTTP header / gRPC metadata 里 **Extract**，再 `Start` span，顺序反了就续不上上游。
+- span 名用 kratos 的 `operation`（`/inventory.v1.Inventory/Deduct`），**不拼 URL**：带参数的 path 会让 span 名变成无限集合，后端按名字聚合就废了。
+- 状态语义：只有 5xx 才 `SetStatus(Error)` + `RecordError`；4xx（库存不足、参数错）只挂 `error.code` / `error.reason` 属性。把业务拒绝标成错误会让"错误率"面板失去意义。
+- `endpoint` 为空时用 `NeverSample`：不导出也不产生采样开销，但 span 对象仍存在，日志里的 `trace_id` 照样可用（本进程内可关联）。
+
+## 4. 日志
+
+只用 `slog`（kratos v3 的日志口径），JSON 输出。**只记失败与慢请求**，成功且不慢的一条都不打——热点服务 QPS 上万，一行一请求等于自杀。
+
+| 场景 | 级别 | 说明 |
+| --- | --- | --- |
+| 5xx | ERROR | 进告警通道 |
+| 4xx（库存不足/幂等键缺失/限流） | WARN | 业务正常分支，不该告警 |
+| 成功但 > 50ms | WARN `slow request` | 慢请求独立一条，用于定位"慢在哪一段" |
+
+每条都带 `kind`、`operation`、`code`、`reason`、`latency_ms`、`trace_id`，有幂等键时带 `request_no`——**日志与链路用同一个 trace_id**，可以从一条慢日志直接跳到完整链路。
+
+没有用 kratos 自带的 `middleware/logging.Server`：它对每条请求打一行，且级别一刀切。这是**有意偏离**，成本是少一点"框架一致性"，收益是日志量可控。
+
+## 5. 诊断端口
+
+`observability.DiagServer` 实现 kratos 的 `transport.Server`，因此直接 `kratos.Server(hs, gs, diag)` —— 生命周期、优雅停机全部复用 `kratos.App`，不在 `main` 里手起 goroutine（那样最容易漏停）。
+
+- `/metrics`：`promhttp`，采集错误用 `ContinueOnError`（指标静默缺失比报错更危险）。
+- `/livez`：只证明进程能响应，**不查外部依赖**。依赖挂了应该是业务接口返回 503，而不是触发 k8s 重启——重启一个健康进程救不了 PG。
+- `/debug/pprof/*`：显式注册到独立 mux，不用 `import _ "net/http/pprof"`（后者会挂到 DefaultServeMux，任何用 DefaultServeMux 的 handler 都会意外暴露 pprof）。
+
+## 6. 中间件顺序（两个协议同一段链）
+
+```
+recovery → tracing → metrics → accesslog → requestno → timeout → handler
+```
+
+- `recovery` 最外层：panic 也要被记成一次失败请求，否则指标"少一笔"。
+- `tracing` 在 `metrics` 之前：指标要能对应到那次调用的 trace。
+- `accesslog` 在 `metrics` 之后：日志里的 latency/code 已经算好，且慢请求判断不受采样影响。
+
+## 7. 怎么验
+
+```bash
+# 1) 指标出来了、label 是四维
+curl -s 127.0.0.1:6061/metrics | grep inventory_server_handled_total | head
+# inventory_server_handled_total{code="0",kind="http",operation="/inventory.v1.Inventory/Deduct",reason="OK"} 2
+
+# 2) 失败请求留下一条 WARN，带 trace_id 与 request_no
+curl -s -X POST 127.0.0.1:8000/v1/inventory/adjust -d '{}'   # 触发参数错
+grep 'request rejected' <服务日志>
+
+# 3) 接 collector 后看链路
+#    configs: observability.trace.endpoint = "127.0.0.1:4317"，重启，然后在 Jaeger/Tempo 里按 service.name 查
+# 4) profile
+curl -s -o cpu.prof "127.0.0.1:6061/debug/pprof/profile?seconds=5"
+```
+
+单测（不需要真 PG/collector，用内存 exporter 与假 transporter）：
+
+```bash
+go test -tags http2legacy -count=1 ./internal/observability/
+```
+
+覆盖：span 名用 operation、4xx 不标 Error / 5xx 标 Error、`handled_total` 的 code/reason 落点、在途数归零、日志"成功快请求不打、失败必打、慢请求单独一条"。
+
+## 8. 还没做的（诚实清单）
+
+1. **指标走自家 registry + promhttp，而不是 OTLP metrics**：和链路不是同一个出口，接 OTLP 需要再加 `otlpmetricgrpc` 与周期导出器。当前取舍是"Prometheus 生态更常见、成本更低"。
+2. **没有 exemplar**（把 trace_id 挂到直方图上）：需要 prometheus 的 exemplar 支持与 collector 侧配套，收益在"从延迟热图跳链路"，等链路真正接入后再做。
+3. **尾部采样 / 按错误加权采样**没有：现在只有固定比例。若要"错误必采"，得换 `tailsamplingprocessor`（在 collector 侧），不在进程内做。
+4. **热改日志级别**没做：`slog.LevelVar` 能实现，但日志级别不该成为线上随手改的旋钮，改要伴随重启。
+
+## 9. 本地全栈：Prometheus + Grafana + Tempo + Loki + Promtail
+
+`docker compose up -d --build --wait` 会把观测后端一起拉起来（都不需要装东西）。选型理由：
+
+| 组件 | 角色 | 为什么是它 |
+| --- | --- | --- |
+| Prometheus | 指标库 + 抓取 | 服务已经用 prometheus client 暴露 `/metrics`，拉模式最省事，PromQL 也是告警的通用语言 |
+| Tempo | 链路库 | 只吃 OTLP、不需要 Cassandra/ES，单进程 + 本地磁盘就能跑；和 Grafana 关联开箱可用 |
+| Loki | 日志库 | 只索引 label、不索引正文，本地磁盘压力小；和 Promtail/Grafana 是同一套 |
+| Promtail | 日志采集 | 走 docker socket 服务发现，直接抓容器 stdout；服务只往 stdout 写 JSON，不需要落文件 |
+| Grafana | 统一查询面 | 三个数据源 + 互相跳转（日志↔链路↔指标），一个页面看全 |
+
+数据流：
+
+```
+服务 /metrics 6060  ──scrape──▶ Prometheus ──┐
+服务 OTLP/gRPC 4317 ─────────▶ Tempo ───────┼──▶ Grafana (3000)
+容器 stdout ──docker.sock──▶ Promtail ──▶ Loki ──┘
+```
+
+入口（全部只绑 127.0.0.1，端口可用环境变量覆盖）：
+
+| 入口 | 地址 | 说明 |
+| --- | --- | --- |
+| Grafana | http://127.0.0.1:3000 | 匿名 Admin（**只适合本地**）；看板在 `inventory / inventory-service 总览` |
+| Prometheus | http://127.0.0.1:9090 | 查 PromQL、看 targets 是否 UP |
+| Tempo | http://127.0.0.1:3200 | 查询 API（Grafana 里用，不用手点） |
+| Loki | http://127.0.0.1:3100 | 查询 API |
+| OTLP | 127.0.0.1:4317 | 宿主机上的其他服务也能直接推链路进来 |
+
+### 能看什么
+
+- **服务状态**：QPS（按 operation 分 http/grpc）、延迟 p50/p90/p99、错误率、错误按 `reason` 堆叠（一眼区分"业务拒绝"和"服务故障"）、在途请求数。
+- **进程状态**：`go_goroutines`、`go_memstats_heap_alloc_bytes`、`process_resident_memory_bytes`、GC 频率——这是判断"延迟涨是不是因为 GC/泄漏"的第一手信号，比 cAdvisor 更贴近进程，也不依赖宿主权限。
+- **日志**：只有失败与慢请求（5xx→ERROR、4xx→WARN、成功>50ms→WARN），每条带 `trace_id`、`request_no`。
+- **链路**：每个请求一个 server span（名字是 `operation`），4xx 只挂 `error.code/reason`，5xx 才标 Error。
+
+### 联动怎么用（这是"全方位"的关键）
+
+1. **从慢日志跳到链路**：Grafana → Explore → Loki → 查 `{service="inventory"} | json | latency_ms > 50`，日志行上的 `TraceID` 按钮直接打开 Tempo 那条链路。
+2. **从链路跳回日志/指标**：Tempo 的 span 详情里有 `Logs for this span`（按 trace_id 查 Loki）与 `Related metrics`（同一 operation 的 QPS/延迟）。
+3. **从指标找原因**：看板里错误按 `reason` 堆叠 → 点 `RATE_LIMITED` 那条 → 去 Loki 查 `{service="inventory", reason="RATE_LIMITED"}`。
+
+### 常用查询
+
+```promql
+# 每秒请求数（按协议+方法）
+sum by (kind, operation) (rate(inventory_server_handled_total[1m]))
+# p99 延迟
+histogram_quantile(0.99, sum by (le) (rate(inventory_server_handling_seconds_bucket[1m])))
+# 错误率
+sum(rate(inventory_server_handled_total{code!="0"}[5m])) / sum(rate(inventory_server_handled_total[5m]))
+# 在途（过载前兆）
+sum by (kind) (inventory_server_inflight_requests)
+```
+
+```logql
+{service="inventory"} | json | level="ERROR"
+{service="inventory", reason="INSUFFICIENT_STOCK"} | json | line_format "{{.operation}} {{.request_no}}"
+```
+
+```traceql
+{ resource.service.name = "inventory-service" && duration > 50ms }
+{ span.error.code >= 500 }
+```
+
+### 一个实测过的行为：collector 不可达时不影响业务
+
+把 `trace.endpoint` 指到一个没人监听的地址，服务照常启动、45 项 HTTP 契约断言全过、QPS 无异常——
+OTLP 导出失败只丢链路，不影响请求（batch exporter 自己重试，只在退出时被 `Close` 冲刷）。
+这是"可观测性不能成为故障源"的具体落地，也是本地先起服务、后起 collector 不会踩坑的原因。
+
+### 这份栈的边界（别当成生产方案）
+
+1. **未在本机验证**：这次改动的环境里没有 docker，compose 与四份后端配置只做了 YAML/JSON 语法校验与交叉引用核对，没有真的 `up` 过。第一次跑若某个后端起不来，先看 `docker compose logs <service>`。
+2. **Promtail 已被 Grafana 标记为逐步由 Alloy 接替**：本地仍然最省心；换 Alloy 只影响这份 YAML，不影响服务侧任何约定（服务只往 stdout 写 JSON）。
+3. **Grafana 匿名 Admin** 仅为本地看板方便；任何共享环境都要改回登录 + 最小权限。
+4. **没有 cAdvisor / node_exporter**：容器与宿主资源指标刻意不进来（Docker Desktop 上 cAdvisor 常拿不到数据，且和"服务本身状态"是两件事）。服务侧的 goroutine/heap/RSS/GC 已经覆盖了进程维度。
+5. **单副本、本地磁盘、无高可用**：Tempo/Loki 都是单进程 + 文件存储，重启即从盘上恢复，不做多副本。
+
+## 10. 失败日志里的请求参数与 metadata
+
+### 什么时候会打日志
+
+只有两种情况：**失败**（4xx→WARN、5xx→ERROR）和**慢请求**（成功但超过 50ms→WARN）。
+成功且不慢的请求一行都不打——所以日志量不会随 QPS 线性涨，压测 200 QPS 跑完可能一条都没有。
+
+### 一行日志里有什么
+
+| 字段 | 说明 |
+| --- | --- |
+| `kind` / `operation` | `http` / `grpc`，以及 kratos 的方法名（如 `/inventory.v1.Inventory/Lock`） |
+| `code` / `reason` | kratos 错误码与错误目录里的 reason，和 `docs/errors.md` 一一对应 |
+| `latency_ms` | 该请求耗时 |
+| `trace_id` | 和 Tempo 里那条链路同一个 ID（未采样为空，不打印） |
+| `request_no` | 幂等键（`x-request-no` / gRPC metadata），排重放与冲突时的唯一线索 |
+| `req` | **请求参数体**（kratos 解码后的 proto，转成 JSON 对象） |
+| `meta` | 白名单内的 header / metadata |
+| `err` | kratos 错误的完整字符串（含 message 与 metadata） |
+
+示例（一个真实的 412）：
+
+```json
+{"level":"WARN","msg":"request rejected","kind":"grpc",
+ "operation":"/inventory.v1.Inventory/Lock","code":412,"reason":"INSUFFICIENT_STOCK",
+ "latency_ms":2.691,"trace_id":"543218540b9f8fb8550edbf87f8deb2a",
+ "request_no":"d95674ca19919b7937c0612d2c300bf8",
+ "req":{"bucket_size":"10000000","inventory_id":"14","lock_quantity":"100000000"},
+ "meta":{"content-type":"application/grpc","user-agent":"grpc-go/1.86.0",
+         "x-request-no":"d95674ca19919b7937c0612d2c300bf8"},
+ "err":"error: code = 412 reason = INSUFFICIENT_STOCK message = 库存不足"}
+```
+
+参数体来自中间件拿到的 `req`（kratos 在调用 handler 前已经解码），所以**service/biz 层一行代码都不用改**，
+也不存在"某个接口忘了记日志"的漏网。
+
+### 脱敏与截断（这是"敢不敢带参数"的前提）
+
+1. **敏感键打码**：`token` / `accessToken` / `refreshToken` / `secret` / `password` / `authorization` /
+   `cookie` / `apiKey` / `idCard` / `phone` / `mobile` / `email` / `bankCard` / `address`，命中即整值换成 `***`。
+   键名先做归一化（小写 + 去掉 `_` 与 `-`），所以 proto 的 `access_token` 和 JSON 的 `accessToken` 命中同一条；
+   嵌套对象与数组内部同样递归生效。
+2. **元数据白名单**：只放 `x-request-id`、`x-request-no`、`x-tenant-id`、`x-user-id`、`user-agent`、
+   `content-type`、`accept`。**故意排除** `authorization` / `cookie` / 任意自定义头——
+   允许任意头，迟早有人把 token 塞进来；也排除 `x-forwarded-for` 全链路（个人数据，用 trace_id 关联即可）。
+3. **体积有界**：单条参数体上限 2KB。
+   - 超长字符串先削到 128 字符；
+   - 数组字段（批量接口的 `items`）保留前 N 条并记账 `items__kept` / `items__total`，
+     避免"日志只写了一句太大"，也避免让人误以为真的只有这么几条；
+   - 极端情况整段退化成 `{"__omitted":true,"__size_bytes":N}`，保证日志行始终是合法 JSON。
+4. **可以关**：`observability.disable_request_log: true` 关掉整个 req/meta 采集（默认关=不启用该开关，即采集）。
+
+### 在 Grafana / Loki 里怎么用
+
+```logql
+# 看某个 sku 的所有失败
+{service="inventory"} | json | req_sku_id="1001", level="ERROR"
+# 静默期拒绝集中在哪些锁单
+{service="inventory"} | json | reason="LOCK_NOT_READY" | line_format "{{.req}}"
+# 批量接口被截断的情况
+{service="inventory"} | json | req_items__kept != ""
+```
+
+`| json` 会把嵌套字段拍平成 `req_<字段名>`（数组长度用 `req_items__total`）。
+从任何一条带 `trace_id` 的日志点 `TraceID` 按钮即可跳到 Tempo 的完整链路。
+
+### 一个被这轮顺带修掉的顺序 bug
+
+`request_no` 之前一直是空的：`requestno.RequestNo()` 排在 AccessLog **之后**，日志中间件读不到它。
+现在链是 `recovery → tracing → metrics → requestno → accesslog → timeout → handler`，
+`request_no` 与 `meta["x-request-no"]` 都能稳定落上——这类"字段看着有、其实永远为空"的问题，
+比字段缺失更难发现。

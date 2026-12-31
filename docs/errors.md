@@ -1,0 +1,40 @@
+# 错误码目录
+
+> 本文件由 `scripts/gen_error_doc.py` 从 `api/inventory/v1/errors.proto` 生成，**不要手改**。
+> 响应体统一为 `{code, reason, message, metadata}`；调用方应以 `reason` 做分支，`message` 仅供人读。
+
+| reason | HTTP | 含义 | 调用方动作 | 可能出现在 |
+|---|---|---|---|---|
+| `INSUFFICIENT_STOCK` | 412 | 可售库存不足 | 直接失败，不要重试 | Deduct、Lock |
+| `BUCKET_CLOSED` | 409 | 分桶已关闭（锁单进入结算） | 用同一 x-request-no 重试，由服务端改走 DB 路径 | Deduct |
+| `DUPLICATE_CONFLICT` | 400 | 幂等键重复但请求体不一致 | 换新的 x-request-no，或复用原请求参数 | Deduct、Confirm、Rollback、Lock、AddInventory、BatchAddInventory、AdjustInventory |
+| `OUTCOME_UNKNOWN` | 503 | 结局未知（事务提交结果无法判定） | 必须用同一 x-request-no 重试，不要换键 | Deduct、Confirm、Rollback、Lock、AdjustInventory、BatchAddInventory |
+| `NOT_FOUND` | 404 | 库存/锁单不存在 | 不要重试，检查 id | Get、ReconcileLockOrder、ReconcileInventory、MergeInventory、RecycleInventory |
+| `STATE_CONFLICT` | 409 | 单据状态不允许该操作（如已确认的单不能回滚） | 读当前状态后再决定 | Confirm、Rollback、CloseLockOrder、ReclaimLockOrder、HandoffLockOrder |
+| `INVALID_ARGUMENT` | 400 | 请求参数不合法（message 里带字段名） | 修正参数后重试 | 全部接口 |
+| `LOCK_NOT_READY` | 409 | 静默期未过，锁单还不到可回收时刻 | 稍后重试（退避 1s 起） | ReclaimLockOrder、HandoffLockOrder |
+| `LOCK_BUSY` | 409 | 库存行正忙（锁等待超时或死锁被回滚） | 用同一 x-request-no 重试 | Deduct、Lock、AdjustInventory、MergeInventory、RecycleInventory |
+| `REQUEST_NO_MISSING` | 400 | 缺少幂等键 x-request-no | 补上请求头后重试 | 所有写接口（带 x-request-no 的接口） |
+| `REQUEST_NO_INVALID` | 400 | 幂等键格式非法（仅字母数字与 -_，长度 8..64） | 修正请求头 | 所有写接口（带 x-request-no 的接口） |
+| `RATE_LIMITED` | 429 | 触发限流 | 退避后用同一 x-request-no 重试 | 全部接口 |
+| `INTERNAL` | 500 | 内部错误（不可归因） | 上报，附 trace id | 全部接口 |
+
+> 状态码来自 `[(errors.code) = N]` 注解，不是注释文本；本表的 HTTP 列与运行时读的是同一份数据。
+
+## 三条使用纪律
+
+1. **按 `reason` 分支，不要按 `message` 或 `code` 分支**：`message` 是给人读的，会改；`code` 是 HTTP 语义码，粒度太粗。
+2. **412 与 429 语义完全不同**：412 是业务失败（没货），重试无意义；429 是限流，退避后可用同一键重试。
+3. **503 `OUTCOME_UNKNOWN` 必须用同一 `x-request-no` 重试**：换键会造成重复扣减，这是本服务唯一的强一致要求。
+
+## 常见疑问：为什么测试脚本里会看到很多 `LOCK_NOT_READY`
+
+`reclaim` 与 `handoff` 的前置条件都是"**已关桶 + 静默期已过**"（`quiet_period`，默认 10s）。
+`test/http/smoke.sh` 每轮都在 close 之后立刻调这两个接口来验证护栏，所以每轮必然产出 2 条 409：
+这是预期行为，不是缺陷。判断方式很简单——看 `reason`：
+
+- `LOCK_NOT_READY`：静默期没过，重试即可（这是"稍后重试"，不是失败）；
+- 其它 409（如 `INVALID_STATE`）：状态真的不对，需要人看。
+
+想看到交接成功的那条路径：把 `quiet_period` 调成 1s，再以 `QUIET_WAIT=1.5` 跑脚本，
+脚本会额外断言 `handoff=200` 并检查新锁单 id。

@@ -1,0 +1,170 @@
+# 本地一键起：PG + Redis + 服务，`docker compose up --build` 之后直接打 127.0.0.1:8000。
+#
+# 三个刻意的选择：
+#
+# 1. 宿主端口避开默认值（PG 15432、Redis 16379），且只绑 127.0.0.1。
+#    直接映射 5432/6379 的话，本机已经装了 PG/Redis 的人一 `up` 就端口冲突；
+#    绑 127.0.0.1 是为了不把数据库和 Redis 暴露到局域网。
+# 2. 业务端口也绑 127.0.0.1：这是本地开发编排，不是部署清单。
+#    真要对外，前面应该挂网关，而不是把业务端口直接 publish。
+# 3. 诊断端口（metrics/pprof）单独 publish 到 127.0.0.1:6060：
+#    容器内监听 0.0.0.0:6060，宿主只在环回上可见 —— 既不挡运维，也不开后门。
+name: inventory-kratos
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: inventory
+      POSTGRES_PASSWORD: inventory
+      POSTGRES_DB: inventory
+      # 本地开发要的是"起得快、写盘不抖"：桶路径的吞吐天花板就是提交时的 fsync。
+      # 生产**不要**抄这一行（掉电可能丢最后一小段提交）。
+      POSTGRES_INITDB_ARGS: "--no-sync"
+    volumes:
+      # 首次启动按文件名字典序执行 sqlc/schema/*.sql（0001→0005）。
+      # 只在数据目录为空时执行；要重灌就 `docker compose down -v`。
+      - ./sqlc/schema:/docker-entrypoint-initdb.d:ro
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      # 宿主端口可覆盖：`PG_PORT=25432 make up`（本机 15432 也被占用时用得上）
+      - "127.0.0.1:${PG_PORT:-15432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U inventory -d inventory"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    # 本地开发不需要持久化：关掉 RDB/AOF，重启即空，避免旧桶数据干扰
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-16379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  inventory:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: inventory-kratos:local
+    # 用容器专用配置：data.database.source / redis.addr 指向 compose 的服务名。
+    command: ["-conf", "/app/configs/config.docker.yaml"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      # 三个端口都能用环境变量覆盖（容器内端口固定，改的是宿主侧）
+      - "127.0.0.1:${HTTP_PORT:-8000}:8000"   # HTTP（protojson）
+      - "127.0.0.1:${GRPC_PORT:-9000}:9000"   # gRPC
+      - "127.0.0.1:${DIAG_PORT:-6060}:6060"   # 诊断：/metrics /livez /debug/pprof
+    # 健康检查走诊断端口的 /livez：容器里没有 curl，用 busybox 自带的 wget。
+    # 只查"进程能响应"，不查 PG/Redis —— 依赖挂了不该触发容器重启。
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:6060/livez"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+    stop_grace_period: 20s
+
+  # ───────────────────────── 可观测性栈（本地全栈） ─────────────────────────
+  # 数据流向：服务 --OTLP/gRPC 4317--> Tempo；服务 /metrics 6060 <--刮-- Prometheus；
+  #          容器 stdout --docker.sock--> Promtail --> Loki；Grafana 把三者接成一条链。
+
+  tempo:
+    image: grafana/tempo:2.6.1
+    command: ["-config.file=/etc/tempo/tempo.yaml"]
+    volumes:
+      - ./deploy/observability/tempo/tempo.yaml:/etc/tempo/tempo.yaml:ro
+      - tempodata:/var/tempo
+    ports:
+      - "127.0.0.1:${TEMPO_PORT:-3200}:3200"     # Tempo 查询 API（Grafana 用）
+      - "127.0.0.1:${OTLP_PORT:-4317}:4317"      # OTLP/gRPC，服务直接推这里
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:3200/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  loki:
+    image: grafana/loki:3.2.1
+    command: ["-config.file=/etc/loki/loki-config.yaml"]
+    volumes:
+      - ./deploy/observability/loki/loki-config.yaml:/etc/loki/loki-config.yaml:ro
+      - lokidata:/loki
+    ports:
+      - "127.0.0.1:${LOKI_PORT:-3100}:3100"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:3100/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 15s
+
+  promtail:
+    image: grafana/promtail:3.2.1
+    command: ["-config.file=/etc/promtail/promtail-config.yaml"]
+    volumes:
+      - ./deploy/observability/promtail/promtail-config.yaml:/etc/promtail/promtail-config.yaml:ro
+      # 只读挂 docker socket：靠服务发现找到本项目容器的 stdout
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      loki:
+        condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=3d"
+      - "--web.enable-lifecycle"
+    volumes:
+      - ./deploy/observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - promdata:/prometheus
+    ports:
+      - "127.0.0.1:${PROM_PORT:-9090}:9090"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:9090/-/healthy"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    environment:
+      # 本地看板不折腾登录：匿名即为 Admin（**只适合本地**，别抄到任何共享环境）
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Admin"
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_USERS_DEFAULT_THEME: "dark"
+    volumes:
+      - ./deploy/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    depends_on:
+      prometheus:
+        condition: service_healthy
+      loki:
+        condition: service_healthy
+      tempo:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  tempodata:
+  lokidata:
+  promdata:
+  grafanadata:

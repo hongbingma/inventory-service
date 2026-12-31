@@ -1,0 +1,40 @@
+# 本地 Tempo：单进程、本地磁盘、只收 OTLP。
+# 目标不是"能扛"，而是"起得来、点得到链路"。
+server:
+  http_listen_port: 3200
+  grpc_listen_port: 9095
+  log_level: warn
+
+distributor:
+  receivers:
+    # 本服务用 OTLP/gRPC（insecure）推到这里：observability.trace.endpoint = "tempo:4317"
+    otlp:
+      protocols:
+        grpc:
+          endpoint: 0.0.0.0:4317
+        http:
+          endpoint: 0.0.0.0:4318
+
+ingester:
+  # 本地短块，5 分钟就能在 Grafana 里查到，不用等
+  max_block_duration: 5m
+
+compactor:
+  compaction:
+    block_retention: 24h   # 本地只留一天，磁盘不会被链路撑爆
+
+storage:
+  trace:
+    backend: local
+    local:
+      path: /var/tempo/blocks
+    wal:
+      path: /var/tempo/wal
+    # 本地不做对象存储分层
+    pool:
+      max_workers: 4
+      queue_depth: 200
+
+# 关掉匿名 usage 上报：本地不需要，也不希望它悄悄往外连
+usage_report:
+  reporting_enabled: false

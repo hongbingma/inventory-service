@@ -1,0 +1,307 @@
+package biz
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"sort"
+	"sync"
+	"time"
+)
+
+// BatchWriter 把同一小段时间内的桶路径落账请求攒成一批，一次事务写库。
+//
+// 为什么值得做：桶路径每次扣减是一次 Redis + 一次 PG 事务。热点上 PG 是瓶颈，
+// 而它的大部分开销是"事务数与 RTT"，不是行数。一次事务写 32 行单据 + 32 行明细，
+// 比 32 次单行事务省一个数量级。
+//
+// 为什么可以合并：每个请求的幂等与账都在自己那一行里，批只是"写盘的方式"变了；
+// 批内某条冲突（重放/参数不一致）只影响它自己，不连坐整批。
+//
+// 代价：多一个 window 的固定延迟（默认 3ms），所以默认关闭（batch_size < 2）。
+type BatchWriter struct {
+	u       *Usecase
+	size    int
+	window  time.Duration
+	timeout time.Duration
+
+	in   chan *batchItem
+	quit chan struct{}
+	once sync.Once
+	wg   sync.WaitGroup
+}
+
+type batchItem struct {
+	cmd  BatchDeductCmd
+	resp chan batchResp
+}
+
+type batchResp struct {
+	res DeductResult
+	err error
+}
+
+func newBatchWriter(u *Usecase, size int, window time.Duration) *BatchWriter {
+	if size < 2 {
+		size = 2
+	}
+	if window <= 0 {
+		window = 3 * time.Millisecond
+	}
+	b := &BatchWriter{
+		u: u, size: size, window: window, timeout: 5 * time.Second,
+		in: make(chan *batchItem, size*4), quit: make(chan struct{}),
+	}
+	b.wg.Add(1)
+	go b.run()
+	return b
+}
+
+// Submit 提交一条落账并等它所在批次的结果。
+// 调用方 ctx 取消后可以走人：条目已经进批，仍会被写入（幂等键在，重试安全）。
+func (b *BatchWriter) Submit(ctx context.Context, cmd BatchDeductCmd) (DeductResult, error) {
+	it := &batchItem{cmd: cmd, resp: make(chan batchResp, 1)}
+	select {
+	case b.in <- it:
+	case <-ctx.Done():
+		return DeductResult{}, ctx.Err()
+	case <-b.quit:
+		return DeductResult{}, ErrRetryable
+	}
+	select {
+	case r := <-it.resp:
+		return r.res, r.err
+	case <-ctx.Done():
+		return DeductResult{}, ctx.Err()
+	case <-b.quit:
+		return DeductResult{}, ErrRetryable
+	}
+}
+
+func (b *BatchWriter) Stop() {
+	b.once.Do(func() {
+		close(b.quit)
+		b.wg.Wait()
+	})
+}
+
+func (b *BatchWriter) run() {
+	defer b.wg.Done()
+	batch := make([]*batchItem, 0, b.size)
+	timer := time.NewTimer(b.window)
+	if !timer.Stop() {
+		<-timer.C
+	}
+	for {
+		select {
+		case <-b.quit:
+			b.flush(batch)
+			return
+		case it := <-b.in:
+			batch = append(batch, it)
+			if len(batch) >= b.size {
+				b.flush(batch)
+				batch = batch[:0]
+				continue
+			}
+			if len(batch) == 1 {
+				timer.Reset(b.window)
+			}
+		case <-timer.C:
+			b.flush(batch)
+			batch = batch[:0]
+		}
+	}
+}
+
+func (b *BatchWriter) flush(items []*batchItem) {
+	if len(items) == 0 {
+		return
+	}
+	cmds := make([]BatchDeductCmd, len(items))
+	for i, it := range items {
+		cmds[i] = it.cmd
+	}
+	// 写盘不能用某个调用方的 ctx：批里混着多个请求，任何一个取消都不该拖垮整批。
+	ctx, cancel := context.WithTimeout(context.Background(), b.timeout)
+	outs, err := b.u.deductBucketBatch(ctx, cmds)
+	cancel()
+
+	if err != nil {
+		slog.Warn("batch ledger write failed", "err", err, "size", len(items))
+	}
+	for i, it := range items {
+		if err != nil {
+			it.resp <- batchResp{err: err}
+			continue
+		}
+		o := outs[i]
+		it.resp <- batchResp{err: o.Err, res: DeductResult{
+			RequestNo: o.RequestNo, Quantity: o.Quantity, Remaining: o.Remaining,
+			Path: PathRedisBucket, State: o.State, Replayed: o.Replayed,
+		}}
+	}
+}
+
+// deductBucketBatch 一次事务落 N 条桶路径的账。整批原子，逐条给业务结论。
+//
+// 批内的"重放/冲突/终态拒绝"逐条返回，不连坐整批；整批只在 DB 层失败时回滚。
+func (u *Usecase) deductBucketBatch(ctx context.Context, cmds []BatchDeductCmd) ([]BatchDeductOutcome, error) {
+	out := make([]BatchDeductOutcome, len(cmds))
+	if len(cmds) == 0 {
+		return out, nil
+	}
+	err := u.tx.InTx(ctx, func(ctx context.Context) error {
+		// ① 状态栅栏：FOR SHARE，堵死"读到 active、回收抢先提交、我们再落账"的窗口
+		statuses := make(map[int64]Status, len(cmds))
+		for _, id := range uniqueLockIDs(cmds) {
+			st, err := u.ded.LockOrderStatusForShare(ctx, id)
+			if err != nil {
+				if errors.Is(err, ErrNotFound) {
+					statuses[id] = StatusReclaimed // 单子没了：等同终态，挡掉
+					continue
+				}
+				return err
+			}
+			statuses[id] = st
+		}
+
+		seen := make(map[batchKey]int, len(cmds))
+		firstIdx := make(map[string]int, len(cmds))
+		batch := make([]BatchDeductCmd, 0, len(cmds))
+		batchIdx := make([]int, 0, len(cmds))
+
+		for i, cmd := range cmds {
+			if cmd.Quantity <= 0 {
+				out[i].Err = Invalid("quantity", "扣减数量必须为正")
+				continue
+			}
+			k := batchKey{cmd.RequestNo, cmd.LockOrderID}
+			if prev, ok := seen[k]; ok {
+				out[i] = BatchDeductOutcome{RequestNo: cmd.RequestNo, Quantity: cmd.Quantity,
+					Remaining: cmds[prev].RemainingAfter, Path: PathRedisBucket, Replayed: true}
+				continue
+			}
+			seen[k] = i
+			if _, ok := firstIdx[cmd.RequestNo]; ok {
+				// 同一 request-no 落到不同锁单：参数冲突
+				out[i].Err = ErrDuplicateConflict
+				continue
+			}
+			firstIdx[cmd.RequestNo] = i
+			if st, ok := statuses[cmd.LockOrderID]; !ok || st == StatusReclaimed {
+				out[i].Err = ErrBucketClosed
+				continue
+			}
+			batch = append(batch, cmd)
+			batchIdx = append(batchIdx, i)
+		}
+		if len(batch) == 0 {
+			return nil
+		}
+
+		// ② 单据批量插入：RETURNING 只回真正新插进去的那些
+		inserted, err := u.ded.InsertDeductionBatch(ctx, batch)
+		if err != nil {
+			return err
+		}
+		written := make(map[string]struct{}, len(inserted))
+		for _, r := range inserted {
+			written[r] = struct{}{}
+		}
+
+		// ③ 只给"确实新插进去"的写明细
+		if len(written) > 0 {
+			fresh := make([]BatchDeductCmd, 0, len(written))
+			for _, cmd := range batch {
+				if _, ok := written[cmd.RequestNo]; !ok {
+					continue
+				}
+				fresh = append(fresh, cmd)
+				idx := indexOfReq(batchIdx, batch, cmd.RequestNo)
+				out[idx] = BatchDeductOutcome{RequestNo: cmd.RequestNo, Quantity: cmd.Quantity,
+					Remaining: cmd.RemainingAfter, Path: PathRedisBucket, State: StateDeducted}
+			}
+			if err = u.ded.InsertDetailBatch(ctx, fresh); err != nil {
+				return err
+			}
+		}
+
+		// ④ 没插进去的 = 冲突条目，回读一次校验参数并回填上次固化的 remaining
+		var missReq []string
+		for _, cmd := range batch {
+			if _, ok := written[cmd.RequestNo]; !ok {
+				missReq = append(missReq, cmd.RequestNo)
+			}
+		}
+		if len(missReq) == 0 {
+			return nil
+		}
+		rows, err := u.ded.ReadDeductions(ctx, missReq)
+		if err != nil {
+			return err
+		}
+		existing := make(map[string]Deduction, len(rows))
+		for _, r := range rows {
+			existing[r.RequestNo] = r
+		}
+		for _, cmd := range batch {
+			if _, ok := written[cmd.RequestNo]; ok {
+				continue
+			}
+			idx := indexOfReq(batchIdx, batch, cmd.RequestNo)
+			row, ok := existing[cmd.RequestNo]
+			if !ok {
+				out[idx].Err = ErrRetryable
+				continue
+			}
+			if row.InventoryID != cmd.InventoryID || row.OrderNo != cmd.OrderNo ||
+				row.Quantity != cmd.Quantity || row.LockOrderID != cmd.LockOrderID {
+				out[idx].Err = ErrDuplicateConflict
+				continue
+			}
+			if row.State == StateRolledBack {
+				out[idx].Err = ErrInvalidState
+				continue
+			}
+			out[idx] = BatchDeductOutcome{RequestNo: row.RequestNo, Quantity: row.Quantity,
+				Remaining: row.RemainingAfter, Path: row.Path, State: row.State, Replayed: true}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+type batchKey struct {
+	RequestNo   string
+	LockOrderID int64
+}
+
+// uniqueLockIDs 排序只为让 FOR SHARE 的行锁顺序稳定：
+// 多个批次同时锁两个锁单时不至于成环。
+func uniqueLockIDs(cmds []BatchDeductCmd) []int64 {
+	seen := make(map[int64]struct{}, 4)
+	ids := make([]int64, 0, 4)
+	for _, c := range cmds {
+		if _, ok := seen[c.LockOrderID]; ok {
+			continue
+		}
+		seen[c.LockOrderID] = struct{}{}
+		ids = append(ids, c.LockOrderID)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
+}
+
+// indexOfReq 把"批里第几条"映射回"输入里的第几条"。
+func indexOfReq(idx []int, batch []BatchDeductCmd, reqNo string) int {
+	for j := range batch {
+		if batch[j].RequestNo == reqNo {
+			return idx[j]
+		}
+	}
+	return 0
+}

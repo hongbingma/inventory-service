@@ -1,0 +1,131 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"sort"
+	"time"
+
+	v1 "github.com/hongbingma/inventory-service/api/inventory/v1"
+)
+
+func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// printLoadReport 是 load 的汇总：QPS、精确分位、reason 分布。
+func printLoadReport(w io.Writer, res *result, elapsed time.Duration, conc int) {
+	if res.total == 0 {
+		fmt.Fprintln(w, "\n没有采集到任何请求（压测窗口可能太短，或被 --qps 限速器挡住）")
+		return
+	}
+	fmt.Fprintf(w, "\n== 结果 ==\n")
+	fmt.Fprintf(w, "并发 %d  请求 %d  耗时 %s  QPS %.0f  成功 %d  失败 %d (%.2f%%)\n",
+		conc, res.total, elapsed.Round(time.Millisecond),
+		float64(res.total)/elapsed.Seconds(), res.ok, res.total-res.ok,
+		float64(res.total-res.ok)*100/float64(res.total))
+
+	durs := append([]time.Duration(nil), res.lat...)
+	sort.Slice(durs, func(i, j int) bool { return durs[i] < durs[j] })
+	at := func(q float64) time.Duration {
+		if len(durs) == 0 {
+			return 0
+		}
+		return durs[int(float64(len(durs)-1)*q)]
+	}
+	fmt.Fprintf(w, "延迟  mean %.2fms  p50 %.2fms  p90 %.2fms  p99 %.2fms  p999 %.2fms  max %.2fms\n",
+		ms(res.sum/time.Duration(res.total)), ms(at(.50)), ms(at(.90)), ms(at(.99)), ms(at(.999)), ms(durs[len(durs)-1]))
+	printReasons(w, res)
+	printHints(w, res)
+}
+
+// printHints 把"数字背后的配置问题"直接说出来。
+//
+// 压测最常见的误读是"错误率 96%，服务不行"——实际上大多数时候是服务端的保护阈值在工作
+// （rate_limit / 超时预算），压测工具不提醒，人就得自己去翻配置。
+func printHints(w io.Writer, res *result) {
+	if res.total == 0 {
+		return
+	}
+	share := func(reason string) float64 {
+		return float64(res.reasons[reason]) * 100 / float64(res.total)
+	}
+	if p := share("RATE_LIMITED"); p >= 1 {
+		fmt.Fprintf(w, "提示: %.1f%% 的请求被 RATE_LIMITED —— 服务端 rate_limit 是保护阈值，不是容量。\n"+
+			"      压测请用 configs/config.bench.yaml（rate_limit: 100000、超时 1s）：make run-bench\n", p)
+	}
+	if p := share("INTERNAL"); p >= 0.5 {
+		fmt.Fprintf(w, "提示: %.1f%% 是 INTERNAL，先看失败样本里的 err cause：\n"+
+			"      cause=context deadline exceeded → 服务端超时预算太紧（server.*.timeout / app.request_timeout）\n"+
+			"      cause=commit outcome unknown      → PG 提交未确认，请对账后再判定\n", p)
+	}
+}
+
+func printReasons(w io.Writer, res *result) {
+	if len(res.reasons) > 1 || res.ok == 0 {
+		fmt.Fprintf(w, "reason 分布:\n")
+		keys := make([]string, 0, len(res.reasons))
+		for k := range res.reasons {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool { return res.reasons[keys[i]] > res.reasons[keys[j]] })
+		for _, k := range keys {
+			fmt.Fprintf(w, "  %-24s %d\n", k, res.reasons[k])
+		}
+	}
+}
+
+func reportProgress(ctx context.Context, start time.Time, every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			fmt.Printf("  ... 已跑 %s\n", time.Since(start).Round(time.Second))
+		}
+	}
+}
+
+// printReconcile 把"成功扣减量"和库存字段摆在一起：
+// 扣了没记账、或者记账了没扣，一眼能看出来。
+func printReconcile(w io.Writer, res *result, final *v1.GetReply, qty int64) {
+	deducted := int64(res.ok) * qty
+	fmt.Fprintf(w, "\n== 收尾对账 ==\n")
+	fmt.Fprintf(w, "成功扣减 %d 笔 × %d = %d\n", res.ok, qty, deducted)
+	fmt.Fprintf(w, "库存 sq=%d wq=%d oq=%d lq=%d db_sellable=%d version=%d\n",
+		final.GetSq(), final.GetWq(), final.GetOq(), final.GetLq(), final.GetDbSellable(), final.GetVersion())
+	fmt.Fprintf(w, "口径: 扣减只加 wq、不动 sq；分桶路径同时减 lq。wq 与成功扣减量对得上 = 没有「扣了没记账」。\n")
+}
+
+// writeLoadCSV 输出每秒时序（load 用）。
+func writeLoadCSV(path string, series []bucket) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	fmt.Fprintln(f, "sec,count,errors,qps,p50_ms,p99_ms")
+	for _, b := range series {
+		p50, p99 := bucketPercentiles(b, .5), bucketPercentiles(b, .99)
+		fmt.Fprintf(f, "%d,%d,%d,%d,%.3f,%.3f\n", b.sec, b.count, b.errs, b.count, p50, p99)
+	}
+	return nil
+}
+
+func bucketPercentiles(b bucket, q float64) float64 {
+	if len(b.latency) == 0 {
+		return 0
+	}
+	d := append([]time.Duration(nil), b.latency...)
+	sort.Slice(d, func(i, j int) bool { return d[i] < d[j] })
+	return ms(d[int(float64(len(d)-1)*q)])
+}

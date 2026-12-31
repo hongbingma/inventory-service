@@ -1,0 +1,59 @@
+# Promtail：把 Docker 容器的 stdout 收集到 Loki。
+#
+# 为什么用 docker_sd 而不是"挂文件路径"：
+#   - 本服务只往 stdout 写 JSON（slog），没有日志文件；容器日志在 docker 的 json-file 里，
+#     用 docker 服务发现才能知道"哪个容器对应哪个服务"。
+#   - 顺带把 container / compose_service 变成 label，Loki 里可以直接按服务过滤。
+#
+# 注意：promtail 已被 Grafana 标记为"逐步由 Alloy 接替"，但本地栈里它仍然是最省心的选择；
+# 换 Alloy 只是把这份 YAML 翻译成 River 配置，不影响服务侧任何约定。
+server:
+  http_listen_port: 9080
+  grpc_listen_port: 0
+
+positions:
+  filename: /tmp/positions.yaml
+
+clients:
+  - url: http://loki:3100/loki/api/v1/push
+
+scrape_configs:
+  - job_name: docker
+    docker_sd_configs:
+      - host: unix:///var/run/docker.sock
+        refresh_interval: 5s
+        # 只收本项目的容器，别把整台机器的容器日志都灌进 Loki
+        filters:
+          - name: label
+            values: ["com.docker.compose.project=inventory-kratos"]
+    relabel_configs:
+      - source_labels: ["__meta_docker_container_name"]
+        regex: "/(.*)"
+        target_label: container
+      - source_labels: ["__meta_docker_container_log_stream"]
+        target_label: stream
+      - source_labels: ["__meta_docker_container_label_com_docker_compose_service"]
+        target_label: service
+      - source_labels: ["__meta_docker_container_id"]
+        target_label: container_id
+    pipeline_stages:
+      # 本服务的日志是 slog JSON：只抽"有界"的字段做 label（level / reason），
+      # 高基数的 trace_id、request_no 放进 structured metadata，不进 label。
+      - json:
+          expressions:
+            level: level
+            msg: msg
+            reason: reason
+            operation: operation
+            trace_id: trace_id
+            request_no: request_no
+      - labels:
+          level:
+          reason:
+      - structured_metadata:
+          trace_id:
+          request_no:
+      # 用日志里的 time 字段做时间戳：比"采集时刻"更接近真实的请求时间
+      - timestamp:
+          source: time
+          format: RFC3339Nano

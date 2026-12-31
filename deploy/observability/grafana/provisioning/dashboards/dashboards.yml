@@ -1,0 +1,14 @@
+# 仪表盘自动装载：改 JSON 后 10s 内 Grafana 会重新读（allowUiUpdates=true，本地可以边看边调）。
+apiVersion: 1
+
+providers:
+  - name: inventory
+    orgId: 1
+    folder: inventory
+    type: file
+    disableDeletion: false
+    allowUiUpdates: true
+    updateIntervalSeconds: 10
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

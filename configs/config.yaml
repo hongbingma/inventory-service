@@ -1,0 +1,52 @@
+# kratos v3 用 protojson 解析这份 YAML：字段名支持 snake_case，
+# Duration 走 protojson 规范，只认"秒 + 小数"：10s / 0.03s / 0.003s。
+# 写 "0.003s" 会直接启动失败（protojson 不认 ms 后缀），这是最容易踩的一条。
+# 任一字段都能被 INVENTORY_ 前缀的环境变量覆盖，例如：
+#   INVENTORY_DATA_REDIS_ADDR=127.0.0.1:6390
+#   INVENTORY_APP_QUIET_PERIOD=5s
+#   INVENTORY_DATA_DATABASE_SOURCE=postgresql://user:pw@host:5432/inventory
+server:
+  http:
+    addr: ":8000"
+    # 传输层超时：比业务预算宽一点，让 biz 自己先返回 503/504 类语义
+    timeout: "0.03s"
+  grpc:
+    addr: ":9000"
+    timeout: "0.03s"
+
+data:
+  database:
+    driver: postgres
+    # 本地用 pgserver 的 unix socket 目录；容器里改成 host:port 形式
+    source: "postgresql://postgres@/inventory_test?host=/tmp/invpg"
+    max_conns: 32
+  redis:
+    # 留空 = 只走 DB 路径（关桶能力自动降级）
+    addr: "127.0.0.1:6390"
+
+app:
+  # 关桶到可回收之间的静默期：≈ 一个桶路径请求的最坏预算
+  quiet_period: "10s"
+  # 批量落账：size >= 2 才启用攒批（< 2 逐条落账）
+  batch_size: 2
+  batch_window: "0.003s"
+  auto_rebuild: true
+  settle_interval: "0.2s"
+  plan_interval: "0s"
+  reconcile_interval: "0s"
+  # 0 = 关闭自动回收 loop（e2e 里需要"只在显式调用时回收"）
+  reclaim_interval: "0s"
+  request_timeout: "0.03s"
+  rate_limit: 200
+
+# 可观测性：诊断端口 + 日志级别 + 链路导出。
+# 诊断端口只给本机/内网（/metrics、/livez、/debug/pprof），永远不要映射到公网。
+observability:
+  metrics_addr: "127.0.0.1:6061"
+  log_level: "info"
+  trace:
+    # 空 = 不导出，只在本进程内生成 trace_id 供日志关联；填 collector 地址则 OTLP/gRPC 推送。
+    endpoint: ""
+    # 采样比：本服务调用量大，默认 5%；排障时临时调 1.0 并重启。
+    ratio: 0.05
+    service_name: "inventory-service"

@@ -1,0 +1,55 @@
+# kratos v3 用 protojson 解析这份 YAML：字段名支持 snake_case，
+# Duration 走 protojson 规范，只认"秒 + 小数"：10s / 0.03s / 0.003s。
+# 写 "0.003s" 会直接启动失败（protojson 不认 ms 后缀），这是最容易踩的一条。
+# 任一字段都能被 INVENTORY_ 前缀的环境变量覆盖，例如：
+#   INVENTORY_DATA_REDIS_ADDR=127.0.0.1:6390
+#   INVENTORY_APP_QUIET_PERIOD=5s
+#   INVENTORY_DATA_DATABASE_SOURCE=postgresql://user:pw@host:5432/inventory
+server:
+  http:
+    addr: ":8000"
+    # 传输层超时：比业务预算宽一点，让 biz 自己先返回 503/504 类语义。
+    # 容器/单机跑时不设 30ms：200 并发下 p99 已经到 60ms，30ms 会把正常请求判成超时。
+    timeout: "1s"
+  grpc:
+    addr: ":9000"
+    timeout: "1s"
+
+data:
+  database:
+    driver: postgres
+    # 本地用 pgserver 的 unix socket 目录；容器里改成 host:port 形式
+    source: "postgresql://inventory:inventory@postgres:5432/inventory?sslmode=disable"
+    max_conns: 32
+  redis:
+    # 留空 = 只走 DB 路径（关桶能力自动降级）
+    addr: "redis:6379"
+
+app:
+  # 关桶到可回收之间的静默期：≈ 一个桶路径请求的最坏预算
+  quiet_period: "10s"
+  # 批量落账：size >= 2 才启用攒批（< 2 逐条落账）
+  batch_size: 2
+  batch_window: "0.003s"
+  auto_rebuild: true
+  settle_interval: "0.2s"
+  plan_interval: "0s"
+  reconcile_interval: "0s"
+  # 0 = 关闭自动回收 loop（e2e 里需要"只在显式调用时回收"）
+  reclaim_interval: "0s"
+  request_timeout: "1s"
+  # 本地编排也常被拿来压测，所以这里不放 200：rate_limit 是**保护阈值**不是容量，
+  # 200 会让 `make load` 得到 95% 的 RATE_LIMITED（测到的是限流器）。
+  # 生产按真实容量配，别抄这个值。
+  rate_limit: 100000
+
+# 可观测性：诊断端口在容器内监听 0.0.0.0，由 compose 只 publish 到宿主 127.0.0.1。
+observability:
+  metrics_addr: "0.0.0.0:6060"
+  log_level: "info"
+  trace:
+    # 本地全栈：链路直接推 compose 里的 tempo（OTLP/gRPC，明文）
+    endpoint: "tempo:4317"
+    # 本地全采（1.0），方便点一次请求就能看到链路；生产按调用量给 0.01~0.05
+    ratio: 1.0
+    service_name: "inventory-service"

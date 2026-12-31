@@ -1,0 +1,29 @@
+# 本地全栈的唯一采集入口：只刮本服务的诊断端口，外加 Prometheus 自己。
+# 生产上这份配置由集群的 ServiceMonitor/额外配置替代，不该手改这里。
+global:
+  scrape_interval: 5s          # 本地要"点一下就看到数据"，不追求低开销
+  evaluation_interval: 5s
+  external_labels:
+    env: local
+
+scrape_configs:
+  # 目标是 compose 的服务名 + 容器内端口（诊断端口容器内监听 0.0.0.0:6060）
+  - job_name: inventory
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["inventory:6060"]
+        labels:
+          service: inventory-service
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # Tempo / Loki 自己的指标：排查"为什么没有链路/日志"时第一手信号
+  - job_name: tempo
+    static_configs:
+      - targets: ["tempo:3200"]
+
+  - job_name: loki
+    static_configs:
+      - targets: ["loki:3100"]

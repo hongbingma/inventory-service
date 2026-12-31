@@ -1,0 +1,21 @@
+# 构建产物
+/bin/
+*.exe
+*.test
+*.out
+
+# 本地运行时产物
+*.log
+*.csv
+*.prof
+/tmp/
+
+# 编辑器 / 系统
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# 本地覆盖配置（真正要提交的是 configs/config.yaml / config.docker.yaml / config.bench.yaml）
+configs/*.local.yaml
+.env

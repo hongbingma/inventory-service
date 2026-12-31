@@ -1,0 +1,249 @@
+// Package biz 是业务层：领域类型、仓储接口与用例编排。
+//
+// 与 v1（internal/usecase + internal/store 事务脚本）最大的区别：
+// 事务里"先做哪一步、再做哪一步"的脚本从 data 搬到了这里，data 只提供
+// 单条语句级别的原子操作（每条都是一个 sqlc 生成的查询）。
+package biz
+
+import "time"
+
+// Path 是一次扣减实际走的链路，落库为 smallint（1 分桶 / 2 DB），不要重排数值。
+type Path int16
+
+const (
+	PathRedisBucket Path = 1
+	PathDB          Path = 2
+)
+
+// State 是单据状态机（inventory_deduction.state），落库，不要重排。
+type State int16
+
+const (
+	StateDeducted   State = 1
+	StateConfirmed  State = 2
+	StateRolledBack State = 3
+)
+
+// Status 是锁单状态（lock_order.status），落库，不要重排。
+type Status int16
+
+const (
+	StatusClosed    Status = 0 // 已关桶：不再接新请求，但仍允许在途落账
+	StatusActive    Status = 1 // 生效中
+	StatusReclaimed Status = 2 // 终态：已回收或已交接
+)
+
+// Inventory 的四个数量字段：
+//
+//	sq 可售（含已划拨给分桶的部分） wq 预扣（下单后从 sq 转入）
+//	oq 占用（支付确认后从 wq 转入） lq 预锁（划拨给 Redis 分桶的信用额度，不代表已售）
+//
+// 不变量：sq >= lq >= 0；DB 路径真正能卖的是 sq - lq。
+type Inventory struct {
+	ID      int64
+	Sq      int64
+	Wq      int64
+	Oq      int64
+	Lq      int64
+	Version int64
+}
+
+// Sellable 是 DB 路径可售量。
+func (i Inventory) Sellable() int64 { return i.Sq - i.Lq }
+
+// NewInventory 是建库存行的入参。
+type NewInventory struct {
+	TenantID    int64
+	SKUID       int64
+	WarehouseID int64
+	Sq          int64
+	Wq          int64
+}
+
+// Deduction 是一张扣减单据。
+type Deduction struct {
+	RequestNo      string
+	InventoryID    int64
+	OrderNo        string
+	Quantity       int64
+	State          State
+	Path           Path
+	LockOrderID    int64
+	RemainingAfter int64
+	CreatedAt      time.Time
+}
+
+// LockOrder 是一张额度划拨单。
+type LockOrder struct {
+	ID               int64
+	InventoryID      int64
+	RequestNo        string
+	LockQuantity     int64
+	BucketCount      int32
+	BucketSize       int64
+	Status           Status
+	SettledQuantity  int64
+	SettledDetailID  int64
+	ReleasedQuantity int64
+	CarriedQuantity  int64
+	HoldForHandoff   bool
+	// Ready 表示"已关桶且静默期已过"，由数据库时间算出来（不用 Go 时间，避免时钟偏差）。
+	Ready bool
+	// ConsumedQuantity 是该锁单全部明细之和（重建桶时的事实依据，不落库）。
+	ConsumedQuantity int64
+}
+
+// OpenCredit 是"尚未售出的划拨额度"。
+func (l LockOrder) OpenCredit() int64 { return l.LockQuantity - l.SettledQuantity }
+
+// LockPlan 是一条排期划拨计划。
+type LockPlan struct {
+	PlanID          int64
+	InventoryID     int64
+	LockQuantity    int64
+	BucketSize      int64
+	IntervalSeconds int32
+	Enabled         bool
+	NextRunAt       time.Time
+	LastRunAt       time.Time
+	LastLockOrderID int64
+	LastError       string
+}
+
+// DuePlan 是被本轮认领到的计划，带"计划时刻"（用于派生幂等键）。
+type DuePlan struct {
+	LockPlan
+	ScheduledAt time.Time
+}
+
+// PlanRequestNo 是排期派生的幂等键：同一张计划、同一计划时刻只会划拨一次。
+func PlanRequestNo(planID int64, scheduledAt time.Time) string {
+	return "plan-" + itoa(planID) + "-" + scheduledAt.UTC().Format("20060102150405.000000000")
+}
+
+func itoa(v int64) string {
+	if v == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	neg := v < 0
+	if neg {
+		v = -v
+	}
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}
+
+// BatchDeductCmd 是批量落账的一条（Redis 已经扣过额度，这里只记账）。
+type BatchDeductCmd struct {
+	RequestNo      string
+	InventoryID    int64
+	OrderNo        string
+	Quantity       int64
+	LockOrderID    int64
+	RemainingAfter int64
+}
+
+// BatchDeductOutcome 是批量落账里某一条的结论。
+type BatchDeductOutcome struct {
+	RequestNo string
+	Quantity  int64
+	Remaining int64
+	Path      Path
+	State     State
+	Replayed  bool
+	Err       error
+}
+
+// BatchAddOutcome 是批量建库存里某一条的结论。
+type BatchAddOutcome struct {
+	InventoryID int64
+	Created     bool
+	Err         error
+}
+
+// AdjustCmd 是人工调整的入参（唯一允许直接改四个量的入口）。
+type AdjustCmd struct {
+	InventoryID int64
+	Operator    string
+	Reason      string
+	SqDelta     int64
+	WqDelta     int64
+	OqDelta     int64
+	LqDelta     int64
+}
+
+// AdjustResult 是调整前后的快照（审计与回执共用）。
+type AdjustResult struct {
+	InventoryID   int64
+	Before, After Inventory
+}
+
+// SettleResult 是一次结算的结论。
+type SettleResult struct {
+	LockOrderID int64
+	Settled     int64
+	Delta       int64
+	RemainingLq int64
+}
+
+// CloseResult / ReclaimResult / HandoffResult 是运营动作的回执。
+type CloseResult struct {
+	LockOrderID     int64
+	Status          Status
+	LockQuantity    int64
+	SettledQuantity int64
+	HoldForHandoff  bool
+	Replayed        bool
+}
+
+type ReclaimResult struct {
+	LockOrderID int64
+	Settled     int64
+	Released    int64
+	RemainingLq int64
+	Replayed    bool
+}
+
+type HandoffResult struct {
+	FromLockOrderID int64
+	ToLockOrderID   int64
+	Carried         int64
+	BucketCount     int32
+	BucketSize      int64
+	Replayed        bool
+}
+
+// Finding / ReconcileReport 是对账输出。
+type Finding struct {
+	Code     string
+	Detail   string
+	Expected int64
+	Actual   int64
+}
+
+type ReconcileReport struct {
+	Scope            string
+	ID               int64
+	OK               bool
+	Status           int16
+	LockQuantity     int64
+	SettledQuantity  int64
+	DetailQuantity   int64
+	ReleasedQuantity int64
+	CarriedQuantity  int64
+	BucketRemaining  int64
+	Expected         int64
+	Actual           int64
+	Findings         []Finding
+	CheckedAt        time.Time
+}

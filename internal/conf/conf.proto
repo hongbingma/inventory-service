@@ -1,0 +1,88 @@
+syntax = "proto3";
+
+package inventory.conf;
+
+option go_package = "github.com/hongbingma/inventory-service/internal/conf;conf";
+
+import "google/protobuf/duration.proto";
+
+// conf 是 kratos 约定的"用 proto 描述配置"：配置结构即类型，
+// config.Scan 直接把它 unmarshal 进来（protojson，所以 Duration 写 "1s" 这类字面量）。
+message Bootstrap {
+  Server server = 1;
+  Data data = 2;
+  App app = 3;
+  Observability observability = 4;
+}
+
+// Observability 是可观测性的唯一配置入口。
+// 为什么单独一个 message 而不塞进 App：App 是业务运行参数（批次/间隔/预算），
+// 这几项是"进程怎么被观察"，改它们的动机、责任人都不同，混在一起会被顺手改坏。
+message Observability {
+  // 诊断端口：/metrics、/livez、/debug/pprof。只监听内网或 127.0.0.1，绝不对公网暴露。
+  string metrics_addr = 1;
+  string log_level = 2; // debug/info/warn/error，空 = info
+  Trace trace = 3;
+  // 失败/慢请求日志里是否带请求参数与 metadata。
+  // 默认 false = 带（排查靠它）；确实有 PII 顾虑的租户把它打开即可关掉。
+  bool disable_request_log = 4;
+
+  message Trace {
+    // OTLP/gRPC collector 地址（host:port）。空 = 不导出，只在本进程内生成 trace_id 供日志关联。
+    string endpoint = 4;
+    // 采样比 0~1，0 取默认 0.05。本服务调用量大，全采会把 collector 打满。
+    double ratio = 5;
+    // 覆盖 resource 里的 service.name，空 = inventory-service。
+    string service_name = 6;
+  }
+}
+
+message Server {
+  message HTTP {
+    string network = 1;
+    string addr = 2;
+    google.protobuf.Duration timeout = 3;
+  }
+  message GRPC {
+    string network = 1;
+    string addr = 2;
+    google.protobuf.Duration timeout = 3;
+  }
+  HTTP http = 1;
+  GRPC grpc = 2;
+}
+
+message Data {
+  message Database {
+    string driver = 1;
+    string source = 2;
+    // 连接数就是热点路径的并发上限，必须显式给。
+    int32 max_conns = 3;
+  }
+  message Redis {
+    // 空字符串 = 只用 DB 路径（不接分桶）。
+    string addr = 1;
+  }
+  Database database = 1;
+  Redis redis = 2;
+}
+
+// App 是本服务自己的运行参数。都能用环境变量覆盖（env source 前缀 INVENTORY_）。
+message App {
+  // 关桶到可回收之间的静默期：≈ 一个桶路径请求的最坏预算。
+  google.protobuf.Duration quiet_period = 1;
+  // 批量落账：批大小与攒批窗口。size < 2 表示逐条落账（默认）。
+  int32 batch_size = 2;
+  google.protobuf.Duration batch_window = 3;
+  // 桶丢了是否就地重建再重试（默认开）。
+  bool auto_rebuild = 4;
+  google.protobuf.Duration settle_interval = 5;
+  google.protobuf.Duration plan_interval = 6;
+  google.protobuf.Duration reconcile_interval = 7;
+  // 0 = 关闭自动回收 loop（端到端测试需要"只在我显式调用时才回收"）。
+  google.protobuf.Duration reclaim_interval = 8;
+  // 单请求硬预算：热点路径 30ms 是标定值，压测时可放宽看容量上限。
+  google.protobuf.Duration request_timeout = 9;
+  // 每秒请求上限（DB 降级流量保护），0 取默认 200。
+  int32 rate_limit = 10;
+}

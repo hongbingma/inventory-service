@@ -1,0 +1,102 @@
+// Package app 是唯一的装配入口：把配置变成可运行的 kratos.App。
+//
+// 这里刻意手写，不用代码生成器（google/wire 已于 2025-08 归档，且在新 Go 版本
+// 上会 panic）。手写的收益很直接：依赖顺序、错误传播、清理顺序都是可见的源码，
+// 出问题时看这一个文件就够，不需要"生成物与源码是否同步"这类问题。
+//
+// 装配顺序 = 依赖顺序：
+//
+//	conf → pgxpool → redis → data → bucket store → biz → service
+//	     → middleware set → http/grpc server → kratos.App
+//
+// 清理顺序 = 装配的逆序，且**先停后台循环**再关连接池：
+// 反过来的话，loop 会在池已关闭后继续尝试写库。
+package app
+
+import (
+	"context"
+	"log/slog"
+
+	"github.com/go-kratos/kratos/v3"
+	kgrpc "github.com/go-kratos/kratos/v3/transport/grpc"
+	khttp "github.com/go-kratos/kratos/v3/transport/http"
+
+	"github.com/hongbingma/inventory-service/internal/biz"
+	"github.com/hongbingma/inventory-service/internal/conf"
+	"github.com/hongbingma/inventory-service/internal/data"
+	"github.com/hongbingma/inventory-service/internal/data/bucket"
+	"github.com/hongbingma/inventory-service/internal/observability"
+	"github.com/hongbingma/inventory-service/internal/server"
+	"github.com/hongbingma/inventory-service/internal/service"
+)
+
+// New 组装整个服务。
+//
+// 返回的 cleanup 是"进程退出前必须调用一次"的清理链，main 里 defer 它。
+// 若中途任何一步失败，已经建立的资源会在这里就地回滚，不会泄漏连接池/Redis。
+func New(cServer *conf.Server, cData *conf.Data, cApp *conf.App, cObs *conf.Observability, logger *slog.Logger, obs *observability.Provider) (*kratos.App, func(), error) {
+	pool, err := data.NewPgxPool(cData.GetDatabase().GetSource(), cData.GetDatabase().GetMaxConns())
+	if err != nil {
+		return nil, nil, err
+	}
+
+	rdb, cleanupRedis, err := data.NewRedis(cData.GetRedis().GetAddr())
+	if err != nil {
+		pool.Close()
+		return nil, nil, err
+	}
+
+	// NewData 的 cleanup 已经包含 pool.Close()，所以下面不再重复关池。
+	d, cleanupData, err := data.NewData(pool)
+	if err != nil {
+		cleanupRedis()
+		pool.Close()
+		return nil, nil, err
+	}
+
+	// rdb 为 nil 时返回 nil 接口（而非 typed-nil），biz 靠它判空走纯 DB 路径。
+	store, err := bucket.NewStore(rdb)
+	if err != nil {
+		cleanupData()
+		cleanupRedis()
+		return nil, nil, err
+	}
+
+	// *Data 一个实例同时充当 Transaction 与四个仓储（见 internal/data 的接口断言）。
+	uc := biz.NewUsecase(d, d, d, d, d, store, cApp)
+	svc := service.New(uc)
+	mws := server.NewMiddlewareSet(cApp, cObs, obs, logger)
+
+	hs := server.NewHTTPServer(cServer, cApp, svc, mws, logger)
+	gs := server.NewGRPCServer(cServer, cApp, svc, mws, logger)
+	// 诊断端口当成一个普通 kratos server 管：生命周期、优雅停机全部复用 kratos.App，
+	// 不在 main 里手起 goroutine（那样最容易漏掉停）。
+	diag := observability.NewDiagServer(cObs.GetMetricsAddr(), obs, logger)
+
+	// 后台循环（落账/回收/排期/对账）在这里启动，返回的 stop 挂到 BeforeStop：
+	// 收到 SIGTERM 后先停循环、再停传输层，避免"HTTP 已关但仍在写库"的半截状态。
+	stopLoops := uc.Start(context.Background(), cApp)
+
+	kapp := newKratosApp(logger, hs, gs, diag, stopLoops)
+
+	cleanup := func() {
+		stopLoops()
+		cleanupData() // 内部会 pool.Close()
+		cleanupRedis()
+	}
+	return kapp, cleanup, nil
+}
+
+func newKratosApp(logger *slog.Logger, hs *khttp.Server, gs *kgrpc.Server, diag *observability.DiagServer, stopLoops func()) *kratos.App {
+	return kratos.New(
+		kratos.Name("inventory-service"),
+		kratos.Version("v2-kratos"),
+		kratos.Logger(logger),
+		kratos.Server(hs, gs, diag),
+		kratos.BeforeStop(func(context.Context) error {
+			// stop 幂等：BeforeStop 与 cleanup 都可能触发，重复调用是安全的
+			stopLoops()
+			return nil
+		}),
+	)
+}

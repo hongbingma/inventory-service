@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# HTTP 契约冒烟：只用 curl 打真实接口，不碰内部实现。
+#
+# 为什么用 HTTP 而不是单元测试：这套服务最容易坏的地方是"协议边界"——
+# 状态码、幂等键、字段名、参数校验。全都在 HTTP 这层能看出来。
+#
+# 用法：BASE=http://127.0.0.1:8000 ./test/http/smoke.sh
+#       （服务需已启动，PG 已跑完 sqlc/schema 迁移，Redis 可选）
+set -uo pipefail
+BASE=${BASE:-http://127.0.0.1:8000}
+CT='content-type: application/json'
+PASS=0; FAIL=0
+
+ok()   { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$1"; }
+bad()  { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n     %s\n' "$1" "${2:-}"; }
+# eq: 断言等于
+eq()   { local name=$1 got=$2 want=$3; [ "$got" = "$want" ] && ok "$name" || bad "$name" "want=[$want] got=[$got]"; }
+# has: 断言响应体包含子串
+has()  { local name=$1 body=$2 sub=$3; [[ "$body" == *"$sub"* ]] && ok "$name" || bad "$name" "body 里没有 [$sub]: $body"; }
+
+# http <method> <path> <body> [header...] -> 打印 "STATUS|BODY"
+http() {
+  local m=$1 p=$2 b=${3:-} ; shift 3 2>/dev/null || shift 2
+  local out
+  if [ -n "$b" ]; then
+    out=$(curl -s -w '|%{http_code}' -X "$m" "$BASE$p" -H "$CT" "$@" -d "$b")
+  else
+    out=$(curl -s -w '|%{http_code}' -X "$m" "$BASE$p" "$@")
+  fi
+  local status=${out##*|} body=${out%|*}
+  printf '%s|%s' "$status" "$body"
+}
+status_of() { printf '%s' "${1%%|*}"; }
+body_of()   { printf '%s' "${1#*|}"; }
+
+# 每个用例都用唯一键，重复跑不会互相污染（幂等键撞上就是 400 duplicated）
+RUN=$(date +%s)$RANDOM
+TID=$((RUN % 100000))
+SKU=900000$((RUN % 10000))
+
+echo "== 0. 探活 / 文档"
+r=$(http GET /healthz); eq "healthz=200" "$(status_of "$r")" 200
+r=$(http GET /docs/openapi.json); eq "openapi=200" "$(status_of "$r")" 200
+has "openapi 含 paths" "$(body_of "$r")" '"/api/v1/inventory'
+
+echo "== 1. 缺幂等键必须被拒（写接口）"
+r=$(http POST /api/v1/inventory "{\"tenantId\":$TID,\"skuId\":$SKU,\"warehouseId\":1,\"sq\":100}")
+eq "无 x-request-no -> 400" "$(status_of "$r")" 400
+has "错误码 REQUEST_NO_MISSING" "$(body_of "$r")" REQUEST_NO_MISSING
+
+echo "== 2. 参数校验（字段级）"
+r=$(http POST /api/v1/inventory '{"tenantId":1,"skuId":1,"warehouseId":1,"sq":-5}' -H "x-request-no: bad-$RUN-1")
+eq "sq<0 -> 400" "$(status_of "$r")" 400
+has "带字段名 sq" "$(body_of "$r")" sq
+
+echo "== 3. 添加库存 / 幂等重放"
+r=$(http POST /api/v1/inventory "{\"tenantId\":$TID,\"skuId\":$SKU,\"warehouseId\":1,\"sq\":100}" -H "x-request-no: add-$RUN")
+eq "add=200" "$(status_of "$r")" 200
+has "created=true" "$(body_of "$r")" '"created":true'
+IID=$(body_of "$r" | sed -n 's/.*"inventory_id":"\([0-9]*\)".*/\1/p')
+[ -n "$IID" ] && ok "拿到 inventory_id=$IID" || bad "未拿到 inventory_id" "$(body_of "$r")"
+
+r=$(http POST /api/v1/inventory "{\"tenantId\":$TID,\"skuId\":$SKU,\"warehouseId\":1,\"sq\":100}" -H "x-request-no: add-$RUN-2")
+eq "重复 add=200（幂等）" "$(status_of "$r")" 200
+has "created=false（已存在返回旧行）" "$(body_of "$r")" '"created":false'
+
+echo "== 4. 查询 / 批量查询（缺失 id 要单列）"
+r=$(http GET "/api/v1/inventory/$IID"); eq "get=200" "$(status_of "$r")" 200
+has "db_sellable=100" "$(body_of "$r")" '"db_sellable":"100'
+r=$(http POST /api/v1/inventory/batch-get "{\"inventoryIds\":[$IID,999999999]}")
+eq "batch-get=200" "$(status_of "$r")" 200
+has "命中 1 条" "$(body_of "$r")" "\"inventory_id\":\"$IID\""
+has "missing_ids 标缺失" "$(body_of "$r")" 'missing_ids'
+
+echo "== 5. 预锁（bucket_size=5 => 4 桶）"
+r=$(http POST /api/v1/inventory/lock "{\"inventoryId\":$IID,\"lockQuantity\":20,\"bucketSize\":5}" -H "x-request-no: lock-$RUN")
+eq "lock=200" "$(status_of "$r")" 200
+LID=$(body_of "$r" | sed -n 's/.*"lock_order_id":"\([0-9]*\)".*/\1/p')
+[ -n "$LID" ] && ok "拿到 lock_order_id=$LID" || bad "未拿到 lock_order_id" "$(body_of "$r")"
+r=$(http GET "/api/v1/inventory/$IID")
+has "lq=20" "$(body_of "$r")" '"lq":"20'
+has "可售变 80" "$(body_of "$r")" '"db_sellable":"80'
+
+echo "== 6. 扣减 -> 确认 -> 回滚（同一幂等键不可重复确认）"
+r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$SKU,\"warehouseId\":1,\"quantity\":5,\"orderNo\":\"SO-$RUN\"}" -H "x-request-no: ded-$RUN")
+eq "deduct=200" "$(status_of "$r")" 200
+has "走桶路径" "$(body_of "$r")" DEDUCTION_PATH_REDIS_BUCKET
+r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$SKU,\"warehouseId\":1,\"quantity\":5,\"orderNo\":\"SO-$RUN\"}" -H "x-request-no: ded-$RUN")
+eq "同键重放=200" "$(status_of "$r")" 200
+r=$(http POST /api/v1/inventory/confirm "{\"orderNo\":\"SO-$RUN\",\"deductionRequestNo\":\"ded-$RUN\"}" -H "x-request-no: cfm-$RUN")
+eq "confirm=200" "$(status_of "$r")" 200
+r=$(http POST /api/v1/inventory/rollback "{\"orderNo\":\"SO-$RUN\",\"deductionRequestNo\":\"ded-$RUN\"}" -H "x-request-no: rbk-$RUN")
+eq "确认后回滚=200" "$(status_of "$r")" 200
+
+echo "== 7. 库存不足（412）"
+r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$SKU,\"warehouseId\":1,\"quantity\":10000,\"orderNo\":\"SO-BIG-$RUN\"}" -H "x-request-no: ded-big-$RUN")
+eq "超量 -> 412" "$(status_of "$r")" 412
+has "INSUFFICIENT_STOCK" "$(body_of "$r")" INSUFFICIENT_STOCK
+
+echo "== 8. 运营三件套：adjust / merge / recycle"
+r=$(http POST /api/v1/inventory/adjust "{\"inventoryId\":$IID,\"operator\":\"smoke\",\"reason\":\"盘盈\",\"sqDelta\":10}" -H "x-request-no: adj-$RUN")
+eq "adjust=200" "$(status_of "$r")" 200
+has "sq 变 110" "$(body_of "$r")" '"sq":"110"'
+r=$(http POST "/api/v1/inventory/$IID/merge" '{}')
+eq "merge=200" "$(status_of "$r")" 200
+has "有 lock_orders 字段" "$(body_of "$r")" lock_orders
+r=$(http POST "/api/v1/inventory/$IID/recycle" "{\"inventoryId\":$IID}")
+eq "recycle=200" "$(status_of "$r")" 200
+
+echo "== 9. 关桶 / 回收 / 交接"
+# 关桶时声明"要交接"：否则静默期一过，后台自动回收会把单子收掉，交接方永远抢不到。
+r=$(http POST "/api/v1/inventory/lock/$LID/close" '{"holdForHandoff":true}'); eq "close=200" "$(status_of "$r")" 200
+# 刚关桶立刻回收必然被拒：静默期（quiet_period 10s）还没过。
+# 这不是缺陷，正是"防止把正在跑的桶路径请求算丢"的护栏，所以断言 409。
+r=$(http POST "/api/v1/inventory/lock/$LID/reclaim" '{}')
+eq "静默期内 reclaim -> 409" "$(status_of "$r")" 409
+has "LOCK_NOT_READY" "$(body_of "$r")" LOCK_NOT_READY
+# 交接的前置条件和回收完全一样：已关桶 + 静默期已过。
+# 刚 close 就来 handoff 必然是 409 LOCK_NOT_READY —— 这是护栏，不是缺陷，所以要断言得明确。
+r=$(http POST "/api/v1/inventory/lock/$LID/handoff" '{}')
+eq "静默期内 handoff -> 409" "$(status_of "$r")" 409
+has "LOCK_NOT_READY" "$(body_of "$r")" LOCK_NOT_READY
+# 想看"真的交接成功"：把 quiet_period 调小（例如 1s）后以 QUIET_WAIT=1.5 跑本脚本。
+if [ -n "${QUIET_WAIT:-}" ]; then
+  sleep "$QUIET_WAIT"
+  r=$(http POST "/api/v1/inventory/lock/$LID/handoff" '{"bucketSize":5}')
+  eq "静默期后 handoff=200" "$(status_of "$r")" 200
+  has "交接出新的锁单" "$(body_of "$r")" to_lock_order_id
+fi
+r=$(http POST "/api/v1/inventory/lock/$LID/close" '{}')
+eq "重复 close=200（自身状态幂等）" "$(status_of "$r")" 200
+
+echo "== 10. 桶重建 / 对账 / 排期"
+r=$(http POST "/api/v1/inventory/lock/$LID/buckets/rebuild" '{}')
+has "rebuild 有返回" "$(body_of "$r")" '"'
+r=$(http POST "/api/v1/inventory/lock/$LID/reconcile" '{}')
+eq "lock reconcile=200（只读）" "$(status_of "$r")" 200
+r=$(http POST "/api/v1/inventory/$IID/reconcile" '{}')
+eq "inventory reconcile=200" "$(status_of "$r")" 200
+r=$(http POST /api/v1/inventory/plans "{\"inventoryId\":$IID,\"lockQuantity\":30,\"bucketSize\":5,\"intervalSeconds\":60}" -H "x-request-no: plan-$RUN")
+has "create plan 有返回" "$(body_of "$r")" '"'
+r=$(http GET "/api/v1/auto-lock-plans"); eq "list plans=200" "$(status_of "$r")" 200
+
+echo "== 11. 404 / 非法路径参数"
+r=$(http GET /api/v1/inventory/999999999); eq "不存在 -> 404" "$(status_of "$r")" 404
+has "NOT_FOUND" "$(body_of "$r")" NOT_FOUND
+
+echo
+printf '合计：\033[32m%d passed\033[0m, \033[31m%d failed\033[0m\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ] || exit 1

@@ -1,0 +1,492 @@
+package biz
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"time"
+)
+
+// 扣减的入参/出参（传输层的 proto 只在 service 层出现，biz 不认识 protobuf）。
+type DeductInput struct {
+	RequestNo   string
+	TenantID    int64
+	SKUID       int64
+	WarehouseID int64
+	OrderNo     string
+	Quantity    int64
+}
+
+type DeductOutput struct {
+	RequestNo string
+	Path      Path
+	Quantity  int64
+	Remaining int64
+}
+
+type ConfirmInput struct {
+	RequestNo          string
+	OrderNo            string
+	DeductionRequestNo string
+}
+
+type RollbackInput struct {
+	RequestNo          string
+	OrderNo            string
+	DeductionRequestNo string
+}
+
+type StateOutput struct {
+	RequestNo string
+	Quantity  int64
+	State     State
+	Replayed  bool
+}
+
+type DeductResult struct {
+	RequestNo string
+	Quantity  int64
+	Remaining int64
+	Path      Path
+	State     State
+	Replayed  bool
+}
+
+// Deduct 是扣减入口：选路（有生效锁单走分桶，否则走 DB）。
+//
+// 注意这里不做"桶有余额才走桶"的判断 —— 余额判断在 Lua 里原子完成，
+// 在 Go 里先查一遍只会引入 TOCTOU。
+func (u *Usecase) Deduct(ctx context.Context, in DeductInput) (DeductOutput, error) {
+	if in.OrderNo == "" {
+		return DeductOutput{}, Invalid("order_no", "订单号不能为空")
+	}
+	if in.Quantity <= 0 {
+		return DeductOutput{}, Invalid("quantity", "扣减数量必须为正")
+	}
+
+	invID, err := u.inv.GetIDByBizKey(ctx, in.TenantID, in.SKUID, in.WarehouseID)
+	if err != nil {
+		return DeductOutput{}, err
+	}
+
+	if u.buckets != nil {
+		lo, ok, err := u.lo.GetActiveLockOrder(ctx, invID)
+		if err != nil {
+			return DeductOutput{}, err
+		}
+		if ok {
+			res, err := u.deductViaBucket(ctx, in, invID, lo)
+			if err != nil {
+				return DeductOutput{}, err
+			}
+			return DeductOutput{RequestNo: res.RequestNo, Path: res.Path,
+				Quantity: res.Quantity, Remaining: res.Remaining}, nil
+		}
+	}
+
+	res, err := retry(ctx, func() (DeductResult, error) { return u.deductDBOnce(ctx, in, invID) })
+	if err != nil {
+		return DeductOutput{}, err
+	}
+	return DeductOutput{RequestNo: res.RequestNo, Path: res.Path,
+		Quantity: res.Quantity, Remaining: res.Remaining}, nil
+}
+
+// deductDBOnce 是 DB 路径的完整事务脚本。
+//
+// 锁序：inventory_deduction(1) → inventory(4)。
+//
+//	① 单据先占幂等键（并发同键在这里撞 23505，整个事务回滚）
+//	② 库存条件更新 sq -> wq（不足则 0 行，不做"先读后判"）
+//	③ 把 remaining 写回单据，让同键重放能返回逐字节相同的结果
+func (u *Usecase) deductDBOnce(ctx context.Context, in DeductInput, invID int64) (DeductResult, error) {
+	// 快路径：同键重放。绝大多数客户端重试都在这里命中，不必开事务。
+	if res, ok, err := u.replayDeduction(ctx, in, invID); err != nil {
+		return DeductResult{}, err
+	} else if ok {
+		return res, nil
+	}
+
+	var out DeductResult
+	err := u.tx.InTx(ctx, func(ctx context.Context) error {
+		if err := u.ded.InsertDeduction(ctx, Deduction{
+			RequestNo: in.RequestNo, InventoryID: invID, OrderNo: in.OrderNo,
+			Quantity: in.Quantity, State: StateDeducted, Path: PathDB, LockOrderID: 0,
+		}); err != nil {
+			return err
+		}
+		sq, lq, err := u.inv.DeductToWQ(ctx, invID, in.Quantity)
+		if err != nil {
+			return err
+		}
+		remaining := sq - lq
+		if err = u.ded.SetDeductionRemaining(ctx, in.RequestNo, remaining); err != nil {
+			return err
+		}
+		out = DeductResult{RequestNo: in.RequestNo, Quantity: in.Quantity,
+			Remaining: remaining, Path: PathDB, State: StateDeducted}
+		return nil
+	})
+	if err == nil {
+		return out, nil
+	}
+
+	// 撞唯一键 = 另一个事务先提交了同一个 request_no。此时**不能**在当前事务里
+	// 继续读（PG 已把它标成 aborted），而是回退到快路径，用一条新连接做三态分类。
+	if errors.Is(err, ErrDuplicateKey) {
+		if res, ok, rerr := u.replayDeduction(ctx, in, invID); rerr != nil {
+			return DeductResult{}, rerr
+		} else if ok {
+			return res, nil
+		}
+		// 行读不出来：说明 23505 不是单据主键造成的（例如明细唯一索引），
+		// 结局不可判定，只能让调用方用同一个键重试。
+		return DeductResult{}, ErrCommitUnknown
+	}
+	return DeductResult{}, err
+}
+
+// replayDeduction 做幂等三态分类：
+//
+//	不存在             -> ok=false，让调用方去开事务真正扣减
+//	存在且载荷一致      -> ok=true，返回存储的结果（不重复扣）
+//	存在但载荷不一致    -> ErrDuplicateConflict
+//	存在但已回补        -> ErrInvalidState
+func (u *Usecase) replayDeduction(ctx context.Context, in DeductInput, invID int64) (DeductResult, bool, error) {
+	row, ok, err := u.ded.GetDeduction(ctx, in.RequestNo)
+	if err != nil {
+		return DeductResult{}, false, err
+	}
+	if !ok {
+		return DeductResult{}, false, nil
+	}
+	if row.InventoryID != invID || row.OrderNo != in.OrderNo || row.Quantity != in.Quantity {
+		return DeductResult{}, false, ErrDuplicateConflict
+	}
+	if row.State == StateRolledBack {
+		return DeductResult{}, false, ErrInvalidState
+	}
+	return DeductResult{RequestNo: row.RequestNo, Quantity: row.Quantity,
+		Remaining: row.RemainingAfter, Path: row.Path, State: row.State, Replayed: true}, true, nil
+}
+
+// deductViaBucket 的次序是"先准入、后落账"，这是整套设计的核心：
+//
+//	Redis 扣额度（原子、幂等）→ DB 写单据 + 明细（同一事务）
+//
+// 两个失败面的后果都被兜住：
+//   - Redis 扣了、DB 没写成：额度少了一格、明细少一行；收口回收时按
+//     lock_quantity - settled 归还，这笔"漏账"会被自动收回，不会超卖；
+//   - 反过来先写 DB 再扣 Redis，如果 Redis 失败，DB 里就有一笔没人认领的
+//     扣减 —— 那是真的超卖。所以次序不能反。
+func (u *Usecase) deductViaBucket(ctx context.Context, in DeductInput, invID int64, lo LockOrder) (DeductResult, error) {
+	req := BucketRequest{LockOrderID: lo.ID, BucketCount: lo.BucketCount,
+		RequestNo: in.RequestNo, Quantity: in.Quantity}
+	adm, err := u.buckets.Admit(ctx, req)
+
+	// 自愈：桶 key 丢了（驱逐/Redis 重启）就地按 DB 事实重建，再重试一次。
+	if errors.Is(err, ErrBucketLost) && u.autoRebuild {
+		if _, _, herr := u.healBuckets(ctx, lo.ID); herr == nil {
+			adm, err = u.buckets.Admit(ctx, req)
+		}
+	}
+
+	switch {
+	case errors.Is(err, ErrBucketLost):
+		// 准入不可判定：要求调用方用同一个 request-no 重试
+		return DeductResult{}, ErrBucketClosed
+	case err != nil:
+		slog.WarnContext(ctx, "bucket admit outcome unknown", "err", err, "request_no", in.RequestNo)
+		return DeductResult{}, ErrUnknownOutcome
+	}
+	if adm.Code == BucketInsufficient {
+		return DeductResult{}, ErrInsufficientStock
+	}
+
+	// 落账：RemainingAfter 直接用 Lua 的返回值，保证"首次响应"与"重放响应"一致
+	cmd := BatchDeductCmd{RequestNo: in.RequestNo, InventoryID: invID,
+		OrderNo: in.OrderNo, Quantity: in.Quantity,
+		LockOrderID: lo.ID, RemainingAfter: adm.Remaining}
+
+	if u.batcher != nil {
+		return u.batcher.Submit(ctx, cmd)
+	}
+	return retry(ctx, func() (DeductResult, error) { return u.writeBucketLedger(ctx, cmd) })
+}
+
+// writeBucketLedger 是桶路径的落账事务脚本：单据（带状态栅栏）+ 明细。
+func (u *Usecase) writeBucketLedger(ctx context.Context, cmd BatchDeductCmd) (DeductResult, error) {
+	var out DeductResult
+	err := u.tx.InTx(ctx, func(ctx context.Context) error {
+		inserted, err := u.ded.InsertGated(ctx, Deduction{
+			RequestNo: cmd.RequestNo, InventoryID: cmd.InventoryID, OrderNo: cmd.OrderNo,
+			Quantity: cmd.Quantity, State: StateDeducted, Path: PathRedisBucket,
+			LockOrderID: cmd.LockOrderID, RemainingAfter: cmd.RemainingAfter,
+		})
+		if err != nil {
+			return err
+		}
+		if inserted {
+			if err = u.ded.InsertDetail(ctx, cmd.RequestNo, cmd.LockOrderID,
+				cmd.InventoryID, cmd.Quantity); err != nil {
+				return err
+			}
+			out = DeductResult{RequestNo: cmd.RequestNo, Quantity: cmd.Quantity,
+				Remaining: cmd.RemainingAfter, Path: PathRedisBucket, State: StateDeducted}
+			return nil
+		}
+
+		// 空返回有两种可能：幂等键已存在（重放），或 gate 把这条挡住了（终态锁单）。
+		// 多花一次往返去分辨，但它不在成功路径上。
+		row, ok, err := u.ded.GetDeduction(ctx, cmd.RequestNo)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			st, serr := u.ded.LockOrderStatusForShare(ctx, cmd.LockOrderID)
+			if serr != nil {
+				return serr
+			}
+			if st == StatusReclaimed {
+				return ErrBucketClosed
+			}
+			return ErrNotFound
+		}
+		if row.InventoryID != cmd.InventoryID || row.OrderNo != cmd.OrderNo ||
+			row.Quantity != cmd.Quantity || row.LockOrderID != cmd.LockOrderID {
+			return ErrDuplicateConflict
+		}
+		if row.State == StateRolledBack {
+			return ErrInvalidState
+		}
+		out = DeductResult{RequestNo: row.RequestNo, Quantity: row.Quantity,
+			Remaining: row.RemainingAfter, Path: row.Path, State: row.State, Replayed: true}
+		return nil
+	})
+	return out, err
+}
+
+// Confirm 支付确认：wq -> oq。
+func (u *Usecase) Confirm(ctx context.Context, in ConfirmInput) (StateOutput, error) {
+	if in.DeductionRequestNo == "" {
+		return StateOutput{}, Invalid("deduction_request_no", "要作用的扣减单据号不能为空")
+	}
+	// 桶路径单据必须先结算：这笔量还在明细里、wq 里没有，直接确认会撞 wq 不足。
+	if err := u.settleBeforeStateChange(ctx, in.DeductionRequestNo); err != nil {
+		return StateOutput{}, err
+	}
+
+	res, err := retry(ctx, func() (StateOutput, error) {
+		var out StateOutput
+		terr := u.tx.InTx(ctx, func(ctx context.Context) error {
+			row, err := u.ded.LockDeductionForUpdate(ctx, in.DeductionRequestNo)
+			if err != nil {
+				return err
+			}
+			if in.OrderNo != "" && in.OrderNo != row.OrderNo {
+				return Invalid("order_no", "订单号与扣减单据不一致")
+			}
+			switch row.State {
+			case StateConfirmed:
+				// 重复确认 = no-op：幂等性由状态机提供，不需要额外的幂等表
+				out = StateOutput{RequestNo: row.RequestNo, Quantity: row.Quantity,
+					State: row.State, Replayed: true}
+				return nil
+			case StateRolledBack:
+				// 钱已经退了，再确认等于凭空占用
+				return ErrInvalidState
+			}
+			if err = u.ded.SetDeductionConfirmed(ctx, row.RequestNo); err != nil {
+				return err
+			}
+			if err = u.inv.ConfirmWQToOQ(ctx, row.InventoryID, row.Quantity); err != nil {
+				return err
+			}
+			out = StateOutput{RequestNo: row.RequestNo, Quantity: row.Quantity, State: StateConfirmed}
+			return nil
+		})
+		return out, terr
+	})
+	return res, err
+}
+
+// Rollback 取消回补：未确认退 wq、已确认退 oq，两者都回 sq（sq+wq+oq 总额不变）。
+func (u *Usecase) Rollback(ctx context.Context, in RollbackInput) (StateOutput, error) {
+	if in.DeductionRequestNo == "" {
+		return StateOutput{}, Invalid("deduction_request_no", "要作用的扣减单据号不能为空")
+	}
+	if err := u.settleBeforeStateChange(ctx, in.DeductionRequestNo); err != nil {
+		return StateOutput{}, err
+	}
+
+	res, err := retry(ctx, func() (StateOutput, error) {
+		var out StateOutput
+		terr := u.tx.InTx(ctx, func(ctx context.Context) error {
+			row, err := u.ded.LockDeductionForUpdate(ctx, in.DeductionRequestNo)
+			if err != nil {
+				return err
+			}
+			if in.OrderNo != "" && in.OrderNo != row.OrderNo {
+				return Invalid("order_no", "订单号与扣减单据不一致")
+			}
+			if row.State == StateRolledBack {
+				out = StateOutput{RequestNo: row.RequestNo, Quantity: row.Quantity,
+					State: row.State, Replayed: true}
+				return nil
+			}
+			if err = u.ded.SetDeductionRolledBack(ctx, row.RequestNo); err != nil {
+				return err
+			}
+			if row.State == StateConfirmed {
+				err = u.inv.RollbackFromOQ(ctx, row.InventoryID, row.Quantity)
+			} else {
+				err = u.inv.RollbackFromWQ(ctx, row.InventoryID, row.Quantity)
+			}
+			if err != nil {
+				return err
+			}
+			out = StateOutput{RequestNo: row.RequestNo, Quantity: row.Quantity, State: StateRolledBack}
+			return nil
+		})
+		return out, terr
+	})
+	return res, err
+}
+
+// settleBeforeStateChange 只对桶路径单据做：DB 路径的单据不受影响。
+func (u *Usecase) settleBeforeStateChange(ctx context.Context, deductionRequestNo string) error {
+	row, ok, err := u.ded.GetDeduction(ctx, deductionRequestNo)
+	if err != nil {
+		return err
+	}
+	if !ok || row.LockOrderID == 0 {
+		return nil // 不存在就让下一步自己报 NotFound
+	}
+	_, err = retry(ctx, func() (SettleResult, error) { return u.Settle(ctx, row.LockOrderID) })
+	return err
+}
+
+// Settle 对一个锁单做一次增量结算。可以随时调用，重复调用安全。
+//
+// 三件事写在一次事务里，顺序即锁序（lock_order 2 → detail 3 → inventory 4）：
+//  1. FOR UPDATE 锁住 lock_order。这就是栅栏：它在等所有"已开始但未提交"的明细
+//     插入（那些插入因外键持有 FOR KEY SHARE）先结束。
+//  2. 只扫 detail_id > 水位的明细，delta = SUM(quantity)：结算成本与历史量无关。
+//  3. 搬账 sq -= delta, lq -= delta, wq += delta，同时前移水位。
+//
+// 关键性质：sq - lq 不变。所以结算延迟一分钟还是一小时，DB 路径的可售量都不变，
+// 也就不会因为"结算没跟上"而多卖 —— 这是整套设计的一致性基础。
+func (u *Usecase) Settle(ctx context.Context, lockOrderID int64) (SettleResult, error) {
+	var out SettleResult
+	err := u.tx.InTx(ctx, func(ctx context.Context) error {
+		lo, err := u.lo.LockLockOrderForUpdate(ctx, lockOrderID)
+		if err != nil {
+			return err
+		}
+		out = SettleResult{LockOrderID: lockOrderID, Settled: lo.SettledQuantity}
+		settled, delta, err := u.settleInTx(ctx, lo)
+		if err != nil {
+			return err
+		}
+		out.Settled, out.Delta = settled, delta
+		if delta > 0 {
+			lq, err := u.inv.InventoryCredit(ctx, lo.InventoryID)
+			if err != nil {
+				return err
+			}
+			out.RemainingLq = lq
+		}
+		return nil
+	})
+	if err != nil {
+		return SettleResult{}, err
+	}
+	return out, nil
+}
+
+// settleInTx 是结算内核，被 Settle / Reclaim / Handoff 三处复用。
+//
+// 复用不只是省代码：三种场景的账必须由同一段逻辑搬，否则迟早搬出两种口径。
+// delta=0 表示没有新明细（幂等）。
+func (u *Usecase) settleInTx(ctx context.Context, lo LockOrder) (settled, delta int64, err error) {
+	delta, maxDetailID, err := u.ded.SumUnsettled(ctx, lo.ID, lo.SettledDetailID)
+	if err != nil {
+		return lo.SettledQuantity, 0, err
+	}
+	if delta <= 0 {
+		return lo.SettledQuantity, 0, nil
+	}
+	if err = u.lo.AdvanceWatermark(ctx, lo.ID, delta, maxDetailID); err != nil {
+		return lo.SettledQuantity, 0, err
+	}
+	if _, err = u.inv.SettleInventory(ctx, lo.InventoryID, delta); err != nil {
+		return lo.SettledQuantity, 0, err
+	}
+	return lo.SettledQuantity + delta, delta, nil
+}
+
+// -- 分桶规划 ----------------------------------------------------------------
+
+type bucketPlanResult struct {
+	count int32
+	size  int64
+	caps  []int64
+}
+
+// bucketPlan 决定"分几个桶、每个桶多大"。调用方给了 bucket_size 就用它，
+// 没给就默认 10 个桶（压测标定的起点）。
+func bucketPlan(quantity, size int64) bucketPlanResult {
+	if size <= 0 {
+		size = (quantity + defaultBuckets - 1) / defaultBuckets
+		if size < 1 {
+			size = 1
+		}
+	}
+	count := int32((quantity + size - 1) / size)
+	if count < 1 {
+		count = 1
+	}
+	caps := make([]int64, count)
+	left := quantity
+	for i := int32(0); i < count; i++ {
+		c := size
+		if left < c {
+			c = left
+		}
+		caps[i] = c
+		left -= c
+	}
+	return bucketPlanResult{count: count, size: size, caps: caps}
+}
+
+// splitEvenly 把 remaining 摊到 n 个桶，优先按原 bucket_size 填。
+// 结果必须精确等于 remaining：多给会撞 lq，少给会让用户少买到货。
+func splitEvenly(remaining int64, n int, size int64) []int64 {
+	caps := make([]int64, n)
+	left := remaining
+	if size <= 0 {
+		size = (remaining + int64(n) - 1) / int64(n)
+	}
+	for i := 0; i < n; i++ {
+		bucketsLeft := int64(n - i)
+		share := (left + bucketsLeft - 1) / bucketsLeft
+		c := size
+		if c > share {
+			c = share
+		}
+		if c > left {
+			c = left
+		}
+		if c < 0 {
+			c = 0
+		}
+		caps[i] = c
+		left -= c
+	}
+	if left != 0 {
+		caps[n-1] += left
+	}
+	return caps
+}
+
+var _ = time.Second

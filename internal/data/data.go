@@ -1,0 +1,112 @@
+// Package data 是数据访问层：sqlc 生成的查询 + 少量手写 SQL + Redis 分桶。
+//
+// 它只提供"一条语句一个方法"的原子操作，事务的组合权在 biz。
+// 唯一例外是批量落账的三条多列 unnest 语句（sqlc 的单参数 unnest 解析限制），
+// 它们各自仍是一条语句，见 docs/ADR-0002。
+package data
+
+import (
+	"context"
+	"errors"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
+
+	"github.com/hongbingma/inventory-service/internal/biz"
+	"github.com/hongbingma/inventory-service/internal/data/db"
+)
+
+// 这组断言就是原来 wire.Bind 的位置：把"谁能当谁"从生成期搬到编译期，
+// 只要 *Data 少实现一个方法，go build 立刻失败，而不是等到 wire 生成时才报。
+var (
+	_ biz.Transaction   = (*Data)(nil)
+	_ biz.InventoryRepo = (*Data)(nil)
+	_ biz.DeductionRepo = (*Data)(nil)
+	_ biz.LockOrderRepo = (*Data)(nil)
+	_ biz.PlanRepo      = (*Data)(nil)
+)
+
+// Data 同时实现 biz 的四个仓储接口。它是无状态的（连接池 + 查询器），
+// 所以每次请求都可以安全复用同一个实例。
+type Data struct {
+	pool *pgxpool.Pool
+	q    *db.Queries
+}
+
+func NewData(pool *pgxpool.Pool) (*Data, func(), error) {
+	cleanup := func() { pool.Close() }
+	return &Data{pool: pool, q: db.New(pool)}, cleanup, nil
+}
+
+// NewPgxPool 建连接池。maxConns 必须 > 0：热点路径上连接数就是并发上限。
+func NewPgxPool(dsn string, maxConns int32) (*pgxpool.Pool, error) {
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, err
+	}
+	if maxConns > 0 {
+		cfg.MaxConns = maxConns
+	}
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultPingTimeout)
+	defer cancel()
+	if err = pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, err
+	}
+	return pool, nil
+}
+
+// NewRedis 建 Redis 客户端。addr 为空表示"只用 DB 路径"，
+// 这时返回 nil 接口，biz 靠 u.buckets != nil 判空后自动只走 DB 路径。
+func NewRedis(addr string) (redis.UniversalClient, func(), error) {
+	if addr == "" {
+		return nil, func() {}, nil
+	}
+	rdb := redis.NewClient(&redis.Options{
+		Addr:         addr,
+		PoolSize:     64,
+		MinIdleConns: 8,
+	})
+	cleanup := func() { _ = rdb.Close() }
+	ctx, cancel := context.WithTimeout(context.Background(), defaultPingTimeout)
+	defer cancel()
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		_ = rdb.Close()
+		return nil, nil, err
+	}
+	return rdb, cleanup, nil
+}
+
+// -- 错误收敛 ----------------------------------------------------------------
+
+// mapErr 把 pg 错误收敛成 biz 的哨兵错误，让上层永远不需要 import pgconn。
+//
+// 用 errors.Join 而不是直接返回哨兵：errors.Is 能匹配，
+// 同时日志里留得住 pg 的 code/message —— 排查锁等待时必须看得到是谁被锁住了。
+func mapErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return err
+	}
+	switch pgErr.Code {
+	case "55P03", "57014": // lock_not_available / query_canceled
+		return errors.Join(biz.ErrBusy, err)
+	case "40001", "40P01": // serialization_failure / deadlock_detected
+		return errors.Join(biz.ErrRetryable, err)
+	case "23505": // unique_violation
+		return errors.Join(biz.ErrDuplicateKey, err)
+	}
+	return err
+}

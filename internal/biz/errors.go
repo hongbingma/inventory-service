@@ -1,0 +1,45 @@
+package biz
+
+import "errors"
+
+// 哨兵错误：策略（重试/降级/放弃）在 biz 决定，语义到传输码的映射在 service 完成。
+var (
+	ErrInsufficientStock = errors.New("insufficient stock")
+	ErrBucketClosed      = errors.New("bucket closed, please retry with same request-no")
+	ErrLockNotReady      = errors.New("lock order not ready for closure yet")
+	ErrDuplicateConflict = errors.New("duplicate request-no with different payload")
+	ErrUnknownOutcome    = errors.New("outcome unknown, please retry with same request-no")
+	ErrNotFound          = errors.New("inventory not found")
+	ErrInvalidArgument   = errors.New("invalid argument")
+	ErrInvalidState      = errors.New("invalid state transition")
+	// ErrBusy：行锁被别人按住，本轮拿不到。可重试，但**不是**"结局未知"。
+	ErrBusy = errors.New("inventory row is locked, retry later")
+
+	// 以下是 data 层专用（不直接暴露给传输层），只在 biz↔data 之间流转。
+	ErrRetryable     = errors.New("retryable storage error")
+	ErrDuplicateKey  = errors.New("duplicate key")
+	ErrCommitUnknown = errors.New("commit outcome unknown")
+	ErrInvariant     = errors.New("accounting invariant violated")
+)
+
+// FieldError 是"哪个字段不合法"的带字段错误。
+// 它 Is(ErrInvalidArgument)，所以错误映射表一行都不用改，只是 message 里带上字段名。
+type FieldError struct {
+	Field string
+	Why   string
+}
+
+func (e *FieldError) Error() string { return e.Field + ": " + e.Why }
+
+func (e *FieldError) Is(target error) bool { return target == ErrInvalidArgument }
+
+// Invalid 构造一个字段错误。
+func Invalid(field, why string) error { return &FieldError{Field: field, Why: why} }
+
+// 分桶（Redis）专用哨兵：只在 data↔biz 之间流转。
+var (
+	// ErrBucketLost：桶 key 丢了（被驱逐 / Redis 丢数据 / 未初始化）。
+	ErrBucketLost = errors.New("bucket lost")
+	// ErrBucketUnavailable：Redis 超时或断连，结局未知。
+	ErrBucketUnavailable = errors.New("bucket store unavailable")
+)

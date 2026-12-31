@@ -1,0 +1,209 @@
+package biz
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"sync"
+	"time"
+
+	"google.golang.org/protobuf/types/known/durationpb"
+
+	"github.com/hongbingma/inventory-service/internal/conf"
+)
+
+// 常量集中在这里，避免"魔法数字散落在各层"。
+const (
+	maxAttempts        = 3
+	backoffUnit        = 800 * time.Microsecond
+	settleTimeout      = 3 * time.Second
+	reclaimTimeout     = 5 * time.Second
+	defaultBuckets     = 10
+	maxSettlePerRun    = 100
+	maxReclaimPerRun   = 50
+	maxPlansPerRun     = 20
+	maxMergeLockOrders = 100
+)
+
+// Usecase 是编排层：选路（桶 or DB）、事务边界、重试预算、后台 loop。
+//
+// 正确性的一层都不在这里：幂等三态在 Deduct 的事务脚本里（本包 stock.go）、
+// 栅栏在 SQL 里（FOR SHARE / FOR UPDATE）、原子扣减在 Lua 里。
+type Usecase struct {
+	inv     InventoryRepo
+	ded     DeductionRepo
+	lo      LockOrderRepo
+	plans   PlanRepo
+	tx      Transaction
+	buckets BucketStore // nil 表示只有 DB 路径
+
+	quiet       time.Duration
+	batcher     *BatchWriter
+	autoRebuild bool
+	// healer 保证"同一个锁单同时只有一个重建在跑"：否则几百个请求会把 Redis 打穿。
+	healer *healer
+}
+
+// NewUsecase 是唯一的构造入口。依赖全部是接口，由 internal/app 显式装配。
+func NewUsecase(
+	inv InventoryRepo,
+	ded DeductionRepo,
+	lo LockOrderRepo,
+	plans PlanRepo,
+	tx Transaction,
+	buckets BucketStore,
+	c *conf.App,
+) *Usecase {
+	u := &Usecase{
+		inv: inv, ded: ded, lo: lo, plans: plans, tx: tx, buckets: buckets,
+		quiet:       durationOr(c.GetQuietPeriod(), 10*time.Second),
+		autoRebuild: c.GetAutoRebuild(),
+		healer:      newHealer(),
+	}
+	if c.GetBatchSize() >= 2 {
+		u.batcher = newBatchWriter(u, int(c.GetBatchSize()),
+			durationOr(c.GetBatchWindow(), 3*time.Millisecond))
+	}
+	return u
+}
+
+func durationOr(d *durationpb.Duration, def time.Duration) time.Duration {
+	if d == nil {
+		return def
+	}
+	// conf.Duration 是 google.protobuf.Duration 的别名，直接取秒+纳秒。
+	v := time.Duration(d.GetSeconds())*time.Second + time.Duration(d.GetNanos())
+	if v <= 0 {
+		return def
+	}
+	return v
+}
+
+// Start 起后台 loop（结算/回收/排期/对账），返回的 stop 由 kratos app 在退出时调用。
+//
+// 为什么这些 loop 不挂在请求上：结算要拿 FOR UPDATE，挂在请求上等于把栅栏成本
+// 摊给每个用户请求；放后台，请求路径始终只有一次 Redis + 一次轻量写。
+func (u *Usecase) Start(ctx context.Context, c *conf.App) func() {
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+
+	if u.buckets != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			u.settleLoop(ctx, durationOr(c.GetSettleInterval(), 200*time.Millisecond))
+		}()
+		if d := durationOr(c.GetReclaimInterval(), 0); d > 0 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				u.reclaimLoop(ctx, d)
+			}()
+		}
+	}
+	if d := durationOr(c.GetPlanInterval(), 0); d > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			u.planLoop(ctx, d)
+		}()
+	}
+	if d := durationOr(c.GetReconcileInterval(), 0); d > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			u.reconcileLoop(ctx, d)
+		}()
+	}
+
+	return func() {
+		cancel()
+		wg.Wait()
+		if u.batcher != nil {
+			u.batcher.Stop()
+		}
+	}
+}
+
+// HasBuckets 决定要不要跑结算 loop。
+func (u *Usecase) HasBuckets() bool { return u.buckets != nil }
+
+// QuietPeriod 是运维视图（日志/接口回显）用的静默期。
+func (u *Usecase) QuietPeriod() time.Duration { return u.quiet }
+
+// -- 内部工具 ----------------------------------------------------------------
+
+// retry 只重试"确定没成"的错误。ErrCommitUnknown 绝不重试 ——
+// 结局未知时必须原样抛给调用方，由它用同一个 request-no 重来。
+func retry[T any](ctx context.Context, fn func() (T, error)) (T, error) {
+	var zero T
+	var last error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		v, err := fn()
+		if err == nil {
+			return v, nil
+		}
+		last = err
+		if !retryable(err) || ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return zero, ctx.Err()
+		case <-time.After(backoffUnit * time.Duration(attempt+1)):
+		}
+	}
+	return zero, last
+}
+
+func retryable(err error) bool {
+	return isAny(err, ErrRetryable, ErrBusy, ErrBucketUnavailable)
+}
+
+// isAny 是 errors.Is 的多目标版本（少写几行 switch）。
+func isAny(err error, targets ...error) bool {
+	for _, t := range targets {
+		if errors.Is(err, t) {
+			return true
+		}
+	}
+	return false
+}
+
+// healer 是"同一个锁单只允许一个重建在跑"的收口器。
+type healer struct {
+	mu    sync.Mutex
+	calls map[int64]*healCall
+}
+
+type healCall struct {
+	done chan struct{}
+	n    int
+	nRem int64
+	err  error
+}
+
+func newHealer() *healer { return &healer{calls: make(map[int64]*healCall)} }
+
+func (h *healer) do(lockOrderID int64, fn func() (int, int64, error)) (int, int64, error) {
+	h.mu.Lock()
+	if c, ok := h.calls[lockOrderID]; ok {
+		h.mu.Unlock()
+		<-c.done
+		return c.n, c.nRem, c.err
+	}
+	c := &healCall{done: make(chan struct{})}
+	h.calls[lockOrderID] = c
+	h.mu.Unlock()
+
+	defer func() {
+		h.mu.Lock()
+		delete(h.calls, lockOrderID)
+		h.mu.Unlock()
+		close(c.done)
+	}()
+	c.n, c.nRem, c.err = fn()
+	return c.n, c.nRem, c.err
+}
+
+var _ = slog.Default

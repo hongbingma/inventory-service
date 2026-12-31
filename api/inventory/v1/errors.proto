@@ -1,0 +1,66 @@
+syntax = "proto3";
+
+package inventory.v1;
+
+option go_package = "github.com/hongbingma/inventory-service/api/inventory/v1;v1";
+
+// 状态码用 kratos 官方注解表达（third_party/errors/errors.proto）：
+// 这样 HTTP 码只有一个真源（proto），Go 侧运行时从描述符读，不再手写状态表。
+import "errors/errors.proto";
+
+// 错误目录（单一真源）。
+//
+// 这里只放"调用方需要据此做决定"的东西：HTTP 语义码、稳定的 reason 串、
+// 面向人的说明、以及调用方应有的动作。运行时的实现细节（哪个仓储方法失败、
+// SQLSTATE 是多少）不进契约 —— 那是日志的事。
+//
+// 规则：新增错误码只改本文件（含 `(errors.code)` 注解），若需中文默认文案再到
+// internal/pkg/errs/messages 补一条；docs/errors.md 与 openapi 的 ErrorReason
+// schema 都由本文件生成，手改文档无效。
+//
+// 格式约定（给生成脚本解析用，每行三列）：
+//   // <含义> | <调用方动作> | <可能出现的 RPC，逗号分隔或 * 表示全部>
+enum ErrorReason {
+  option (errors.default_code) = 500;
+  // 保留值（proto3 强制要有 0 值），不对外暴露 | - | - | -
+  ERROR_REASON_UNSPECIFIED = 0;
+
+  // 可售库存不足 | 直接失败，不要重试 | Deduct, Lock
+  ERROR_REASON_INSUFFICIENT_STOCK = 1001 [(errors.code) = 412];
+
+  // 分桶已关闭（锁单进入结算） | 用同一 x-request-no 重试，由服务端改走 DB 路径 | Deduct
+  ERROR_REASON_BUCKET_CLOSED = 1002 [(errors.code) = 409];
+
+  // 幂等键重复但请求体不一致 | 换新的 x-request-no，或复用原请求参数 | Deduct, Confirm, Rollback, Lock, AddInventory, BatchAddInventory, AdjustInventory
+  ERROR_REASON_DUPLICATE_CONFLICT = 1003 [(errors.code) = 400];
+
+  // 结局未知（事务提交结果无法判定） | 必须用同一 x-request-no 重试，不要换键 | Deduct, Confirm, Rollback, Lock, AdjustInventory, BatchAddInventory
+  ERROR_REASON_OUTCOME_UNKNOWN = 1004 [(errors.code) = 503];
+
+  // 库存/锁单不存在 | 不要重试，检查 id | Get, ReconcileLockOrder, ReconcileInventory, MergeInventory, RecycleInventory
+  ERROR_REASON_NOT_FOUND = 1005 [(errors.code) = 404];
+
+  // 单据状态不允许该操作（如已确认的单不能回滚） | 读当前状态后再决定 | Confirm, Rollback, CloseLockOrder, ReclaimLockOrder, HandoffLockOrder
+  ERROR_REASON_STATE_CONFLICT = 1006 [(errors.code) = 409];
+
+  // 请求参数不合法（message 里带字段名） | 修正参数后重试 | *
+  ERROR_REASON_INVALID_ARGUMENT = 1007 [(errors.code) = 400];
+
+  // 静默期未过，锁单还不到可回收时刻 | 稍后重试（退避 1s 起） | ReclaimLockOrder, HandoffLockOrder
+  ERROR_REASON_LOCK_NOT_READY = 1008 [(errors.code) = 409];
+
+  // 库存行正忙（锁等待超时或死锁被回滚） | 用同一 x-request-no 重试 | Deduct, Lock, AdjustInventory, MergeInventory, RecycleInventory
+  ERROR_REASON_LOCK_BUSY = 1009 [(errors.code) = 409];
+
+  // 缺少幂等键 x-request-no | 补上请求头后重试 | 写接口
+  ERROR_REASON_REQUEST_NO_MISSING = 1010 [(errors.code) = 400];
+
+  // 幂等键格式非法（仅字母数字与 -_，长度 8..64） | 修正请求头 | 写接口
+  ERROR_REASON_REQUEST_NO_INVALID = 1011 [(errors.code) = 400];
+
+  // 触发限流 | 退避后用同一 x-request-no 重试 | *
+  ERROR_REASON_RATE_LIMITED = 1012 [(errors.code) = 429];
+
+  // 内部错误（不可归因） | 上报，附 trace id | *
+  ERROR_REASON_INTERNAL = 1013 [(errors.code) = 500];
+}

@@ -1,0 +1,335 @@
+package biz
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"time"
+)
+
+// 阶段 3 的闭环：关桶 → 静默期 → 回收；外加交接（handoff）与桶重建。
+//
+// 这一层只做"什么时候做、失败了怎么办"，账目全部由问卷里的事务脚本搬。
+
+type CloseInput struct {
+	LockOrderID int64
+	// HoldForHandoff 声明"要交接"：自动回收会跳过，只能人工 handoff/reclaim 收口。
+	// 不声明的话，静默期一过自动回收就把单子收掉了，交接方永远抢不到。
+	HoldForHandoff bool
+}
+
+type HandoffInput struct {
+	LockOrderID int64
+	RequestNo   string
+	BucketSize  int64
+}
+
+// Close 关桶：status 1→0。幂等，已关/已回收都返回当前状态而不报错。
+//
+// 为什么这里不结算：关桶的瞬间可能还有"Redis 已扣、明细未写"的在途请求，
+// 这时结算算出来的 settled 不含它们，回收就会把它们的额度误当未售出还回去。
+func (u *Usecase) Close(ctx context.Context, in CloseInput) (CloseResult, error) {
+	if in.LockOrderID <= 0 {
+		return CloseResult{}, Invalid("lock_order_id", "锁单 id 必须为正")
+	}
+	var out CloseResult
+	err := u.tx.InTx(ctx, func(ctx context.Context) error {
+		lo, replayed, err := u.lo.CloseLockOrder(ctx, in.LockOrderID, in.HoldForHandoff)
+		if err != nil {
+			return err
+		}
+		out = CloseResult{LockOrderID: lo.ID, Status: lo.Status, LockQuantity: lo.LockQuantity,
+			SettledQuantity: lo.SettledQuantity, HoldForHandoff: in.HoldForHandoff, Replayed: replayed}
+		return nil
+	})
+	if err != nil {
+		return CloseResult{}, err
+	}
+	return out, nil
+}
+
+// Reclaim 手动回收一个锁单（运营入口）。静默期未过会返回 ErrLockNotReady。
+//
+// 回收是整套设计里唯一"能凭空改变可售量"的动作，所以它有三道门：
+// status 必须是 closed、静默期必须走完、结算必须在同一个事务里做完。
+func (u *Usecase) Reclaim(ctx context.Context, lockOrderID int64) (ReclaimResult, error) {
+	if lockOrderID <= 0 {
+		return ReclaimResult{}, Invalid("lock_order_id", "锁单 id 必须为正")
+	}
+	res, err := retry(ctx, func() (ReclaimResult, error) {
+		return u.reclaimOnce(ctx, lockOrderID)
+	})
+	if err != nil {
+		return ReclaimResult{}, err
+	}
+	// 桶里的余量已经随回收作废，不清掉会让下次重建读到旧值
+	if u.buckets != nil && !res.Replayed {
+		if derr := u.buckets.Drop(ctx, lockOrderID); derr != nil {
+			slog.WarnContext(ctx, "drop buckets after reclaim failed", "err", derr, "lock_order_id", lockOrderID)
+		}
+	}
+	return res, nil
+}
+
+func (u *Usecase) reclaimOnce(ctx context.Context, lockOrderID int64) (ReclaimResult, error) {
+	var out ReclaimResult
+	err := u.tx.InTx(ctx, func(ctx context.Context) error {
+		lo, err := u.lo.LockLockOrderForClosure(ctx, lockOrderID, u.quiet.Milliseconds())
+		if err != nil {
+			return err
+		}
+		out.LockOrderID = lockOrderID
+
+		if lo.Status == StatusReclaimed {
+			lq, err := u.inv.InventoryCredit(ctx, lo.InventoryID)
+			if err != nil {
+				return err
+			}
+			out.Settled = lo.SettledQuantity
+			out.Released = lo.ReleasedQuantity
+			out.RemainingLq = lq
+			out.Replayed = true
+			return nil
+		}
+		if lo.Status != StatusClosed || !lo.Ready {
+			return ErrLockNotReady
+		}
+
+		// 最后一轮结算：把静默期里落进来的明细全部搬进 sq/wq
+		settled, _, err := u.settleInTx(ctx, lo)
+		if err != nil {
+			return err
+		}
+		// released 只减 lq，sq 不动：这部分额度从未售出，本来就还在 sq 里
+		released := lo.LockQuantity - settled
+		if released > 0 {
+			if err = u.inv.ReleaseCredit(ctx, lo.InventoryID, released); err != nil {
+				return err
+			}
+		}
+		if err = u.lo.FinalizeReclaim(ctx, lockOrderID, released, settled); err != nil {
+			return err
+		}
+		lq, err := u.inv.InventoryCredit(ctx, lo.InventoryID)
+		if err != nil {
+			return err
+		}
+		out.Settled, out.Released, out.RemainingLq = settled, released, lq
+		return nil
+	})
+	return out, err
+}
+
+// Handoff 交接：把已关桶锁单里没卖出去的额度转给一个新锁单，lq 一分不动。
+//
+// 前置条件是"已关桶且静默期已过"，所以调用方必须先 Close、等静默期、再 Handoff：
+// 这样在途请求的落账窗口和回收完全一致，不会出现"额度搬走了、明细又落回来"。
+func (u *Usecase) Handoff(ctx context.Context, in HandoffInput) (HandoffResult, error) {
+	if in.LockOrderID <= 0 || in.RequestNo == "" {
+		return HandoffResult{}, Invalid("request_no", "锁单 id 与 request-no 都必须给出")
+	}
+	from, ok, err := u.lo.GetLockOrder(ctx, in.LockOrderID)
+	if err != nil {
+		return HandoffResult{}, err
+	}
+	if !ok {
+		return HandoffResult{}, ErrNotFound
+	}
+
+	// 新单的分桶计划按"剩余额度"派生：旧单的桶数没有参考价值（量已经变了）
+	carry := from.OpenCredit()
+	if carry <= 0 {
+		carry = 1 // 只为满足 ck_lock_order_qty；实际不会建桶
+	}
+	plan := bucketPlan(carry, in.BucketSize)
+
+	res, err := retry(ctx, func() (HandoffResult, error) {
+		return u.handoffOnce(ctx, in, plan)
+	})
+	if err != nil {
+		return HandoffResult{}, err
+	}
+
+	if u.buckets != nil && res.ToLockOrderID > 0 && res.Carried > 0 {
+		// 新单先建桶，再删旧桶：反过来的话中间有一段时间没有任何桶，
+		// 所有请求都会掉进 409 BUCKET_CLOSED。
+		if ierr := u.initBuckets(ctx, res.ToLockOrderID, plan); ierr != nil {
+			slog.ErrorContext(ctx, "handoff bucket init failed", "err", ierr, "to", res.ToLockOrderID)
+			return HandoffResult{}, ErrUnknownOutcome
+		}
+		if derr := u.buckets.Drop(ctx, in.LockOrderID); derr != nil {
+			slog.WarnContext(ctx, "drop old buckets after handoff failed", "err", derr, "from", in.LockOrderID)
+		}
+	}
+	return res, nil
+}
+
+func (u *Usecase) handoffOnce(ctx context.Context, in HandoffInput, plan bucketPlanResult) (HandoffResult, error) {
+	var out HandoffResult
+	err := u.tx.InTx(ctx, func(ctx context.Context) error {
+		lo, err := u.lo.LockLockOrderForClosure(ctx, in.LockOrderID, u.quiet.Milliseconds())
+		if err != nil {
+			return err
+		}
+		out = HandoffResult{FromLockOrderID: in.LockOrderID, BucketCount: plan.count, BucketSize: plan.size}
+
+		if lo.Status == StatusReclaimed {
+			// 重放：按 request_no 找回上次建的新单
+			to, ok, err := u.lo.GetLockOrderByRequestNo(ctx, in.RequestNo)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return ErrInvalidState // 已回收且没有对应的新单，不能再交接
+			}
+			out.ToLockOrderID, out.Carried, out.Replayed = to.ID, to.LockQuantity, true
+			return nil
+		}
+		if lo.Status != StatusClosed || !lo.Ready {
+			return ErrLockNotReady
+		}
+
+		// 先把残余明细结算干净，剩下的才是"真没卖出去的"
+		settled, _, err := u.settleInTx(ctx, lo)
+		if err != nil {
+			return err
+		}
+		carry := lo.LockQuantity - settled
+		if carry <= 0 {
+			if err = u.lo.FinalizeReclaim(ctx, in.LockOrderID, 0, settled); err != nil {
+				return err
+			}
+			return nil
+		}
+		toID, err := u.lo.CreateLockOrder(ctx, in.RequestNo, lo.InventoryID, carry, plan.count, plan.size)
+		if err != nil {
+			return err
+		}
+		if err = u.lo.FinalizeHandoff(ctx, in.LockOrderID, carry, settled); err != nil {
+			return err
+		}
+		out.ToLockOrderID, out.Carried = toID, carry
+		return nil
+	})
+	return out, err
+}
+
+// BucketRemaining 桶余量总和（诊断/对账/运维视图用，不做准入）。
+func (u *Usecase) BucketRemaining(ctx context.Context, lockOrderID int64) (int64, error) {
+	if u.buckets == nil {
+		return 0, ErrBucketClosed
+	}
+	lo, ok, err := u.lo.GetLockOrder(ctx, lockOrderID)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, ErrNotFound
+	}
+	return u.buckets.Remaining(ctx, lockOrderID, lo.BucketCount)
+}
+
+// Rebuild 桶重建：以 DB 为事实源，把桶恢复到 lock_quantity - 明细总和 应该有的样子。
+//
+// 重建不是无损的：Redis 里"已扣但未落账"的漏账看不出来，只能按 DB 的明细反推，
+// 所以重建后桶总量会略大于真实剩余 —— 这部分多给的额度最终会在回收时被 lq 挡掉
+// （lq 不够时 Settle 直接 ErrInvariant），不会静默超卖。
+func (u *Usecase) Rebuild(ctx context.Context, lockOrderID int64) (int, int64, error) {
+	return u.healer.do(lockOrderID, func() (int, int64, error) {
+		return u.rebuildOnce(ctx, lockOrderID)
+	})
+}
+
+func (u *Usecase) healBuckets(ctx context.Context, lockOrderID int64) (int, int64, error) {
+	return u.Rebuild(ctx, lockOrderID)
+}
+
+func (u *Usecase) rebuildOnce(ctx context.Context, lockOrderID int64) (int, int64, error) {
+	lo, ok, err := u.lo.GetLockOrder(ctx, lockOrderID)
+	if err != nil {
+		return 0, 0, err
+	}
+	if !ok {
+		return 0, 0, ErrNotFound
+	}
+	if lo.Status == StatusReclaimed {
+		return 0, 0, ErrInvalidState
+	}
+	if u.buckets == nil {
+		return 0, 0, ErrBucketClosed
+	}
+	// 桶里真实剩多少 = 划拨量 - 所有明细（含未结算的）。
+	// 用 settled_quantity 会多给：已扣未结算的量还没进 settled，但已经离开桶了。
+	consumed, err := u.ded.SumDetailsByLockOrder(ctx, lockOrderID)
+	if err != nil {
+		return 0, 0, err
+	}
+	remaining := lo.LockQuantity - consumed
+	if remaining < 0 {
+		return 0, 0, ErrInvariant
+	}
+	// 桶数必须沿用原值：Admit 的 KEYS 数量由锁单的 bucket_count 决定，
+	// 换桶数会让在途请求算出一组不存在的 key。
+	n := int(lo.BucketCount)
+	if n <= 0 {
+		return 0, 0, ErrInvalidState
+	}
+	caps := splitEvenly(remaining, n, lo.BucketSize)
+	created, err := retry(ctx, func() (int, error) {
+		return u.buckets.Rebuild(ctx, lockOrderID, caps)
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	return created, remaining, nil
+}
+
+// -- 回收 loop ---------------------------------------------------------------
+
+func (u *Usecase) reclaimLoop(ctx context.Context, every time.Duration) {
+	if every <= 0 {
+		return
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			u.ReclaimOnce(ctx)
+		}
+	}
+}
+
+// ReclaimOnce 跑一轮回收，返回本轮成功回收数与归还总量（测试与运维都靠它）。
+func (u *Usecase) ReclaimOnce(ctx context.Context) (count int, released int64) {
+	ids, err := u.lo.ListReclaimable(ctx, u.quiet.Milliseconds(), maxReclaimPerRun)
+	if err != nil {
+		slog.WarnContext(ctx, "list reclaimable lock orders failed", "err", err)
+		return 0, 0
+	}
+	for _, id := range ids {
+		rctx, cancel := context.WithTimeout(ctx, reclaimTimeout)
+		res, rerr := u.reclaimOnce(rctx, id)
+		cancel()
+		if rerr != nil {
+			if errors.Is(rerr, ErrLockNotReady) {
+				continue // 静默期刚好没过，下一轮再来
+			}
+			slog.WarnContext(ctx, "reclaim failed", "err", rerr, "lock_order_id", id)
+			continue
+		}
+		if res.Replayed {
+			continue
+		}
+		count++
+		released += res.Released
+		if u.buckets != nil {
+			if derr := u.buckets.Drop(ctx, id); derr != nil {
+				slog.WarnContext(ctx, "drop buckets failed", "err", derr, "lock_order_id", id)
+			}
+		}
+	}
+	return count, released
+}

@@ -1,0 +1,7 @@
+# 构建上下文瘦身。
+# 注意：docs/*.json|html|md 是 //go:embed 的编译输入，**绝不能**排除，否则 go build 直接失败。
+.git
+bin/
+*.log
+*.prof
+/tmp

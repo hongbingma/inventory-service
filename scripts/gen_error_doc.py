@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""从 api/inventory/v1/errors.proto 生成错误文档，并把它注入 openapi.json。
+
+为什么需要一个脚本而不是手写文档：
+错误码是契约的一部分，散落在 proto、Go 表、文档三处就会漂移。
+这里把 proto 当唯一真源，Go 侧由 internal/pkg/errs 的测试守着，
+文档由本脚本产出 —— 三者对不上时，先失败的是测试。
+
+用法：python3 scripts/gen_error_doc.py
+产物：docs/errors.md（新写）、docs/openapi.json（就地注入 ErrorReason 与操作描述）
+"""
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PROTO = ROOT / "api/inventory/v1/errors.proto"
+DOC = ROOT / "docs/errors.md"
+OPENAPI = ROOT / "docs/openapi.json"
+
+# 正文格式：// <含义> | <动作> | <接口>
+# 状态码不写在注释里：它来自 kratos 官方注解 [(errors.code) = N]，脚本直接读注解，
+# 避免"注释说 412、注解写 409"这种双份真相。
+LINE = re.compile(r"//\s*(.+?)\s*\|\s*(.+?)\s*\|\s*(.*)$")
+ENUM = re.compile(r"ERROR_REASON_[A-Z0-9_]+\s*=\s*(\d+)(?:\s*\[\s*\(errors\.code\)\s*=\s*(\d+)\s*\])?")
+
+REASON_PREFIX = "ERROR_REASON_"
+
+# 从 inventory.proto 的 google.api.http 注解里读 path → RPC 名，
+# 这样"哪些接口会返回哪个码"的映射不用在脚本里再抄一遍。
+HTTP_OPT = re.compile(r'post:\s*"([^"]+)"|get:\s*"([^"]+)"')
+RPC_HEAD = re.compile(r"rpc\s+(\w+)\s*\(")
+
+
+def parse_proto():
+    """解析出 [(reason, http, meaning, action, apis)]，reason 已去掉前缀。"""
+    items = []
+    pending = None
+    for raw in PROTO.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        m = LINE.search(line)
+        if m:
+            pending = m.groups()
+            continue
+        m2 = ENUM.search(line)
+        if pending and m2:
+            name = m2.group(0).split("=")[0].strip()
+            reason = name[len(REASON_PREFIX):] if name.startswith(REASON_PREFIX) else name
+            code = m2.group(2)
+            if reason == "UNSPECIFIED":
+                pending = None
+                continue
+            if not code:
+                # 没注解就是契约缺项，直接失败，别生成一半的文档
+                sys.exit(f"{name} 缺少 [(errors.code) = N] 注解")
+            meaning, action, apis = pending
+            items.append(
+                {
+                    "reason": reason,
+                    "http": int(code),
+                    "meaning": meaning,
+                    "action": action,
+                    "apis": [a.strip() for a in apis.split(",") if a.strip()],
+                }
+            )
+            pending = None
+    # 保留值不对外暴露
+    items = [it for it in items if it["reason"] != "UNSPECIFIED"]
+    if not items:
+        sys.exit("解析失败：errors.proto 里没有可识别的 '// 码 | 含义 | 动作 | 接口' 注释")
+    return items
+
+
+def parse_routes():
+    """返回 {rpc 名: http path}，供 openapi 操作匹配。"""
+    routes = {}
+    cur = None
+    for raw in (ROOT / "api/inventory/v1/inventory.proto").read_text(encoding="utf-8").splitlines():
+        m = RPC_HEAD.search(raw)
+        if m:
+            cur = m.group(1)
+            continue
+        m = HTTP_OPT.search(raw)
+        if m and cur:
+            routes[cur] = m.group(1) or m.group(2)
+            cur = None
+    return routes
+
+
+def write_markdown(items):
+    lines = [
+        "# 错误码目录",
+        "",
+        "> 本文件由 `scripts/gen_error_doc.py` 从 `api/inventory/v1/errors.proto` 生成，**不要手改**。",
+        "> 响应体统一为 `{code, reason, message, metadata}`；调用方应以 `reason` 做分支，`message` 仅供人读。",
+        "",
+        "| reason | HTTP | 含义 | 调用方动作 | 可能出现在 |",
+        "|---|---|---|---|---|",
+    ]
+    for it in items:
+        if "*" in it["apis"]:
+            apis = "全部接口"
+        elif "写接口" in it["apis"]:
+            apis = "所有写接口（带 x-request-no 的接口）"
+        else:
+            apis = "、".join(it["apis"])
+        lines.append(
+            f"| `{it['reason']}` | {it['http']} | {it['meaning']} | {it['action']} | {apis} |"
+        )
+    lines += [
+        "",
+        "> 状态码来自 `[(errors.code) = N]` 注解，不是注释文本；本表的 HTTP 列与运行时读的是同一份数据。",
+        "",
+        "## 三条使用纪律",
+        "",
+        "1. **按 `reason` 分支，不要按 `message` 或 `code` 分支**：`message` 是给人读的，会改；`code` 是 HTTP 语义码，粒度太粗。",
+        "2. **412 与 429 语义完全不同**：412 是业务失败（没货），重试无意义；429 是限流，退避后可用同一键重试。",
+        "3. **503 `OUTCOME_UNKNOWN` 必须用同一 `x-request-no` 重试**：换键会造成重复扣减，这是本服务唯一的强一致要求。",
+        "",
+    ]
+    DOC.write_text("\n".join(lines), encoding="utf-8")
+    return len(items)
+
+
+def patch_openapi(items):
+    spec = json.loads(OPENAPI.read_text(encoding="utf-8"))
+    comps = spec.setdefault("components", {}).setdefault("schemas", {})
+
+    comps["ErrorReason"] = {
+        "type": "string",
+        "title": "ErrorReason",
+        "description": "错误码目录。调用方按 reason 分支；完整语义见 /docs/errors.md。",
+        "enum": [it["reason"] for it in items],
+        "x-enum-descriptions": [
+            f"{it['http']} · {it['meaning']}" for it in items
+        ],
+    }
+
+    # 每个操作追加"可能错误码"段落；先剥掉旧段落，保证脚本可重复执行
+    marker = "\n\n### 可能错误码\n"
+    by_api = {}
+    for it in items:
+        for api in it["apis"]:
+            by_api.setdefault(api, []).append(it)
+
+    routes = parse_routes()
+    path_to_rpc = {v: k for k, v in routes.items()}
+
+    touched = 0
+    for path, ops in spec.get("paths", {}).items():
+        rpc = path_to_rpc.get(path)
+        for _, op in ops.items():
+            desc = op.get("description", "")
+            if marker in desc:
+                desc = desc.split(marker)[0]
+            # 写接口专属的码（幂等键）只挂到声明了 x-request-no 的操作上：
+            # 读接口不要求该头，列上去会误导调用方。
+            has_req_no = any(
+                p.get("name") == "x-request-no" and p.get("in") == "header"
+                for p in op.get("parameters", [])
+            )
+            hits = list(by_api.get(rpc, [])) + by_api.get("*", [])
+            if has_req_no:
+                hits += by_api.get("写接口", [])
+            if not hits:
+                op["description"] = desc
+                continue
+            hits.sort(key=lambda it: (it["http"], it["reason"]))
+            uniq, seen = [], set()
+            for it in hits:
+                if it["reason"] not in seen:
+                    seen.add(it["reason"])
+                    uniq.append(it)
+            lines = [marker]
+            for it in uniq:
+                lines.append(f"- `{it['reason']}`（{it['http']}）：{it['meaning']}")
+            op["description"] = desc + "".join(l + "\n" for l in lines)
+            touched += 1
+
+    info = spec.setdefault("info", {})
+    tail = "\n\n错误码统一在 `api/inventory/v1/errors.proto` 定义，见 [错误码目录](/docs/errors.md)。"
+    if "/docs/errors.md" not in info.get("description", ""):
+        info["description"] = info.get("description", "") + tail
+
+    OPENAPI.write_text(json.dumps(spec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return touched
+
+
+def main():
+    items = parse_proto()
+    n = write_markdown(items)
+    touched = patch_openapi(items)
+    print(f"✓ 解析 {n} 个错误码；写入 {DOC.relative_to(ROOT)}；更新 {touched} 个操作的描述")
+
+
+if __name__ == "__main__":
+    main()
