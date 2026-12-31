@@ -37,12 +37,19 @@ import (
 // 返回的 cleanup 是"进程退出前必须调用一次"的清理链，main 里 defer 它。
 // 若中途任何一步失败，已经建立的资源会在这里就地回滚，不会泄漏连接池/Redis。
 func New(cServer *conf.Server, cData *conf.Data, cApp *conf.App, cObs *conf.Observability, logger *slog.Logger, obs *observability.Provider, version string) (*kratos.App, func(), error) {
-	pool, err := data.NewPgxPool(cData.GetDatabase().GetSource(), cData.GetDatabase().GetMaxConns())
+	// 存储层插桩只取两样东西：tracer（开子 span）与 metrics（记直方图）。
+	// 传接口而不是整个 Provider，data 因此不需要认识 kratos/conf。
+	inst := data.Instrumentation{Tracer: obs.Tracer(), Metrics: obs.Metrics}
+
+	pool, err := data.NewPgxPool(cData.GetDatabase().GetSource(), cData.GetDatabase().GetMaxConns(), inst)
 	if err != nil {
 		return nil, nil, err
 	}
+	// 连接池排队时长走 pool.Stat()：pgx 的 QueryTracer 从拿到连接才计时，
+	// "卡在等连接"这一段它看不见，只能从池子的累计量里算。
+	obs.Metrics.RegisterDBPool(func() observability.PoolStat { return pool.Stat() })
 
-	rdb, cleanupRedis, err := data.NewRedis(cData.GetRedis().GetAddr())
+	rdb, cleanupRedis, err := data.NewRedis(cData.GetRedis().GetAddr(), inst)
 	if err != nil {
 		pool.Close()
 		return nil, nil, err

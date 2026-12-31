@@ -12,7 +12,7 @@
   "timezone": "browser",
   "title": "inventory-service / 总览",
   "uid": "inventory-overview",
-  "version": 1,
+  "version": 3,
   "time": {
     "from": "now-15m",
     "to": "now"
@@ -506,6 +506,191 @@
         {
           "refId": "A",
           "expr": "sum by (action,result) (increase(inventory_partition_ddl_total[$__rate_interval]))"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "存储层：SQL 按动词分位（p99 / p50）",
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 33
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.99, sum by (le, op) (rate(inventory_db_query_seconds_bucket[1m])))",
+          "legendFormat": "p99 {{op}}"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.50, sum by (le, op) (rate(inventory_db_query_seconds_bucket[1m])))",
+          "legendFormat": "p50 {{op}}"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "存储层：Redis 命令分位（p99 / p50）",
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 33
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.99, sum by (le, cmd) (rate(inventory_redis_cmd_seconds_bucket[1m])))",
+          "legendFormat": "p99 {{cmd}}"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.50, sum by (le, cmd) (rate(inventory_redis_cmd_seconds_bucket[1m])))",
+          "legendFormat": "p50 {{cmd}}"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "连接池：平均排队时长（等连接，不是 SQL 慢）",
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 40
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(inventory_db_pool_acquire_seconds_total[1m]) / clamp_min(rate(inventory_db_pool_acquire_total[1m]), 0.001)",
+          "legendFormat": "平均排队"
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "连接池：连接占用（total / idle 与 max 对照）",
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 40
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "inventory_db_pool_conns_total",
+          "legendFormat": "total"
+        },
+        {
+          "refId": "B",
+          "expr": "inventory_db_pool_conns_idle",
+          "legendFormat": "idle"
+        },
+        {
+          "refId": "C",
+          "expr": "inventory_db_pool_conns_max",
+          "legendFormat": "max"
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "type": "timeseries",
+      "title": "连接池：池空 / 被取消的获取（顶到 MaxConns 的早期信号）",
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 16,
+        "y": 40
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(inventory_db_pool_empty_acquire_total[1m])",
+          "legendFormat": "池空/s"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(inventory_db_pool_canceled_acquire_total[1m])",
+          "legendFormat": "取消/s"
         }
       ]
     }

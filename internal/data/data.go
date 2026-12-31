@@ -41,7 +41,10 @@ func NewData(pool *pgxpool.Pool) (*Data, func(), error) {
 }
 
 // NewPgxPool 建连接池。maxConns 必须 > 0：热点路径上连接数就是并发上限。
-func NewPgxPool(dsn string, maxConns int32) (*pgxpool.Pool, error) {
+//
+// inst 里的 tracer 必须在这里挂到 ConnConfig 上、**在建池之前**：
+// pgx 是在建连时把 Tracer 拷给每个 conn 的，池建完再改没人会看。
+func NewPgxPool(dsn string, maxConns int32, inst Instrumentation) (*pgxpool.Pool, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return nil, err
@@ -49,6 +52,7 @@ func NewPgxPool(dsn string, maxConns int32) (*pgxpool.Pool, error) {
 	if maxConns > 0 {
 		cfg.MaxConns = maxConns
 	}
+	cfg.ConnConfig.Tracer = newPgxTracer(inst)
 	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
 	if err != nil {
 		return nil, err
@@ -64,7 +68,7 @@ func NewPgxPool(dsn string, maxConns int32) (*pgxpool.Pool, error) {
 
 // NewRedis 建 Redis 客户端。addr 为空表示"只用 DB 路径"，
 // 这时返回 nil 接口，biz 靠 u.buckets != nil 判空后自动只走 DB 路径。
-func NewRedis(addr string) (redis.UniversalClient, func(), error) {
+func NewRedis(addr string, inst Instrumentation) (redis.UniversalClient, func(), error) {
 	if addr == "" {
 		return nil, func() {}, nil
 	}
@@ -73,6 +77,7 @@ func NewRedis(addr string) (redis.UniversalClient, func(), error) {
 		PoolSize:     64,
 		MinIdleConns: 8,
 	})
+	rdb.AddHook(newRedisHook(inst))
 	cleanup := func() { _ = rdb.Close() }
 	ctx, cancel := context.WithTimeout(context.Background(), defaultPingTimeout)
 	defer cancel()

@@ -1,6 +1,8 @@
 package observability
 
 import (
+	"time"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 )
@@ -17,6 +19,29 @@ type Metrics struct {
 	duration  *prometheus.HistogramVec
 	inflight  *prometheus.GaugeVec
 	buildInfo *prometheus.GaugeVec
+
+	// 存储层（PostgreSQL / Redis）。这三个指标回答的是"服务的时间花在哪"：
+	// server span 只告诉你"这个请求慢"，慢在 SQL、慢在 Lua、还是慢在等连接池，
+	// 得靠下面这组区分。label 同样守基数纪律：op 是 SQL 动词（SELECT/UPDATE/…），
+	// cmd 是 Redis 命令名（eval/hgetall/pipeline…），都只有几十个取值。
+	dbDuration    *prometheus.HistogramVec
+	redisDuration *prometheus.HistogramVec
+
+	// registry 留着给 RegisterDBPool：连接池的指标必须从 pool.Stat() 现读，
+	// 没法在构造时定值（池子是启动之后才建的）。
+	reg *prometheus.Registry
+}
+
+// PoolStat 是 pgxpool.Stat 的子集。用接口而不是直接引 pgxpool：
+// observability 包不该为了一组 gauge 去认识 pgx。
+type PoolStat interface {
+	AcquireCount() int64
+	AcquireDuration() time.Duration
+	EmptyAcquireCount() int64
+	CanceledAcquireCount() int64
+	TotalConns() int32
+	IdleConns() int32
+	MaxConns() int32
 }
 
 func newMetrics(reg *prometheus.Registry, version string) *Metrics {
@@ -49,9 +74,27 @@ func newMetrics(reg *prometheus.Registry, version string) *Metrics {
 			Help:      "当前在途请求数",
 		}, []string{"kind"}),
 		buildInfo: buildInfo,
+		reg:       reg,
 	}
 
-	reg.MustRegister(m.handled, m.duration, m.inflight, m.buildInfo)
+	// 存储层直方图：起点比 server 那个更低（Redis 的 HGET 常在 100µs 量级），
+	// 否则子毫秒的动作全挤在第一个桶，看不出"是不是慢了"。
+	m.dbDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: "inventory",
+		Subsystem: "db",
+		Name:      "query_seconds",
+		Help:      "单条 SQL 的执行耗时（不含等连接），按 SQL 动词切分",
+		Buckets:   prometheus.ExponentialBuckets(0.0001, 2, 15),
+	}, []string{"op"})
+	m.redisDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: "inventory",
+		Subsystem: "redis",
+		Name:      "cmd_seconds",
+		Help:      "单条 Redis 命令的耗时（含 Lua 脚本执行），按命令名切分",
+		Buckets:   prometheus.ExponentialBuckets(0.00005, 2, 16),
+	}, []string{"cmd"})
+
+	reg.MustRegister(m.handled, m.duration, m.inflight, m.buildInfo, m.dbDuration, m.redisDuration)
 
 	// Go 运行时 + 进程指标：goroutine 数、heap、GC、fd、RSS。
 	// 这是"服务自己在干什么"的最便宜一路信号 —— 比 cadvisor 更贴近进程，
@@ -61,6 +104,64 @@ func newMetrics(reg *prometheus.Registry, version string) *Metrics {
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	m.buildInfo.WithLabelValues(version).Set(1)
 	return m
+}
+
+// ObserveDB 记一条 SQL 的执行耗时。op 是 SQL 动词，由 data 层的 pgx tracer 提取。
+func (m *Metrics) ObserveDB(op string, seconds float64) {
+	if m == nil {
+		return
+	}
+	m.dbDuration.WithLabelValues(op).Observe(seconds)
+}
+
+// ObserveRedis 记一条 Redis 命令（含 Lua）的耗时。cmd 是命令名。
+func (m *Metrics) ObserveRedis(cmd string, seconds float64) {
+	if m == nil {
+		return
+	}
+	m.redisDuration.WithLabelValues(cmd).Observe(seconds)
+}
+
+// RegisterDBPool 把连接池的累计量挂成 CounterFunc / GaugeFunc。
+//
+// 为什么要动 pool.Stat()：pgx 的 QueryTracer 是从"已拿到连接"开始计时的，
+// 请求卡在等连接的排队时间根本不会进 span。pgxpool 自己在 Stat 里累计了
+// AcquireCount / AcquireDuration，rate(acquire_seconds_total)/rate(acquire_total)
+// 就是平均排队时长 —— 这一路信号不用改任何仓储代码就能拿到。
+func (m *Metrics) RegisterDBPool(stat func() PoolStat) {
+	if m == nil || m.reg == nil {
+		return
+	}
+	m.reg.MustRegister(
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Namespace: "inventory", Subsystem: "db", Name: "pool_acquire_total",
+			Help: "从连接池取连接的次数（成功取到，含等待）",
+		}, func() float64 { return float64(stat().AcquireCount()) }),
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Namespace: "inventory", Subsystem: "db", Name: "pool_acquire_seconds_total",
+			Help: "在连接池排队等待的累计秒数；除以 pool_acquire_total 即平均等待",
+		}, func() float64 { return stat().AcquireDuration().Seconds() }),
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Namespace: "inventory", Subsystem: "db", Name: "pool_empty_acquire_total",
+			Help: "池子空、必须新建或等待的连接获取次数（>0 说明并发已经顶到 MaxConns）",
+		}, func() float64 { return float64(stat().EmptyAcquireCount()) }),
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Namespace: "inventory", Subsystem: "db", Name: "pool_canceled_acquire_total",
+			Help: "等连接时被 ctx 取消的次数（请求超时先打在这里）",
+		}, func() float64 { return float64(stat().CanceledAcquireCount()) }),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Namespace: "inventory", Subsystem: "db", Name: "pool_conns_max",
+			Help: "MaxConns",
+		}, func() float64 { return float64(stat().MaxConns()) }),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Namespace: "inventory", Subsystem: "db", Name: "pool_conns_total",
+			Help: "池内连接总数（含使用中与空闲）",
+		}, func() float64 { return float64(stat().TotalConns()) }),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Namespace: "inventory", Subsystem: "db", Name: "pool_conns_idle",
+			Help: "空闲连接数；长期为 0 而 acquire_total 在涨，就是池子不够",
+		}, func() float64 { return float64(stat().IdleConns()) }),
+	)
 }
 
 // Observe 记一次请求。kind/operation 由中间件从 kratos transport 取，code/reason 来自 kratos errors。

@@ -26,6 +26,13 @@ observability:
 | `inventory_server_handling_seconds` | histogram | `kind`、`operation` |
 | `inventory_server_inflight_requests` | gauge | `kind` |
 | `inventory_build_info` | gauge=1 | `version` |
+| `inventory_db_query_seconds` | histogram | `op`（SQL 动词：SELECT/UPDATE/BEGIN/COMMIT…） |
+| `inventory_redis_cmd_seconds` | histogram | `cmd`（Redis 命令名：eval/evalsha/hgetall/pipeline…） |
+| `inventory_db_pool_acquire_total` | counter | — |
+| `inventory_db_pool_acquire_seconds_total` | counter | — |
+| `inventory_db_pool_empty_acquire_total` | counter | — |
+| `inventory_db_pool_canceled_acquire_total` | counter | — |
+| `inventory_db_pool_conns_max` / `_total` / `_idle` | gauge | — |
 | `inventory_partition_month_count` | gauge | — |
 | `inventory_partition_default_rows` | gauge 0/1 | — |
 | `inventory_partition_ddl_total` | counter | `action`（create/detach）、`result`（ok/error） |
@@ -46,6 +53,29 @@ observability:
 - span 名用 kratos 的 `operation`（`/inventory.v1.Inventory/Deduct`），**不拼 URL**：带参数的 path 会让 span 名变成无限集合，后端按名字聚合就废了。
 - 状态语义：只有 5xx 才 `SetStatus(Error)` + `RecordError`；4xx（库存不足、参数错）只挂 `error.code` / `error.reason` 属性。把业务拒绝标成错误会让"错误率"面板失去意义。
 - `endpoint` 为空时用 `NeverSample`：不导出也不产生采样开销，但 span 对象仍存在，日志里的 `trace_id` 照样可用（本进程内可关联）。
+
+### span 结构（一次扣减长什么样）
+
+```
+/inventory.v1.Inventory/Deduct            server span，属性：kratos.kind / kratos.operation / error.code / error.reason
+├── db.query                              pgx.QueryTracer，属性：db.system=postgresql / db.operation=SELECT / db.sqlc.query=GetActiveLockOrder / db.statement
+├── db.query                              （同上，每执行一条 SQL 一个 span）
+└── redis.evalsha                         go-redis Hook，属性：db.system=redis / db.operation / db.redis.key
+```
+
+- **span 名只放有界的东西**：`db.query` 用固定名 + `db.operation` 属性；Redis 用 `redis.<命令名>`。把完整 SQL 或 key 拼进 span 名，Tempo 的操作列表会变成无界集合，聚合直接失效。
+- **SQL 文本进属性、不进名字**：`db.statement` 压平空白、截到 200 字符。pgx 发的是 `$1/$2` 占位符，参数单独传，所以语句本身不含数据。
+- **Redis key 脱敏**：按 `:` 分段，纯数字段与 ≥16 位的纯字母数字段（uuid/hash）替换成 `*`。`inv:bucket:lock:5:97000` 显示成 `inv:bucket:lock:*:*` —— 既看得出是哪类 key，又不把 sku/锁单号写进链路。
+- **握手命令不开 span**：`HELLO` / `CLIENT SETINFO` 是建连动作，给它们开 span 只会在每次启动时抖一串孤儿链路。
+- **只记错误类型**：`RecordError` 记错误对象，`db.statement` 不追加错误串（避免把参数值带进链路）。
+
+### 一个已知的断点：批量落账的 SQL 不在请求链路里
+
+桶路径的扣减是"同步准入 + 异步落账"：`Deduct` 在 Redis Lua 拿到准入后，把落账交给 `batcher.Submit`，**由后台 goroutine 写库**。因此那几条 `BEGIN/INSERT/COMMIT` 的 ctx 不是请求 ctx，它们自成一条 trace，而不是挂在这条请求下面。
+
+实测（本机，`make load` 同口径）：一次成功扣减 server span ≈ 9.8ms，而它的子 span 只有 `SELECT 0.13ms + SELECT 0.25ms + evalsha 0.12ms ≈ 0.5ms`。剩下 9ms 基本是等 `batcher`（`batch_window` 3ms 攒批 + 落账事务）。这不是 bug，是设计（同步链路不等落账），但看 trace 时要知道"缺的那段"在哪。
+
+要把它接起来，正确做法是 OTel 的 **Link** 而不是父子关系：在 `BatchDeductCmd` 里带上 span context，后台提交时 `trace.WithLinks(trace.LinkFromContext(cmdCtx))`，Tempo 里会显示成"关联链路"而不是"子 span"（父子关系会谎报"这段在请求路径上同步执行"）。这件事**还没做**。
 
 ## 4. 日志
 
@@ -112,7 +142,8 @@ go test -tags http2legacy -count=1 ./internal/observability/
 1. **指标走自家 registry + promhttp，而不是 OTLP metrics**：和链路不是同一个出口，接 OTLP 需要再加 `otlpmetricgrpc` 与周期导出器。当前取舍是"Prometheus 生态更常见、成本更低"。
 2. **没有 exemplar**（把 trace_id 挂到直方图上）：需要 prometheus 的 exemplar 支持与 collector 侧配套，收益在"从延迟热图跳链路"，等链路真正接入后再做。
 3. **尾部采样 / 按错误加权采样**没有：现在只有固定比例。若要"错误必采"，得换 `tailsamplingprocessor`（在 collector 侧），不在进程内做。
-4. **热改日志级别**没做：`slog.LevelVar` 能实现，但日志级别不该成为线上随手改的旋钮，改要伴随重启。
+4. **批量落账的 DB span 没链回请求**：后台 goroutine 写库，ctx 与请求无关。要用 OTel Link 接（见上文"一个已知的断点"），还没做。
+5. **热改日志级别**没做：`slog.LevelVar` 能实现，但日志级别不该成为线上随手改的旋钮，改要伴随重启。
 
 ## 9. 本地全栈：Prometheus + Grafana + Tempo + Loki + Promtail
 
@@ -149,7 +180,8 @@ go test -tags http2legacy -count=1 ./internal/observability/
 - **服务状态**：QPS（按 operation 分 http/grpc）、延迟 p50/p90/p99、错误率、错误按 `reason` 堆叠（一眼区分"业务拒绝"和"服务故障"）、在途请求数。
 - **进程状态**：`go_goroutines`、`go_memstats_heap_alloc_bytes`、`process_resident_memory_bytes`、GC 频率——这是判断"延迟涨是不是因为 GC/泄漏"的第一手信号，比 cAdvisor 更贴近进程，也不依赖宿主权限。
 - **日志**：只有失败与慢请求（5xx→ERROR、4xx→WARN、成功>50ms→WARN），每条带 `trace_id`、`request_no`。
-- **链路**：每个请求一个 server span（名字是 `operation`），4xx 只挂 `error.code/reason`，5xx 才标 Error。
+- **链路**：每个请求一个 server span（名字是 `operation`），下面挂 `db.query` 与 `redis.<cmd>` 子 span；4xx 只挂 `error.code/reason`，5xx 才标 Error。
+- **存储层**：SQL 按动词、Redis 按命令的 p50/p99，以及连接池的排队时长、占用、池空次数 —— "慢在 SQL / 慢在 Lua / 慢在等连接"三选一，不用猜。
 
 ### 联动怎么用（这是"全方位"的关键）
 
@@ -168,6 +200,14 @@ histogram_quantile(0.99, sum by (le) (rate(inventory_server_handling_seconds_buc
 sum(rate(inventory_server_handled_total{code!="0"}[5m])) / sum(rate(inventory_server_handled_total[5m]))
 # 在途（过载前兆）
 sum by (kind) (inventory_server_inflight_requests)
+# SQL 各动词的 p99
+histogram_quantile(0.99, sum by (le, op) (rate(inventory_db_query_seconds_bucket[1m])))
+# Redis 各命令的 p99
+histogram_quantile(0.99, sum by (le, cmd) (rate(inventory_redis_cmd_seconds_bucket[1m])))
+# 连接池平均排队时长（等连接，不是 SQL 慢）
+rate(inventory_db_pool_acquire_seconds_total[1m]) / clamp_min(rate(inventory_db_pool_acquire_total[1m]), 0.001)
+# 池空获取速率：>0 说明并发已经顶到 MaxConns
+rate(inventory_db_pool_empty_acquire_total[1m])
 ```
 
 ```logql
