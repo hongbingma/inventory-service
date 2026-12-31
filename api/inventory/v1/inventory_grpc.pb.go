@@ -47,47 +47,125 @@ const (
 // Inventory 库存服务契约（阶段 0：只定契约与传输层，不含真实业务）。
 //
 // 幂等键约定：所有写接口的幂等键 x-request-no 由 metadata / HTTP header 传入，
-// 不出现在请求消息里。原因见 docs/adr/0001-request-no-in-metadata.md：
+// 不出现在请求消息里。原因见 docs/adr/0004-error-codes-as-contract.md 与 docs/errors.md：
 // 它必须在解析 body 之前校验，且两个协议必须完全一致。
 type InventoryClient interface {
+	// 扣减
+	//
+	// 热路径：Redis 分桶准入 + DB 单据记账。bucket 路径不落明细行，db 路径落一行明细。
+	//
 	// 下单扣减
 	Deduct(ctx context.Context, in *DeductRequest, opts ...grpc.CallOption) (*DeductReply, error)
+	// 确认扣减
+	//
+	// 把已扣减的单据置为确认终态。
+	//
 	// 支付确认：wq -> oq
 	Confirm(ctx context.Context, in *ConfirmRequest, opts ...grpc.CallOption) (*ConfirmReply, error)
+	// 回滚扣减
+	//
+	// 把已扣减的量归还到原池（bucket 归还桶，db 归还库存行）。
+	//
 	// 取消回补：wq/oq -> sq
 	Rollback(ctx context.Context, in *RollbackRequest, opts ...grpc.CallOption) (*RollbackReply, error)
+	// 创建锁单
+	//
+	// 把库存的一部分额度划给一次活动：DB 记 lq，Redis 建桶。
+	//
 	// 预锁库存：sq 不动，lq 增加，初始化 Redis 分桶
 	Lock(ctx context.Context, in *LockRequest, opts ...grpc.CallOption) (*LockReply, error)
 	// 查询库存
+	//
+	// 只读，走 DB 状态读（FOR SHARE）；不要求幂等键，也不单独限流。
 	Get(ctx context.Context, in *GetRequest, opts ...grpc.CallOption) (*GetReply, error)
+	// 关桶
+	//
+	// 停止往桶里放新额度并进入静默期；静默期内仍允许落账。
+	//
 	// 关桶：此后不再有新请求走这个锁单的桶路径，静默期内仍允许在途落账。
 	// 幂等：已关/已回收都返回当前状态，不报错。
 	CloseLockOrder(ctx context.Context, in *CloseLockOrderRequest, opts ...grpc.CallOption) (*CloseLockOrderReply, error)
+	// 回收
+	//
+	// 静默期后把桶里剩余额度归还库存：只减 lq，sq 不动。
+	//
 	// 回收：静默期后结算最后一批，把未售出的额度从 lq 摘掉。
 	// 静默期未过返回 409 LOCK_NOT_READY（语义是"稍后重试"，不是失败）。
 	ReclaimLockOrder(ctx context.Context, in *ReclaimLockOrderRequest, opts ...grpc.CallOption) (*ReclaimLockOrderReply, error)
+	// 交接
+	//
+	// 把未结算量继承给一个新锁单，旧锁单直接置回收态。
+	//
 	// 交接：把已关桶锁单的剩余额度转给新锁单，lq 不动。前置同回收（已关桶 + 静默期已过）。
 	HandoffLockOrder(ctx context.Context, in *HandoffLockOrderRequest, opts ...grpc.CallOption) (*HandoffLockOrderReply, error)
+	// 重建桶
+	//
+	// 桶丢了（Redis 重启/被驱逐）时按 DB 水位重建，幂等。
+	//
 	// 桶重建：以 DB 事实为准恢复桶（桶被驱逐/Redis 丢数据时用）。
 	RebuildBuckets(ctx context.Context, in *RebuildBucketsRequest, opts ...grpc.CallOption) (*RebuildBucketsReply, error)
+	// 对账锁单
+	//
+	// 只读只报不修；findings 为空表示一致。
+	//
+	// ===== 阶段 5：对账与排期自动锁 =====
+	// 对账是只读的：发现差异只报告，不自动修。自动修会把"有人直连改库"这类
+	// 需要人看的证据擦掉。修账动作只允许 rebuild（以 DB 为准恢复缓存）。
 	// 对账一张锁单：DB 账目 + Redis 桶余量
 	ReconcileLockOrder(ctx context.Context, in *ReconcileLockOrderRequest, opts ...grpc.CallOption) (*ReconcileLockOrderReply, error)
+	// 对账库存
+	//
+	// 核对 sq/wq/oq/lq 恒等式与各锁单；只读。
+	//
 	// 对账一个库存：inventory.lq 是否等于所有未终态锁单的剩余额度之和
 	ReconcileInventory(ctx context.Context, in *ReconcileInventoryRequest, opts ...grpc.CallOption) (*ReconcileInventoryReply, error)
+	// 建自动锁排期
+	//
+	// 按周期自动建锁单。next_run_at 由一条认领语句原子推进（FOR UPDATE SKIP LOCKED），多实例安全。
+	//
 	// 建一条排期自动划拨（到点才建锁单，不提前冻结额度）
 	CreateAutoLockPlan(ctx context.Context, in *CreateAutoLockPlanRequest, opts ...grpc.CallOption) (*CreateAutoLockPlanReply, error)
+	// 新建库存
+	//
+	// 业务键 (tenant,sku,warehouse) 冲突时返回既有行并 created=false，不报错。
+	//
+	// ===== 阶段 6：库存维护 + 运营三件套（merge / recycle / adjust）=====
 	// 新建库存行（业务键重复时返回现有行，created=false）
 	AddInventory(ctx context.Context, in *AddInventoryRequest, opts ...grpc.CallOption) (*AddInventoryReply, error)
+	// 批量新建库存
+	//
+	// 逐条给结论（outcomes 与 items 等长）；一条脏数据不连坐整批。
+	//
 	// 批量新建（逐条结论，不连坐）
 	BatchAddInventory(ctx context.Context, in *BatchAddInventoryRequest, opts ...grpc.CallOption) (*BatchAddInventoryReply, error)
+	// 批量查询库存
+	//
+	// 按 id 批量查；查不到的落 missing_ids，不伪造空行。
+	//
 	// 批量查询（按 id）
 	BatchGetInventory(ctx context.Context, in *BatchGetInventoryRequest, opts ...grpc.CallOption) (*BatchGetInventoryReply, error)
+	// 人工调整
+	//
+	// 唯一允许直接改 sq/wq/oq/lq 的入口：行锁 + 不变量校验 + 审计表留痕，三件事同一事务。
+	//
 	// 人工调整（唯一允许直接改 sq/wq/oq/lq 的入口，强制审计）
 	AdjustInventory(ctx context.Context, in *AdjustInventoryRequest, opts ...grpc.CallOption) (*AdjustInventoryReply, error)
+	// 合并结算
+	//
+	// 把该库存下所有生效锁单的未结算明细现在一次性搬进 DB，不等后台结算周期。
+	//
 	// 合并结算：把该库存下所有生效锁单的未结算明细现在就搬进 DB
 	MergeInventory(ctx context.Context, in *MergeInventoryRequest, opts ...grpc.CallOption) (*MergeInventoryReply, error)
+	// 批量回收
+	//
+	// 静默期已过的锁单现在收掉；inventory_id=0 表示全部。
+	//
 	// 批量回收：静默期已过的锁单现在收掉（inventory_id=0 表示全部）
 	RecycleInventory(ctx context.Context, in *RecycleInventoryRequest, opts ...grpc.CallOption) (*RecycleInventoryReply, error)
+	// 列出排期
+	//
+	// limit 0 取默认，上限 500。
+	//
 	// 列出排期。
 	// 路径不能挂在 /api/v1/inventory/ 下：GET /api/v1/inventory/{inventory_id} 会把
 	// "plans" 当成 inventory_id 解析，直接 400 CODEC（踩过）。
@@ -299,47 +377,125 @@ func (c *inventoryClient) ListAutoLockPlans(ctx context.Context, in *ListAutoLoc
 // Inventory 库存服务契约（阶段 0：只定契约与传输层，不含真实业务）。
 //
 // 幂等键约定：所有写接口的幂等键 x-request-no 由 metadata / HTTP header 传入，
-// 不出现在请求消息里。原因见 docs/adr/0001-request-no-in-metadata.md：
+// 不出现在请求消息里。原因见 docs/adr/0004-error-codes-as-contract.md 与 docs/errors.md：
 // 它必须在解析 body 之前校验，且两个协议必须完全一致。
 type InventoryServer interface {
+	// 扣减
+	//
+	// 热路径：Redis 分桶准入 + DB 单据记账。bucket 路径不落明细行，db 路径落一行明细。
+	//
 	// 下单扣减
 	Deduct(context.Context, *DeductRequest) (*DeductReply, error)
+	// 确认扣减
+	//
+	// 把已扣减的单据置为确认终态。
+	//
 	// 支付确认：wq -> oq
 	Confirm(context.Context, *ConfirmRequest) (*ConfirmReply, error)
+	// 回滚扣减
+	//
+	// 把已扣减的量归还到原池（bucket 归还桶，db 归还库存行）。
+	//
 	// 取消回补：wq/oq -> sq
 	Rollback(context.Context, *RollbackRequest) (*RollbackReply, error)
+	// 创建锁单
+	//
+	// 把库存的一部分额度划给一次活动：DB 记 lq，Redis 建桶。
+	//
 	// 预锁库存：sq 不动，lq 增加，初始化 Redis 分桶
 	Lock(context.Context, *LockRequest) (*LockReply, error)
 	// 查询库存
+	//
+	// 只读，走 DB 状态读（FOR SHARE）；不要求幂等键，也不单独限流。
 	Get(context.Context, *GetRequest) (*GetReply, error)
+	// 关桶
+	//
+	// 停止往桶里放新额度并进入静默期；静默期内仍允许落账。
+	//
 	// 关桶：此后不再有新请求走这个锁单的桶路径，静默期内仍允许在途落账。
 	// 幂等：已关/已回收都返回当前状态，不报错。
 	CloseLockOrder(context.Context, *CloseLockOrderRequest) (*CloseLockOrderReply, error)
+	// 回收
+	//
+	// 静默期后把桶里剩余额度归还库存：只减 lq，sq 不动。
+	//
 	// 回收：静默期后结算最后一批，把未售出的额度从 lq 摘掉。
 	// 静默期未过返回 409 LOCK_NOT_READY（语义是"稍后重试"，不是失败）。
 	ReclaimLockOrder(context.Context, *ReclaimLockOrderRequest) (*ReclaimLockOrderReply, error)
+	// 交接
+	//
+	// 把未结算量继承给一个新锁单，旧锁单直接置回收态。
+	//
 	// 交接：把已关桶锁单的剩余额度转给新锁单，lq 不动。前置同回收（已关桶 + 静默期已过）。
 	HandoffLockOrder(context.Context, *HandoffLockOrderRequest) (*HandoffLockOrderReply, error)
+	// 重建桶
+	//
+	// 桶丢了（Redis 重启/被驱逐）时按 DB 水位重建，幂等。
+	//
 	// 桶重建：以 DB 事实为准恢复桶（桶被驱逐/Redis 丢数据时用）。
 	RebuildBuckets(context.Context, *RebuildBucketsRequest) (*RebuildBucketsReply, error)
+	// 对账锁单
+	//
+	// 只读只报不修；findings 为空表示一致。
+	//
+	// ===== 阶段 5：对账与排期自动锁 =====
+	// 对账是只读的：发现差异只报告，不自动修。自动修会把"有人直连改库"这类
+	// 需要人看的证据擦掉。修账动作只允许 rebuild（以 DB 为准恢复缓存）。
 	// 对账一张锁单：DB 账目 + Redis 桶余量
 	ReconcileLockOrder(context.Context, *ReconcileLockOrderRequest) (*ReconcileLockOrderReply, error)
+	// 对账库存
+	//
+	// 核对 sq/wq/oq/lq 恒等式与各锁单；只读。
+	//
 	// 对账一个库存：inventory.lq 是否等于所有未终态锁单的剩余额度之和
 	ReconcileInventory(context.Context, *ReconcileInventoryRequest) (*ReconcileInventoryReply, error)
+	// 建自动锁排期
+	//
+	// 按周期自动建锁单。next_run_at 由一条认领语句原子推进（FOR UPDATE SKIP LOCKED），多实例安全。
+	//
 	// 建一条排期自动划拨（到点才建锁单，不提前冻结额度）
 	CreateAutoLockPlan(context.Context, *CreateAutoLockPlanRequest) (*CreateAutoLockPlanReply, error)
+	// 新建库存
+	//
+	// 业务键 (tenant,sku,warehouse) 冲突时返回既有行并 created=false，不报错。
+	//
+	// ===== 阶段 6：库存维护 + 运营三件套（merge / recycle / adjust）=====
 	// 新建库存行（业务键重复时返回现有行，created=false）
 	AddInventory(context.Context, *AddInventoryRequest) (*AddInventoryReply, error)
+	// 批量新建库存
+	//
+	// 逐条给结论（outcomes 与 items 等长）；一条脏数据不连坐整批。
+	//
 	// 批量新建（逐条结论，不连坐）
 	BatchAddInventory(context.Context, *BatchAddInventoryRequest) (*BatchAddInventoryReply, error)
+	// 批量查询库存
+	//
+	// 按 id 批量查；查不到的落 missing_ids，不伪造空行。
+	//
 	// 批量查询（按 id）
 	BatchGetInventory(context.Context, *BatchGetInventoryRequest) (*BatchGetInventoryReply, error)
+	// 人工调整
+	//
+	// 唯一允许直接改 sq/wq/oq/lq 的入口：行锁 + 不变量校验 + 审计表留痕，三件事同一事务。
+	//
 	// 人工调整（唯一允许直接改 sq/wq/oq/lq 的入口，强制审计）
 	AdjustInventory(context.Context, *AdjustInventoryRequest) (*AdjustInventoryReply, error)
+	// 合并结算
+	//
+	// 把该库存下所有生效锁单的未结算明细现在一次性搬进 DB，不等后台结算周期。
+	//
 	// 合并结算：把该库存下所有生效锁单的未结算明细现在就搬进 DB
 	MergeInventory(context.Context, *MergeInventoryRequest) (*MergeInventoryReply, error)
+	// 批量回收
+	//
+	// 静默期已过的锁单现在收掉；inventory_id=0 表示全部。
+	//
 	// 批量回收：静默期已过的锁单现在收掉（inventory_id=0 表示全部）
 	RecycleInventory(context.Context, *RecycleInventoryRequest) (*RecycleInventoryReply, error)
+	// 列出排期
+	//
+	// limit 0 取默认，上限 500。
+	//
 	// 列出排期。
 	// 路径不能挂在 /api/v1/inventory/ 下：GET /api/v1/inventory/{inventory_id} 会把
 	// "plans" 当成 inventory_id 解析，直接 400 CODEC（踩过）。

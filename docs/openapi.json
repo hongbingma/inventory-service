@@ -1,3176 +1,2303 @@
 {
-  "openapi": "3.0.3",
+  "swagger": "2.0",
   "info": {
     "title": "热点库存服务 API",
-    "version": "0.6.0",
-    "description": "Redis 分桶扣减 + PostgreSQL 合并结算的热点库存服务。\n\n## 三条必须先读懂的设计约束\n\n1. **只有 `deduct`（以及 `lock`）在热路径上**：Redis 只做计数准入，DB 只做单据做账，两边靠水位幂等结算对齐。\n2. **`sq` 含 `lq`**：`lq` 是已划拨未结算的信用额度。结算做 `sq -= δ` 且 `lq -= δ`；回收只做 `lq -= released`，`sq` 不动 —— 把回收写成 `sq += released` 会凭空多卖。\n3. **幂等键只在请求头 `x-request-no`**：长度 8..64、字符集 `[A-Za-z0-9-_]`。只读与运营接口不要求它，它们靠自身状态幂等。\n\n## 错误语义\n\n| HTTP | reason | 含义 |\n|---|---|---|\n| 412 | INSUFFICIENT_STOCK | 可售不足 |\n| 409 | BUCKET_CLOSED | 桶已关闭 |\n| 400 | DUPLICATE_CONFLICT | 幂等键被复用于不同参数 |\n| 409 | STATE_CONFLICT | 当前状态不允许该操作 |\n| 409 | LOCK_BUSY / LOCK_NOT_READY | 锁单忙 / 未就绪 |\n| 503 | OUTCOME_UNKNOWN | 写库超时、结果未知，必须用同一幂等键重放核对，不要换键重试 |\n| 400 | INVALID_ARGUMENT | 参数校验失败，message 里带字段名 |\n| 400 | REQUEST_NO_MISSING / REQUEST_NO_INVALID | 幂等键缺失或格式不合规 |\n| 429 | RATE_LIMITED | 被限流 |\n| 404 | NOT_FOUND | 库存/锁单不存在 |\n| 500 | INTERNAL | 内部错误 |\n\n## int64 的序列化\n\n用 protojson 编解码，`int64` 在 JSON 里是**字符串**（如 `\"123\"`），这是 proto 规范要求，不是笔误。\n\n\n错误码统一在 `api/inventory/v1/errors.proto` 定义，见 [错误码目录](/docs/errors.md)。"
+    "description": "Redis 分桶扣减 + PostgreSQL 合并结算的热点库存服务。\n\n## 三条必须先读懂的设计约束\n\n1. **只有 `deduct`（以及 `lock`）在热路径上**：Redis 只做计数准入，DB 只做单据做账，两边靠水位幂等结算对齐。\n2. **`sq` 含 `lq`**：`lq` 是已划拨未结算的信用额度。结算做 `sq -= δ` 且 `lq -= δ`；回收只做 `lq -= released`，`sq` 不动 —— 把回收写成 `sq += released` 会凭空多卖。\n3. **幂等键只在请求头 `x-request-no`**：长度 8..64、字符集 `[A-Za-z0-9-_]`。只读与运营接口不要求它，它们靠自身状态幂等。\n\n## int64 的序列化\n\n用 protojson 编解码，`int64` 在 JSON 里是**字符串**（如 `\"123\"`），这是 proto 规范要求，不是笔误。\n\n错误码统一在 `api/inventory/v1/errors.proto` 定义，见 [错误码目录](/docs/errors.md)。\n\n## 字段命名\n\n本文件里的字段用 proto 原名（snake_case）。protojson 解析时不区分 snake_case 与 lowerCamel，响应默认输出 lowerCamel —— 生成客户端时按你所用工具的规范来，别拿文档里的字段名去硬拼接。\n\n## 错误语义\n\n| HTTP | reason | 含义 |\n|---|---|---|\n| 400 | `DUPLICATE_CONFLICT` | 幂等键重复但请求体不一致 |\n| 400 | `INVALID_ARGUMENT` | 请求参数不合法（metadata.field 给出字段名） |\n| 400 | `REQUEST_NO_INVALID` | 幂等键格式非法（仅字母数字与 -_，长度 8..64） |\n| 400 | `REQUEST_NO_MISSING` | 缺少幂等键 x-request-no |\n| 404 | `NOT_FOUND` | 库存/锁单不存在 |\n| 409 | `LOCK_BUSY` | 库存行正忙（锁等待超时或死锁被回滚） |\n| 409 | `LOCK_NOT_READY` | 静默期未过，锁单还不到可回收时刻 |\n| 409 | `STATE_CONFLICT` | 单据状态不允许该操作（如已确认的单不能回滚） |\n| 412 | `INSUFFICIENT_STOCK` | 可售库存不足 |\n| 429 | `RATE_LIMITED` | 触发限流 |\n| 500 | `INTERNAL` | 内部错误（不可归因） |\n| 503 | `BUCKET_CLOSED` | 分桶已关闭（锁单进入结算） |\n| 503 | `OUTCOME_UNKNOWN` | 结局未知（事务提交结果无法判定） |\n\n完整目录（含 metadata 约定与使用纪律）见 [错误码目录](/docs/errors.md)。\n",
+    "version": "0.7.0"
   },
-  "servers": [
-    {
-      "url": "http://localhost:8000",
-      "description": "本地 / docker-compose"
-    }
-  ],
   "tags": [
     {
-      "name": "扣减"
+      "name": "扣减",
+      "description": "扣减、确认、回滚的热路径"
     },
     {
-      "name": "划拨"
+      "name": "划拨",
+      "description": "锁单/划拨与换发"
     },
     {
-      "name": "库存"
+      "name": "库存",
+      "description": "库存读写与人工调整"
     },
     {
-      "name": "运营"
+      "name": "运营",
+      "description": "关桶、回收、合并结算、交接"
     },
     {
-      "name": "对账"
+      "name": "对账",
+      "description": "锁单与库存对账"
     },
     {
-      "name": "排期"
+      "name": "排期",
+      "description": "自动划拨排期"
+    },
+    {
+      "name": "Inventory"
     }
   ],
+  "schemes": [
+    "http"
+  ],
+  "consumes": [
+    "application/json"
+  ],
+  "produces": [
+    "application/json"
+  ],
   "paths": {
-    "/api/v1/inventory/deduct": {
-      "post": {
-        "tags": [
-          "扣减"
-        ],
-        "summary": "扣减",
-        "description": "热路径：Redis 分桶准入 + DB 单据记账。bucket 路径不落明细行，db 路径落一行明细。\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `INSUFFICIENT_STOCK`（412）：可售库存不足\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `BUCKET_CLOSED`（503）：分桶已关闭（锁单进入结算）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
-        "parameters": [
-          {
-            "name": "x-request-no",
-            "in": "header",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 8,
-              "maxLength": 64,
-              "pattern": "^[A-Za-z0-9_-]+$"
-            },
-            "description": "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "成功",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DeductReply"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "参数校验失败 / 幂等键缺失或非法",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "库存或锁单不存在",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "412": {
-            "description": "可售不足",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "被限流",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "内部错误",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "RequestNo": []
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/DeductRequest"
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/inventory/confirm": {
-      "post": {
-        "tags": [
-          "扣减"
-        ],
-        "summary": "确认扣减",
-        "description": "把已扣减的单据置为确认终态。\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
-        "parameters": [
-          {
-            "name": "x-request-no",
-            "in": "header",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 8,
-              "maxLength": 64,
-              "pattern": "^[A-Za-z0-9_-]+$"
-            },
-            "description": "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "成功",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ConfirmReply"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "参数校验失败 / 幂等键缺失或非法",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "库存或锁单不存在",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "412": {
-            "description": "可售不足",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "被限流",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "内部错误",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "RequestNo": []
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ConfirmRequest"
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/inventory/rollback": {
-      "post": {
-        "tags": [
-          "扣减"
-        ],
-        "summary": "回滚扣减",
-        "description": "把已扣减的量归还到原池（bucket 归还桶，db 归还库存行）。\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
-        "parameters": [
-          {
-            "name": "x-request-no",
-            "in": "header",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 8,
-              "maxLength": 64,
-              "pattern": "^[A-Za-z0-9_-]+$"
-            },
-            "description": "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "成功",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RollbackReply"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "参数校验失败 / 幂等键缺失或非法",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "库存或锁单不存在",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "412": {
-            "description": "可售不足",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "被限流",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "内部错误",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "RequestNo": []
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/RollbackRequest"
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/inventory/lock": {
-      "post": {
-        "tags": [
-          "划拨"
-        ],
-        "summary": "创建锁单",
-        "description": "把库存的一部分额度划给一次活动：DB 记 lq，Redis 建桶。\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `INSUFFICIENT_STOCK`（412）：可售库存不足\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
-        "parameters": [
-          {
-            "name": "x-request-no",
-            "in": "header",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 8,
-              "maxLength": 64,
-              "pattern": "^[A-Za-z0-9_-]+$"
-            },
-            "description": "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "成功",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/LockReply"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "参数校验失败 / 幂等键缺失或非法",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "库存或锁单不存在",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "412": {
-            "description": "可售不足",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "被限流",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "内部错误",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "RequestNo": []
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/LockRequest"
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/inventory/{inventory_id}": {
-      "get": {
-        "tags": [
-          "库存"
-        ],
-        "summary": "查询库存",
-        "description": "只读，走 DB 状态读（FOR SHARE）；不要求幂等键，也不单独限流。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
-        "parameters": [
-          {
-            "name": "inventory_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "int64"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "成功",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GetReply"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "参数校验失败 / 幂等键缺失或非法",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "库存或锁单不存在",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "412": {
-            "description": "可售不足",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "被限流",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "内部错误",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": []
-      }
-    },
-    "/api/v1/inventory/lock/{lock_order_id}/close": {
-      "post": {
-        "tags": [
-          "运营"
-        ],
-        "summary": "关桶",
-        "description": "停止往桶里放新额度并进入静默期；静默期内仍允许落账。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
-        "parameters": [
-          {
-            "name": "lock_order_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "int64"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "成功",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CloseLockOrderReply"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "参数校验失败 / 幂等键缺失或非法",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "库存或锁单不存在",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "412": {
-            "description": "可售不足",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "被限流",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "内部错误",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CloseLockOrderRequest"
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/inventory/lock/{lock_order_id}/reclaim": {
-      "post": {
-        "tags": [
-          "运营"
-        ],
-        "summary": "回收",
-        "description": "静默期后把桶里剩余额度归还库存：只减 lq，sq 不动。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `LOCK_NOT_READY`（409）：静默期未过，锁单还不到可回收时刻\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
-        "parameters": [
-          {
-            "name": "lock_order_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "int64"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "成功",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ReclaimLockOrderReply"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "参数校验失败 / 幂等键缺失或非法",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "库存或锁单不存在",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "412": {
-            "description": "可售不足",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "被限流",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "内部错误",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ReclaimLockOrderRequest"
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/inventory/lock/{lock_order_id}/handoff": {
-      "post": {
-        "tags": [
-          "运营"
-        ],
-        "summary": "交接",
-        "description": "把未结算量继承给一个新锁单，旧锁单直接置回收态。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `LOCK_NOT_READY`（409）：静默期未过，锁单还不到可回收时刻\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
-        "parameters": [
-          {
-            "name": "lock_order_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "int64"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "成功",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HandoffLockOrderReply"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "参数校验失败 / 幂等键缺失或非法",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "库存或锁单不存在",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "412": {
-            "description": "可售不足",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "被限流",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "内部错误",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/HandoffLockOrderRequest"
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/inventory/lock/{lock_order_id}/buckets/rebuild": {
-      "post": {
-        "tags": [
-          "运营"
-        ],
-        "summary": "重建桶",
-        "description": "桶丢了（Redis 重启/被驱逐）时按 DB 水位重建，幂等。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
-        "parameters": [
-          {
-            "name": "lock_order_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "int64"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "成功",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RebuildBucketsReply"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "参数校验失败 / 幂等键缺失或非法",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "库存或锁单不存在",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "412": {
-            "description": "可售不足",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "被限流",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "内部错误",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/RebuildBucketsRequest"
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/inventory/lock/{lock_order_id}/reconcile": {
-      "post": {
-        "tags": [
-          "对账"
-        ],
-        "summary": "对账锁单",
-        "description": "只读只报不修；findings 为空表示一致。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
-        "parameters": [
-          {
-            "name": "lock_order_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "int64"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "成功",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ReconcileLockOrderReply"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "参数校验失败 / 幂等键缺失或非法",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "库存或锁单不存在",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "412": {
-            "description": "可售不足",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "被限流",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "内部错误",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ReconcileLockOrderRequest"
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/inventory/{inventory_id}/reconcile": {
-      "post": {
-        "tags": [
-          "对账"
-        ],
-        "summary": "对账库存",
-        "description": "核对 sq/wq/oq/lq 恒等式与各锁单；只读。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
-        "parameters": [
-          {
-            "name": "inventory_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "int64"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "成功",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ReconcileInventoryReply"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "参数校验失败 / 幂等键缺失或非法",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "库存或锁单不存在",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "412": {
-            "description": "可售不足",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "被限流",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "内部错误",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ReconcileInventoryRequest"
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/inventory/plans": {
-      "post": {
-        "tags": [
-          "排期"
-        ],
-        "summary": "建自动锁排期",
-        "description": "按周期自动建锁单。next_run_at 由一条认领语句原子推进（FOR UPDATE SKIP LOCKED），多实例安全。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
-        "parameters": [],
-        "responses": {
-          "200": {
-            "description": "成功",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CreateAutoLockPlanReply"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "参数校验失败 / 幂等键缺失或非法",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "库存或锁单不存在",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "412": {
-            "description": "可售不足",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "被限流",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "内部错误",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CreateAutoLockPlanRequest"
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/inventory": {
-      "post": {
-        "tags": [
-          "库存"
-        ],
-        "summary": "新建库存",
-        "description": "业务键 (tenant,sku,warehouse) 冲突时返回既有行并 created=false，不报错。\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
-        "parameters": [
-          {
-            "name": "x-request-no",
-            "in": "header",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 8,
-              "maxLength": 64,
-              "pattern": "^[A-Za-z0-9_-]+$"
-            },
-            "description": "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "成功",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AddInventoryReply"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "参数校验失败 / 幂等键缺失或非法",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "库存或锁单不存在",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "412": {
-            "description": "可售不足",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "被限流",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "内部错误",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "RequestNo": []
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AddInventoryRequest"
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/inventory/batch": {
-      "post": {
-        "tags": [
-          "库存"
-        ],
-        "summary": "批量新建库存",
-        "description": "逐条给结论（outcomes 与 items 等长）；一条脏数据不连坐整批。\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
-        "parameters": [
-          {
-            "name": "x-request-no",
-            "in": "header",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 8,
-              "maxLength": 64,
-              "pattern": "^[A-Za-z0-9_-]+$"
-            },
-            "description": "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "成功",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/BatchAddInventoryReply"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "参数校验失败 / 幂等键缺失或非法",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "库存或锁单不存在",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "412": {
-            "description": "可售不足",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "被限流",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "内部错误",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "RequestNo": []
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/BatchAddInventoryRequest"
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/inventory/batch-get": {
-      "post": {
-        "tags": [
-          "库存"
-        ],
-        "summary": "批量查询库存",
-        "description": "按 id 批量查；查不到的落 missing_ids，不伪造空行。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
-        "parameters": [],
-        "responses": {
-          "200": {
-            "description": "成功",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/BatchGetInventoryReply"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "参数校验失败 / 幂等键缺失或非法",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "库存或锁单不存在",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "412": {
-            "description": "可售不足",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "被限流",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "内部错误",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/BatchGetInventoryRequest"
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/inventory/adjust": {
-      "post": {
-        "tags": [
-          "库存"
-        ],
-        "summary": "人工调整",
-        "description": "唯一允许直接改 sq/wq/oq/lq 的入口：行锁 + 不变量校验 + 审计表留痕，三件事同一事务。\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
-        "parameters": [
-          {
-            "name": "x-request-no",
-            "in": "header",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "minLength": 8,
-              "maxLength": 64,
-              "pattern": "^[A-Za-z0-9_-]+$"
-            },
-            "description": "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "成功",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AdjustInventoryReply"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "参数校验失败 / 幂等键缺失或非法",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "库存或锁单不存在",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "412": {
-            "description": "可售不足",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "被限流",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "内部错误",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "RequestNo": []
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AdjustInventoryRequest"
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/inventory/{inventory_id}/merge": {
-      "post": {
-        "tags": [
-          "运营"
-        ],
-        "summary": "合并结算",
-        "description": "把该库存下所有生效锁单的未结算明细现在一次性搬进 DB，不等后台结算周期。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
-        "parameters": [
-          {
-            "name": "inventory_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "int64"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "成功",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/MergeInventoryReply"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "参数校验失败 / 幂等键缺失或非法",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "库存或锁单不存在",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "412": {
-            "description": "可售不足",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "被限流",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "内部错误",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/MergeInventoryRequest"
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/inventory/{inventory_id}/recycle": {
-      "post": {
-        "tags": [
-          "运营"
-        ],
-        "summary": "批量回收",
-        "description": "静默期已过的锁单现在收掉；inventory_id=0 表示全部。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
-        "parameters": [
-          {
-            "name": "inventory_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "int64"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "成功",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RecycleInventoryReply"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "参数校验失败 / 幂等键缺失或非法",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "库存或锁单不存在",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "412": {
-            "description": "可售不足",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "429": {
-            "description": "被限流",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "内部错误",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "security": [],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/RecycleInventoryRequest"
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/v1/auto-lock-plans": {
       "get": {
-        "tags": [
-          "排期"
-        ],
         "summary": "列出排期",
-        "description": "limit 0 取默认，上限 500。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "limit 0 取默认，上限 500。\n\n列出排期。\n路径不能挂在 /api/v1/inventory/ 下：GET /api/v1/inventory/{inventory_id} 会把\n\"plans\" 当成 inventory_id 解析，直接 400 CODEC（踩过）。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "operationId": "Inventory_ListAutoLockPlans",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/ListAutoLockPlansReply"
+            }
+          },
+          "400": {
+            "description": "参数校验失败 / 幂等键缺失或非法",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "404": {
+            "description": "库存或锁单不存在",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "409": {
+            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "412": {
+            "description": "可售不足",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "429": {
+            "description": "被限流",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "500": {
+            "description": "内部错误",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "503": {
+            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          }
+        },
         "parameters": [
           {
             "name": "limit",
             "in": "query",
             "required": false,
-            "schema": {
-              "type": "integer",
-              "format": "int32"
-            },
-            "description": "返回条数上限，0 取默认，上限 500"
+            "type": "integer",
+            "format": "int32"
           }
         ],
+        "tags": [
+          "排期"
+        ]
+      }
+    },
+    "/api/v1/inventory": {
+      "post": {
+        "summary": "新建库存",
+        "description": "业务键 (tenant,sku,warehouse) 冲突时返回既有行并 created=false，不报错。\n\n===== 阶段 6：库存维护 + 运营三件套（merge / recycle / adjust）=====\n新建库存行（业务键重复时返回现有行，created=false）\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "operationId": "Inventory_AddInventory",
         "responses": {
           "200": {
-            "description": "成功",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ListAutoLockPlansReply"
-                }
-              }
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/AddInventoryReply"
             }
           },
           "400": {
             "description": "参数校验失败 / 幂等键缺失或非法",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
+            "schema": {
+              "$ref": "#/definitions/Error"
             }
           },
           "404": {
             "description": "库存或锁单不存在",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
+            "schema": {
+              "$ref": "#/definitions/Error"
             }
           },
           "409": {
             "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
+            "schema": {
+              "$ref": "#/definitions/Error"
             }
           },
           "412": {
             "description": "可售不足",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
+            "schema": {
+              "$ref": "#/definitions/Error"
             }
           },
           "429": {
             "description": "被限流",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
+            "schema": {
+              "$ref": "#/definitions/Error"
             }
           },
           "500": {
             "description": "内部错误",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
+            "schema": {
+              "$ref": "#/definitions/Error"
             }
           },
           "503": {
             "description": "结果未知：写库超时，必须用同一幂等键重放核对",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
+            "schema": {
+              "$ref": "#/definitions/Error"
             }
           }
         },
-        "security": []
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/AddInventoryRequest"
+            }
+          },
+          {
+            "name": "x-request-no",
+            "description": "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。",
+            "in": "header",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "库存"
+        ]
+      }
+    },
+    "/api/v1/inventory/adjust": {
+      "post": {
+        "summary": "人工调整",
+        "description": "唯一允许直接改 sq/wq/oq/lq 的入口：行锁 + 不变量校验 + 审计表留痕，三件事同一事务。\n\n人工调整（唯一允许直接改 sq/wq/oq/lq 的入口，强制审计）\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
+        "operationId": "Inventory_AdjustInventory",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/AdjustInventoryReply"
+            }
+          },
+          "400": {
+            "description": "参数校验失败 / 幂等键缺失或非法",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "404": {
+            "description": "库存或锁单不存在",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "409": {
+            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "412": {
+            "description": "可售不足",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "429": {
+            "description": "被限流",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "500": {
+            "description": "内部错误",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "503": {
+            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/AdjustInventoryRequest"
+            }
+          },
+          {
+            "name": "x-request-no",
+            "description": "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。",
+            "in": "header",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "库存"
+        ]
+      }
+    },
+    "/api/v1/inventory/batch": {
+      "post": {
+        "summary": "批量新建库存",
+        "description": "逐条给结论（outcomes 与 items 等长）；一条脏数据不连坐整批。\n\n批量新建（逐条结论，不连坐）\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
+        "operationId": "Inventory_BatchAddInventory",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/BatchAddInventoryReply"
+            }
+          },
+          "400": {
+            "description": "参数校验失败 / 幂等键缺失或非法",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "404": {
+            "description": "库存或锁单不存在",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "409": {
+            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "412": {
+            "description": "可售不足",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "429": {
+            "description": "被限流",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "500": {
+            "description": "内部错误",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "503": {
+            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/BatchAddInventoryRequest"
+            }
+          },
+          {
+            "name": "x-request-no",
+            "description": "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。",
+            "in": "header",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "库存"
+        ]
+      }
+    },
+    "/api/v1/inventory/batch-get": {
+      "post": {
+        "summary": "批量查询库存",
+        "description": "按 id 批量查；查不到的落 missing_ids，不伪造空行。\n\n批量查询（按 id）\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "operationId": "Inventory_BatchGetInventory",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/BatchGetInventoryReply"
+            }
+          },
+          "400": {
+            "description": "参数校验失败 / 幂等键缺失或非法",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "404": {
+            "description": "库存或锁单不存在",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "409": {
+            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "412": {
+            "description": "可售不足",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "429": {
+            "description": "被限流",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "500": {
+            "description": "内部错误",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "503": {
+            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/BatchGetInventoryRequest"
+            }
+          }
+        ],
+        "tags": [
+          "库存"
+        ]
+      }
+    },
+    "/api/v1/inventory/confirm": {
+      "post": {
+        "summary": "确认扣减",
+        "description": "把已扣减的单据置为确认终态。\n\n支付确认：wq -> oq\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
+        "operationId": "Inventory_Confirm",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/ConfirmReply"
+            }
+          },
+          "400": {
+            "description": "参数校验失败 / 幂等键缺失或非法",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "404": {
+            "description": "库存或锁单不存在",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "409": {
+            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "412": {
+            "description": "可售不足",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "429": {
+            "description": "被限流",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "500": {
+            "description": "内部错误",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "503": {
+            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/ConfirmRequest"
+            }
+          },
+          {
+            "name": "x-request-no",
+            "description": "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。",
+            "in": "header",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "扣减"
+        ]
+      }
+    },
+    "/api/v1/inventory/deduct": {
+      "post": {
+        "summary": "扣减",
+        "description": "热路径：Redis 分桶准入 + DB 单据记账。bucket 路径不落明细行，db 路径落一行明细。\n\n下单扣减\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `INSUFFICIENT_STOCK`（412）：可售库存不足\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `BUCKET_CLOSED`（503）：分桶已关闭（锁单进入结算）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
+        "operationId": "Inventory_Deduct",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/DeductReply"
+            }
+          },
+          "400": {
+            "description": "参数校验失败 / 幂等键缺失或非法",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "404": {
+            "description": "库存或锁单不存在",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "409": {
+            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "412": {
+            "description": "可售不足",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "429": {
+            "description": "被限流",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "500": {
+            "description": "内部错误",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "503": {
+            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/DeductRequest"
+            }
+          },
+          {
+            "name": "x-request-no",
+            "description": "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。",
+            "in": "header",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "扣减"
+        ]
+      }
+    },
+    "/api/v1/inventory/lock": {
+      "post": {
+        "summary": "创建锁单",
+        "description": "把库存的一部分额度划给一次活动：DB 记 lq，Redis 建桶。\n\n预锁库存：sq 不动，lq 增加，初始化 Redis 分桶\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `INSUFFICIENT_STOCK`（412）：可售库存不足\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
+        "operationId": "Inventory_Lock",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/LockReply"
+            }
+          },
+          "400": {
+            "description": "参数校验失败 / 幂等键缺失或非法",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "404": {
+            "description": "库存或锁单不存在",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "409": {
+            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "412": {
+            "description": "可售不足",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "429": {
+            "description": "被限流",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "500": {
+            "description": "内部错误",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "503": {
+            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/LockRequest"
+            }
+          },
+          {
+            "name": "x-request-no",
+            "description": "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。",
+            "in": "header",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "划拨"
+        ]
+      }
+    },
+    "/api/v1/inventory/lock/{lock_order_id}/buckets/rebuild": {
+      "post": {
+        "summary": "重建桶",
+        "description": "桶丢了（Redis 重启/被驱逐）时按 DB 水位重建，幂等。\n\n桶重建：以 DB 事实为准恢复桶（桶被驱逐/Redis 丢数据时用）。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "operationId": "Inventory_RebuildBuckets",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/RebuildBucketsReply"
+            }
+          },
+          "400": {
+            "description": "参数校验失败 / 幂等键缺失或非法",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "404": {
+            "description": "库存或锁单不存在",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "409": {
+            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "412": {
+            "description": "可售不足",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "429": {
+            "description": "被限流",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "500": {
+            "description": "内部错误",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "503": {
+            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "lock_order_id",
+            "in": "path",
+            "required": true,
+            "type": "string",
+            "format": "int64"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/RebuildBucketsBody"
+            }
+          }
+        ],
+        "tags": [
+          "运营"
+        ]
+      }
+    },
+    "/api/v1/inventory/lock/{lock_order_id}/close": {
+      "post": {
+        "summary": "关桶",
+        "description": "停止往桶里放新额度并进入静默期；静默期内仍允许落账。\n\n关桶：此后不再有新请求走这个锁单的桶路径，静默期内仍允许在途落账。\n幂等：已关/已回收都返回当前状态，不报错。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "operationId": "Inventory_CloseLockOrder",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/CloseLockOrderReply"
+            }
+          },
+          "400": {
+            "description": "参数校验失败 / 幂等键缺失或非法",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "404": {
+            "description": "库存或锁单不存在",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "409": {
+            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "412": {
+            "description": "可售不足",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "429": {
+            "description": "被限流",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "500": {
+            "description": "内部错误",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "503": {
+            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "lock_order_id",
+            "in": "path",
+            "required": true,
+            "type": "string",
+            "format": "int64"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/CloseLockOrderBody"
+            }
+          }
+        ],
+        "tags": [
+          "运营"
+        ]
+      }
+    },
+    "/api/v1/inventory/lock/{lock_order_id}/handoff": {
+      "post": {
+        "summary": "交接",
+        "description": "把未结算量继承给一个新锁单，旧锁单直接置回收态。\n\n交接：把已关桶锁单的剩余额度转给新锁单，lq 不动。前置同回收（已关桶 + 静默期已过）。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `LOCK_NOT_READY`（409）：静默期未过，锁单还不到可回收时刻\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "operationId": "Inventory_HandoffLockOrder",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/HandoffLockOrderReply"
+            }
+          },
+          "400": {
+            "description": "参数校验失败 / 幂等键缺失或非法",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "404": {
+            "description": "库存或锁单不存在",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "409": {
+            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "412": {
+            "description": "可售不足",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "429": {
+            "description": "被限流",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "500": {
+            "description": "内部错误",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "503": {
+            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "lock_order_id",
+            "in": "path",
+            "required": true,
+            "type": "string",
+            "format": "int64"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/HandoffLockOrderBody"
+            }
+          }
+        ],
+        "tags": [
+          "运营"
+        ]
+      }
+    },
+    "/api/v1/inventory/lock/{lock_order_id}/reclaim": {
+      "post": {
+        "summary": "回收",
+        "description": "静默期后把桶里剩余额度归还库存：只减 lq，sq 不动。\n\n回收：静默期后结算最后一批，把未售出的额度从 lq 摘掉。\n静默期未过返回 409 LOCK_NOT_READY（语义是\"稍后重试\"，不是失败）。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `LOCK_NOT_READY`（409）：静默期未过，锁单还不到可回收时刻\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "operationId": "Inventory_ReclaimLockOrder",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/ReclaimLockOrderReply"
+            }
+          },
+          "400": {
+            "description": "参数校验失败 / 幂等键缺失或非法",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "404": {
+            "description": "库存或锁单不存在",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "409": {
+            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "412": {
+            "description": "可售不足",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "429": {
+            "description": "被限流",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "500": {
+            "description": "内部错误",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "503": {
+            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "lock_order_id",
+            "in": "path",
+            "required": true,
+            "type": "string",
+            "format": "int64"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/ReclaimLockOrderBody"
+            }
+          }
+        ],
+        "tags": [
+          "运营"
+        ]
+      }
+    },
+    "/api/v1/inventory/lock/{lock_order_id}/reconcile": {
+      "post": {
+        "summary": "对账锁单",
+        "description": "只读只报不修；findings 为空表示一致。\n\n===== 阶段 5：对账与排期自动锁 =====\n对账是只读的：发现差异只报告，不自动修。自动修会把\"有人直连改库\"这类\n需要人看的证据擦掉。修账动作只允许 rebuild（以 DB 为准恢复缓存）。\n对账一张锁单：DB 账目 + Redis 桶余量\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "operationId": "Inventory_ReconcileLockOrder",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/ReconcileLockOrderReply"
+            }
+          },
+          "400": {
+            "description": "参数校验失败 / 幂等键缺失或非法",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "404": {
+            "description": "库存或锁单不存在",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "409": {
+            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "412": {
+            "description": "可售不足",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "429": {
+            "description": "被限流",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "500": {
+            "description": "内部错误",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "503": {
+            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "lock_order_id",
+            "in": "path",
+            "required": true,
+            "type": "string",
+            "format": "int64"
+          }
+        ],
+        "tags": [
+          "对账"
+        ]
+      }
+    },
+    "/api/v1/inventory/plans": {
+      "post": {
+        "summary": "建自动锁排期",
+        "description": "按周期自动建锁单。next_run_at 由一条认领语句原子推进（FOR UPDATE SKIP LOCKED），多实例安全。\n\n建一条排期自动划拨（到点才建锁单，不提前冻结额度）\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "operationId": "Inventory_CreateAutoLockPlan",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/CreateAutoLockPlanReply"
+            }
+          },
+          "400": {
+            "description": "参数校验失败 / 幂等键缺失或非法",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "404": {
+            "description": "库存或锁单不存在",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "409": {
+            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "412": {
+            "description": "可售不足",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "429": {
+            "description": "被限流",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "500": {
+            "description": "内部错误",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "503": {
+            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/CreateAutoLockPlanRequest"
+            }
+          }
+        ],
+        "tags": [
+          "排期"
+        ]
+      }
+    },
+    "/api/v1/inventory/rollback": {
+      "post": {
+        "summary": "回滚扣减",
+        "description": "把已扣减的量归还到原池（bucket 归还桶，db 归还库存行）。\n\n取消回补：wq/oq -> sq\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
+        "operationId": "Inventory_Rollback",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/RollbackReply"
+            }
+          },
+          "400": {
+            "description": "参数校验失败 / 幂等键缺失或非法",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "404": {
+            "description": "库存或锁单不存在",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "409": {
+            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "412": {
+            "description": "可售不足",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "429": {
+            "description": "被限流",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "500": {
+            "description": "内部错误",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "503": {
+            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/RollbackRequest"
+            }
+          },
+          {
+            "name": "x-request-no",
+            "description": "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。",
+            "in": "header",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "扣减"
+        ]
+      }
+    },
+    "/api/v1/inventory/{inventory_id}": {
+      "get": {
+        "summary": "查询库存",
+        "description": "只读，走 DB 状态读（FOR SHARE）；不要求幂等键，也不单独限流。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "operationId": "Inventory_Get",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/GetReply"
+            }
+          },
+          "400": {
+            "description": "参数校验失败 / 幂等键缺失或非法",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "404": {
+            "description": "库存或锁单不存在",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "409": {
+            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "412": {
+            "description": "可售不足",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "429": {
+            "description": "被限流",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "500": {
+            "description": "内部错误",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "503": {
+            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "inventory_id",
+            "in": "path",
+            "required": true,
+            "type": "string",
+            "format": "int64"
+          }
+        ],
+        "tags": [
+          "库存"
+        ]
+      }
+    },
+    "/api/v1/inventory/{inventory_id}/merge": {
+      "post": {
+        "summary": "合并结算",
+        "description": "把该库存下所有生效锁单的未结算明细现在一次性搬进 DB，不等后台结算周期。\n\n合并结算：把该库存下所有生效锁单的未结算明细现在就搬进 DB\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "operationId": "Inventory_MergeInventory",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/MergeInventoryReply"
+            }
+          },
+          "400": {
+            "description": "参数校验失败 / 幂等键缺失或非法",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "404": {
+            "description": "库存或锁单不存在",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "409": {
+            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "412": {
+            "description": "可售不足",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "429": {
+            "description": "被限流",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "500": {
+            "description": "内部错误",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "503": {
+            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "inventory_id",
+            "in": "path",
+            "required": true,
+            "type": "string",
+            "format": "int64"
+          }
+        ],
+        "tags": [
+          "运营"
+        ]
+      }
+    },
+    "/api/v1/inventory/{inventory_id}/reconcile": {
+      "post": {
+        "summary": "对账库存",
+        "description": "核对 sq/wq/oq/lq 恒等式与各锁单；只读。\n\n对账一个库存：inventory.lq 是否等于所有未终态锁单的剩余额度之和\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "operationId": "Inventory_ReconcileInventory",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/ReconcileInventoryReply"
+            }
+          },
+          "400": {
+            "description": "参数校验失败 / 幂等键缺失或非法",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "404": {
+            "description": "库存或锁单不存在",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "409": {
+            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "412": {
+            "description": "可售不足",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "429": {
+            "description": "被限流",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "500": {
+            "description": "内部错误",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "503": {
+            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "inventory_id",
+            "in": "path",
+            "required": true,
+            "type": "string",
+            "format": "int64"
+          }
+        ],
+        "tags": [
+          "对账"
+        ]
+      }
+    },
+    "/api/v1/inventory/{inventory_id}/recycle": {
+      "post": {
+        "summary": "批量回收",
+        "description": "静默期已过的锁单现在收掉；inventory_id=0 表示全部。\n\n批量回收：静默期已过的锁单现在收掉（inventory_id=0 表示全部）\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "operationId": "Inventory_RecycleInventory",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/RecycleInventoryReply"
+            }
+          },
+          "400": {
+            "description": "参数校验失败 / 幂等键缺失或非法",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "404": {
+            "description": "库存或锁单不存在",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "409": {
+            "description": "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "412": {
+            "description": "可售不足",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "429": {
+            "description": "被限流",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "500": {
+            "description": "内部错误",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          },
+          "503": {
+            "description": "结果未知：写库超时，必须用同一幂等键重放核对",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "inventory_id",
+            "description": "0 表示\"所有库存\"；非 0 只收该库存下的锁单",
+            "in": "path",
+            "required": true,
+            "type": "string",
+            "format": "int64"
+          },
+          {
+            "name": "released",
+            "in": "query",
+            "required": false,
+            "type": "string",
+            "format": "int64"
+          }
+        ],
+        "tags": [
+          "运营"
+        ]
       }
     }
   },
-  "components": {
-    "schemas": {
-      "DeductRequest": {
-        "type": "object",
-        "required": [
-          "tenant_id",
-          "sku_id",
-          "warehouse_id",
-          "order_no",
-          "quantity"
-        ],
-        "properties": {
-          "tenant_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "sku_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "warehouse_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "quantity": {
-            "type": "string",
-            "format": "int64",
-            "description": "单次上限 1000000"
-          },
-          "order_no": {
-            "type": "string",
-            "description": "业务单号；同一单号只能扣一次"
-          }
+  "definitions": {
+    "AddInventoryItem": {
+      "type": "object",
+      "properties": {
+        "tenant_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "sku_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "warehouse_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "sq": {
+          "type": "string",
+          "format": "int64",
+          "title": "sq 是含划拨的总可售；wq 是预扣。两者都必须非负。"
+        },
+        "wq": {
+          "type": "string",
+          "format": "int64"
         }
-      },
-      "DeductReply": {
-        "type": "object",
-        "properties": {
-          "request_no": {
-            "type": "string",
-            "description": "回显的幂等键"
-          },
-          "path": {
-            "type": "string",
-            "description": "bucket 或 db：这次走的是哪条路径"
-          },
-          "quantity": {
-            "type": "string",
-            "format": "int64"
-          },
-          "remaining": {
-            "type": "string",
-            "format": "int64",
-            "description": "扣减后该池余量"
-          }
+      }
+    },
+    "AddInventoryReply": {
+      "type": "object",
+      "properties": {
+        "inventory_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "created": {
+          "type": "boolean"
+        },
+        "sq": {
+          "type": "string",
+          "format": "int64"
+        },
+        "wq": {
+          "type": "string",
+          "format": "int64"
+        },
+        "oq": {
+          "type": "string",
+          "format": "int64"
+        },
+        "lq": {
+          "type": "string",
+          "format": "int64"
+        },
+        "version": {
+          "type": "string",
+          "format": "int64"
         }
-      },
-      "ConfirmRequest": {
-        "type": "object",
-        "required": [
-          "deduction_request_no"
-        ],
-        "properties": {
-          "order_no": {
-            "type": "string",
-            "description": "可空"
-          },
-          "deduction_request_no": {
-            "type": "string",
-            "description": "要确认的扣减请求号"
-          }
+      }
+    },
+    "AddInventoryRequest": {
+      "type": "object",
+      "properties": {
+        "tenant_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "sku_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "warehouse_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "sq": {
+          "type": "string",
+          "format": "int64"
+        },
+        "wq": {
+          "type": "string",
+          "format": "int64"
         }
-      },
-      "ConfirmReply": {
-        "type": "object",
-        "properties": {
-          "request_no": {
-            "type": "string"
-          },
-          "quantity": {
-            "type": "string",
-            "format": "int64"
-          }
+      }
+    },
+    "AdjustInventoryReply": {
+      "type": "object",
+      "properties": {
+        "inventory_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "sq": {
+          "type": "string",
+          "format": "int64"
+        },
+        "wq": {
+          "type": "string",
+          "format": "int64"
+        },
+        "oq": {
+          "type": "string",
+          "format": "int64"
+        },
+        "lq": {
+          "type": "string",
+          "format": "int64"
+        },
+        "sq_delta": {
+          "type": "string",
+          "format": "int64"
+        },
+        "wq_delta": {
+          "type": "string",
+          "format": "int64"
+        },
+        "oq_delta": {
+          "type": "string",
+          "format": "int64"
+        },
+        "lq_delta": {
+          "type": "string",
+          "format": "int64"
         }
-      },
-      "RollbackRequest": {
-        "type": "object",
-        "required": [
-          "deduction_request_no"
-        ],
-        "properties": {
-          "order_no": {
-            "type": "string",
-            "description": "可空"
-          },
-          "deduction_request_no": {
-            "type": "string",
-            "description": "要回滚的扣减请求号"
-          }
+      }
+    },
+    "AdjustInventoryRequest": {
+      "type": "object",
+      "properties": {
+        "inventory_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "operator": {
+          "type": "string",
+          "title": "操作人（工号/邮箱），审计必填"
+        },
+        "reason": {
+          "type": "string",
+          "title": "调整原因，审计必填；对账发现差异时靠它追责"
+        },
+        "sq_delta": {
+          "type": "string",
+          "format": "int64"
+        },
+        "wq_delta": {
+          "type": "string",
+          "format": "int64"
+        },
+        "oq_delta": {
+          "type": "string",
+          "format": "int64"
+        },
+        "lq_delta": {
+          "type": "string",
+          "format": "int64"
         }
-      },
-      "RollbackReply": {
-        "type": "object",
-        "properties": {
-          "request_no": {
-            "type": "string"
-          },
-          "quantity": {
-            "type": "string",
-            "format": "int64",
-            "description": "归还的数量"
-          }
+      }
+    },
+    "AutoLockPlan": {
+      "type": "object",
+      "properties": {
+        "plan_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "inventory_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "lock_quantity": {
+          "type": "string",
+          "format": "int64"
+        },
+        "bucket_size": {
+          "type": "string",
+          "format": "int64"
+        },
+        "interval_seconds": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "next_run_at_unix": {
+          "type": "string",
+          "format": "int64"
+        },
+        "last_run_at_unix": {
+          "type": "string",
+          "format": "int64"
+        },
+        "last_lock_order_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "last_error": {
+          "type": "string"
         }
-      },
-      "LockRequest": {
-        "type": "object",
-        "required": [
-          "inventory_id",
-          "lock_quantity"
-        ],
-        "properties": {
-          "inventory_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "lock_quantity": {
-            "type": "string",
-            "format": "int64",
-            "description": "划拨量，>0"
-          },
-          "bucket_size": {
-            "type": "string",
-            "format": "int64",
-            "description": "每桶容量；0 表示按 10 桶均分。派生桶数上限 4096"
-          }
-        }
-      },
-      "LockReply": {
-        "type": "object",
-        "properties": {
-          "lock_order_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "lock_quantity": {
-            "type": "string",
-            "format": "int64"
-          }
-        }
-      },
-      "GetReply": {
-        "type": "object",
-        "properties": {
-          "inventory_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "sq": {
-            "type": "string",
-            "format": "int64",
-            "description": "总可售，含已划拨"
-          },
-          "wq": {
-            "type": "string",
-            "format": "int64",
-            "description": "预扣"
-          },
-          "oq": {
-            "type": "string",
-            "format": "int64",
-            "description": "已出库"
-          },
-          "lq": {
-            "type": "string",
-            "format": "int64",
-            "description": "已划拨未结算的信用额度，是 sq 的子集"
-          },
-          "db_sellable": {
-            "type": "string",
-            "format": "int64",
-            "description": "sq-lq；只有这部分能走普通 DB 扣减"
-          },
-          "version": {
-            "type": "string",
-            "format": "int64"
-          }
-        }
-      },
-      "CloseLockOrderRequest": {
-        "type": "object",
-        "properties": {
-          "lock_order_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "hold_for_handoff": {
-            "type": "boolean",
-            "description": "true = 声明这单要交接：自动回收跳过它，等人工 handoff"
-          }
-        }
-      },
-      "CloseLockOrderReply": {
-        "type": "object",
-        "properties": {
-          "lock_order_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "status": {
-            "type": "integer",
-            "format": "int32",
-            "description": "锁单状态：1=active，2=closed，3=reclaimed（protojson 里是枚举名字符串，这里按整数记录）"
-          },
-          "lock_quantity": {
-            "type": "string",
-            "format": "int64",
-            "description": "锁单当前锁定总量（含已结算）"
-          },
-          "settled_quantity": {
-            "type": "string",
-            "format": "int64",
-            "description": "已结算量（明细里已落账的 δ 累计）"
-          },
-          "hold_for_handoff": {
-            "type": "boolean",
-            "description": "true = 声明这单要交接：自动回收跳过它，等人工 handoff"
-          }
-        }
-      },
-      "ReclaimLockOrderRequest": {
-        "type": "object",
-        "properties": {
-          "lock_order_id": {
-            "type": "string",
-            "format": "int64"
-          }
-        }
-      },
-      "ReclaimLockOrderReply": {
-        "type": "object",
-        "properties": {
-          "lock_order_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "settled_quantity": {
-            "type": "string",
-            "format": "int64",
-            "description": "已结算量（明细里已落账的 δ 累计）"
-          },
-          "released_quantity": {
-            "type": "string",
-            "format": "int64",
-            "description": "本次回收归还的额度（只减 lq，s 不动）"
-          },
-          "remaining_lq": {
-            "type": "string",
-            "format": "int64",
-            "description": "回收后该库存的剩余划拨额度"
-          }
-        }
-      },
-      "HandoffLockOrderRequest": {
-        "type": "object",
-        "properties": {
-          "lock_order_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "bucket_size": {
-            "type": "string",
-            "format": "int64",
-            "description": "继承时重建桶的粒度，0 表示沿用"
-          }
-        }
-      },
-      "HandoffLockOrderReply": {
-        "type": "object",
-        "properties": {
-          "from_lock_order_id": {
-            "type": "string",
-            "format": "int64",
-            "description": "源锁单（被交接的）"
-          },
-          "to_lock_order_id": {
-            "type": "string",
-            "format": "int64",
-            "description": "新锁单（接手锁定的）"
-          },
-          "carried_quantity": {
-            "type": "string",
-            "format": "int64",
-            "description": "继承的未结算量"
-          }
-        }
-      },
-      "RebuildBucketsRequest": {
-        "type": "object",
-        "properties": {
-          "lock_order_id": {
-            "type": "string",
-            "format": "int64"
-          }
-        }
-      },
-      "RebuildBucketsReply": {
-        "type": "object",
-        "properties": {
-          "lock_order_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "buckets": {
-            "type": "integer",
-            "format": "int32",
-            "description": "重建出的桶数"
-          },
-          "total_quantity": {
-            "type": "string",
-            "format": "int64",
-            "description": "该锁单重建后的总锁定库存"
-          }
-        }
-      },
-      "ReconcileLockOrderRequest": {
-        "type": "object",
-        "properties": {
-          "lock_order_id": {
-            "type": "string",
-            "format": "int64"
-          }
-        }
-      },
-      "ReconcileLockOrderReply": {
-        "type": "object",
-        "properties": {
-          "lock_order_id": {
-            "type": "string",
-            "format": "int64",
-            "description": "锁单 id"
-          },
-          "ok": {
-            "type": "boolean",
-            "description": "只报不修：true 表示没发现问题"
-          },
-          "findings": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/ReconcileFinding"
-            }
-          },
-          "detail_quantity": {
-            "type": "string",
-            "format": "int64",
-            "description": "明细表按单据统计的量"
-          },
-          "settled_quantity": {
-            "type": "string",
-            "format": "int64",
-            "description": "已结算量（明细里已落账的 δ 累计）"
-          },
-          "lock_quantity": {
-            "type": "string",
-            "format": "int64",
-            "description": "锁单当前锁定总量（含已结算）"
-          },
-          "bucket_remaining": {
-            "type": "string",
-            "format": "int64",
-            "description": "各桶剩余量之和"
-          },
-          "status": {
-            "type": "integer",
-            "format": "int32",
-            "description": "锁单状态"
-          }
-        }
-      },
-      "ReconcileInventoryRequest": {
-        "type": "object",
-        "properties": {
-          "inventory_id": {
-            "type": "string",
-            "format": "int64"
-          }
-        }
-      },
-      "ReconcileInventoryReply": {
-        "type": "object",
-        "properties": {
-          "inventory_id": {
-            "type": "string",
-            "format": "int64",
-            "description": "库存 id"
-          },
-          "ok": {
-            "type": "boolean",
-            "description": "只报不修：true 表示没发现问题"
-          },
-          "lq": {
-            "type": "string",
-            "format": "int64",
-            "description": "DB 里的 lq"
-          },
-          "expected_lq": {
-            "type": "string",
-            "format": "int64",
-            "description": "按桶剩余量推算出的 lq"
-          },
-          "sq": {
-            "type": "string",
-            "format": "int64",
-            "description": "DB 里的 sq（含 lq）"
-          },
-          "findings": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/ReconcileFinding"
-            }
-          }
-        }
-      },
-      "CreateAutoLockPlanRequest": {
-        "type": "object",
-        "required": [
-          "inventory_id",
-          "lock_quantity",
-          "interval_seconds"
-        ],
-        "properties": {
-          "inventory_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "lock_quantity": {
-            "type": "string",
-            "format": "int64"
-          },
-          "bucket_size": {
-            "type": "string",
-            "format": "int64"
-          },
-          "interval_seconds": {
-            "type": "string",
-            "format": "int64",
-            "description": "周期秒数，60 .. 2592000"
-          },
-          "enabled": {
-            "type": "boolean",
-            "description": "是否参与排期执行"
-          }
-        }
-      },
-      "CreateAutoLockPlanReply": {
-        "type": "object",
-        "properties": {
-          "plan": {
-            "$ref": "#/components/schemas/AutoLockPlan",
-            "description": "新建的排期计划"
-          }
-        }
-      },
-      "ListAutoLockPlansReply": {
-        "type": "object",
-        "properties": {
-          "plans": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/AutoLockPlan"
-            }
-          }
-        }
-      },
-      "AddInventoryRequest": {
-        "type": "object",
-        "required": [
-          "tenant_id",
-          "sku_id",
-          "warehouse_id"
-        ],
-        "properties": {
-          "tenant_id": {
-            "type": "string",
-            "format": "int64",
-            "description": ">0"
-          },
-          "sku_id": {
-            "type": "string",
-            "format": "int64",
-            "description": ">0"
-          },
-          "warehouse_id": {
-            "type": "string",
-            "format": "int64",
-            "description": ">0"
-          },
-          "sq": {
-            "type": "string",
-            "format": "int64",
-            "description": ">=0，总可售"
-          },
-          "wq": {
-            "type": "string",
-            "format": "int64",
-            "description": ">=0，预扣"
-          }
-        }
-      },
-      "AddInventoryReply": {
-        "type": "object",
-        "properties": {
-          "inventory_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "created": {
-            "type": "boolean",
-            "description": "false 表示业务键已存在，返回的是既有行"
-          },
-          "sq": {
-            "type": "string",
-            "format": "int64"
-          },
-          "wq": {
-            "type": "string",
-            "format": "int64"
-          },
-          "oq": {
-            "type": "string",
-            "format": "int64"
-          },
-          "lq": {
-            "type": "string",
-            "format": "int64"
-          },
-          "version": {
-            "type": "string",
-            "format": "int64"
-          }
-        }
-      },
-      "AddInventoryItem": {
-        "type": "object",
-        "properties": {
-          "tenant_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "sku_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "warehouse_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "sq": {
-            "type": "string",
-            "format": "int64"
-          },
-          "wq": {
-            "type": "string",
-            "format": "int64"
-          }
-        }
-      },
-      "BatchAddInventoryRequest": {
-        "type": "object",
-        "required": [
-          "items"
-        ],
-        "properties": {
+      }
+    },
+    "BatchAddInventoryReply": {
+      "type": "object",
+      "properties": {
+        "outcomes": {
+          "type": "array",
           "items": {
-            "type": "array",
-            "maxItems": 200,
-            "items": {
-              "$ref": "#/components/schemas/AddInventoryItem"
-            }
-          }
-        }
-      },
-      "BatchAddOutcome": {
-        "type": "object",
-        "properties": {
-          "inventory_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "created": {
-            "type": "boolean"
-          },
-          "error": {
-            "type": "string",
-            "description": "逐条失败原因；空表示成功。一条失败不影响其它条目"
-          }
-        }
-      },
-      "BatchAddInventoryReply": {
-        "type": "object",
-        "properties": {
-          "outcomes": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/BatchAddOutcome"
-            }
-          },
-          "created_count": {
-            "type": "integer",
-            "format": "int32"
-          },
-          "existing_count": {
-            "type": "integer",
-            "format": "int32"
-          }
-        }
-      },
-      "BatchGetInventoryRequest": {
-        "type": "object",
-        "required": [
-          "inventory_ids"
-        ],
-        "properties": {
-          "inventory_ids": {
-            "type": "array",
-            "maxItems": 200,
-            "items": {
-              "type": "string",
-              "format": "int64"
-            }
-          }
-        }
-      },
-      "BatchGetInventoryReply": {
-        "type": "object",
-        "properties": {
-          "inventories": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/GetReply"
-            }
-          },
-          "missing_ids": {
-            "type": "array",
-            "description": "没查到的 id；服务端不伪造空行",
-            "items": {
-              "type": "string",
-              "format": "int64"
-            }
-          }
-        }
-      },
-      "AdjustInventoryRequest": {
-        "type": "object",
-        "required": [
-          "inventory_id",
-          "operator",
-          "reason"
-        ],
-        "properties": {
-          "inventory_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "operator": {
-            "type": "string",
-            "description": "操作人（工号/邮箱），审计必填，<=64"
-          },
-          "reason": {
-            "type": "string",
-            "description": "调整原因，审计必填，<=200"
-          },
-          "sq_delta": {
-            "type": "string",
-            "format": "int64",
-            "description": "|delta| <= 1e9"
-          },
-          "wq_delta": {
-            "type": "string",
-            "format": "int64"
-          },
-          "oq_delta": {
-            "type": "string",
-            "format": "int64"
-          },
-          "lq_delta": {
-            "type": "string",
-            "format": "int64",
-            "description": "调整后必须满足 0 <= lq <= sq"
-          }
-        }
-      },
-      "AdjustInventoryReply": {
-        "type": "object",
-        "properties": {
-          "inventory_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "sq": {
-            "type": "string",
-            "format": "int64",
-            "description": "调整后"
-          },
-          "wq": {
-            "type": "string",
-            "format": "int64"
-          },
-          "oq": {
-            "type": "string",
-            "format": "int64"
-          },
-          "lq": {
-            "type": "string",
-            "format": "int64"
-          },
-          "sq_delta": {
-            "type": "string",
-            "format": "int64"
-          },
-          "wq_delta": {
-            "type": "string",
-            "format": "int64"
-          },
-          "oq_delta": {
-            "type": "string",
-            "format": "int64"
-          },
-          "lq_delta": {
-            "type": "string",
-            "format": "int64"
-          }
-        }
-      },
-      "MergeInventoryRequest": {
-        "type": "object",
-        "properties": {
-          "inventory_id": {
-            "type": "string",
-            "format": "int64"
-          }
-        }
-      },
-      "MergeOutcome": {
-        "type": "object",
-        "properties": {
-          "lock_order_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "delta": {
-            "type": "string",
-            "format": "int64",
-            "description": "本次搬进 DB 的量"
-          },
-          "error": {
-            "type": "string"
-          }
-        }
-      },
-      "MergeInventoryReply": {
-        "type": "object",
-        "properties": {
-          "inventory_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "lock_orders": {
-            "type": "integer",
-            "format": "int32",
-            "description": "涉及的锁单数"
-          },
-          "delta": {
-            "type": "string",
-            "format": "int64"
-          },
-          "outcomes": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/MergeOutcome"
-            }
-          }
-        }
-      },
-      "RecycleInventoryRequest": {
-        "type": "object",
-        "properties": {
-          "inventory_id": {
-            "type": "string",
-            "format": "int64",
-            "description": "0 表示全部"
-          },
-          "released": {
-            "type": "string",
-            "format": "int64",
-            "description": "保留字段，当前忽略"
-          }
-        }
-      },
-      "RecycleOutcome": {
-        "type": "object",
-        "properties": {
-          "lock_order_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "settled": {
-            "type": "string",
-            "format": "int64",
-            "description": "已结算量"
-          },
-          "released": {
-            "type": "string",
-            "format": "int64",
-            "description": "归还的额度"
-          },
-          "error": {
-            "type": "string"
-          }
-        }
-      },
-      "RecycleInventoryReply": {
-        "type": "object",
-        "properties": {
-          "inventory_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "count": {
-            "type": "integer",
-            "format": "int32"
-          },
-          "released": {
-            "type": "string",
-            "format": "int64"
-          },
-          "outcomes": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/RecycleOutcome"
-            }
-          }
-        }
-      },
-      "Error": {
-        "type": "object",
-        "properties": {
-          "code": {
-            "type": "integer",
-            "format": "int32",
-            "description": "业务码"
-          },
-          "reason": {
-            "type": "string",
-            "description": "大写下划线代号，如 INSUFFICIENT_STOCK"
-          },
-          "message": {
-            "type": "string",
-            "description": "人读信息；字段名同时也在 metadata.field 里（机器应读 metadata，不要解析这句话）"
-          },
-          "metadata": {
             "type": "object",
-            "additionalProperties": {
-              "type": "string"
-            },
-            "description": "机器可读的结构化字段。已知 key：\n- `field`：出错字段名（INVALID_ARGUMENT / REQUEST_NO_MISSING / REQUEST_NO_INVALID）\n- `retry_after`：建议退避秒数，整数 ≥ 1（LOCK_NOT_READY / RATE_LIMITED / BUCKET_CLOSED）"
+            "$ref": "#/definitions/BatchAddOutcome"
           }
         },
-        "example": {
-          "code": 409,
-          "reason": "LOCK_NOT_READY",
-          "message": "静默期未过，稍后重试",
-          "metadata": {
-            "retry_after": "7"
-          }
+        "created_count": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "existing_count": {
+          "type": "integer",
+          "format": "int32"
         }
-      },
-      "ErrorReason": {
-        "type": "string",
-        "title": "ErrorReason",
-        "description": "错误码目录。调用方按 reason 分支；完整语义见 /docs/errors.md。",
-        "enum": [
-          "INSUFFICIENT_STOCK",
-          "BUCKET_CLOSED",
-          "DUPLICATE_CONFLICT",
-          "OUTCOME_UNKNOWN",
-          "NOT_FOUND",
-          "STATE_CONFLICT",
-          "INVALID_ARGUMENT",
-          "LOCK_NOT_READY",
-          "LOCK_BUSY",
-          "REQUEST_NO_MISSING",
-          "REQUEST_NO_INVALID",
-          "RATE_LIMITED",
-          "INTERNAL"
-        ],
-        "x-enum-descriptions": [
-          "412 · 可售库存不足",
-          "503 · 分桶已关闭（锁单进入结算）",
-          "400 · 幂等键重复但请求体不一致",
-          "503 · 结局未知（事务提交结果无法判定）",
-          "404 · 库存/锁单不存在",
-          "409 · 单据状态不允许该操作（如已确认的单不能回滚）",
-          "400 · 请求参数不合法（metadata.field 给出字段名）",
-          "409 · 静默期未过，锁单还不到可回收时刻",
-          "409 · 库存行正忙（锁等待超时或死锁被回滚）",
-          "400 · 缺少幂等键 x-request-no",
-          "400 · 幂等键格式非法（仅字母数字与 -_，长度 8..64）",
-          "429 · 触发限流",
-          "500 · 内部错误（不可归因）"
-        ]
-      },
-      "ReconcileFinding": {
-        "type": "object",
-        "properties": {
-          "code": {
-            "type": "string",
-            "description": "SETTLED_GT_DETAIL / TERMINAL_NOT_SETTLED / ACCOUNTING_MISMATCH / DETAIL_GT_LOCK / LQ_MISMATCH / BUCKET_REMAINING_MISMATCH / BUCKET_UNREADABLE"
-          },
-          "detail": {
-            "type": "string"
-          },
-          "expected": {
-            "type": "string",
-            "format": "int64"
-          },
-          "actual": {
-            "type": "string",
-            "format": "int64"
-          }
-        }
-      },
-      "AutoLockPlan": {
-        "type": "object",
-        "properties": {
-          "plan_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "inventory_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "lock_quantity": {
-            "type": "string",
-            "format": "int64"
-          },
-          "bucket_size": {
-            "type": "string",
-            "format": "int64"
-          },
-          "interval_seconds": {
-            "type": "string",
-            "format": "int64"
-          },
-          "enabled": {
-            "type": "boolean"
-          },
-          "next_run_at_unix": {
-            "type": "string",
-            "format": "int64"
-          },
-          "last_run_at_unix": {
-            "type": "string",
-            "format": "int64"
-          },
-          "last_lock_order_id": {
-            "type": "string",
-            "format": "int64"
-          },
-          "last_error": {
-            "type": "string"
+      }
+    },
+    "BatchAddInventoryRequest": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/AddInventoryItem"
           }
         }
       }
     },
-    "securitySchemes": {
-      "RequestNo": {
-        "type": "apiKey",
-        "in": "header",
-        "name": "x-request-no",
-        "description": "幂等键；同一键 + 同一参数重放返回第一次的结论。"
+    "BatchAddOutcome": {
+      "type": "object",
+      "properties": {
+        "inventory_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "created": {
+          "type": "boolean"
+        },
+        "error": {
+          "type": "string",
+          "title": "逐条失败原因；为空表示成功"
+        }
+      }
+    },
+    "BatchGetInventoryReply": {
+      "type": "object",
+      "properties": {
+        "inventories": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/GetReply"
+          }
+        },
+        "missing_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "int64"
+          },
+          "title": "没查到的 id（服务端不会替调用方编造空行）"
+        }
+      }
+    },
+    "BatchGetInventoryRequest": {
+      "type": "object",
+      "properties": {
+        "inventory_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "int64"
+          }
+        }
+      }
+    },
+    "CloseLockOrderBody": {
+      "type": "object",
+      "properties": {
+        "hold_for_handoff": {
+          "type": "boolean",
+          "title": "true = 声明这单要交接：自动回收跳过它，等人工 handoff"
+        }
+      }
+    },
+    "CloseLockOrderReply": {
+      "type": "object",
+      "properties": {
+        "lock_order_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "status": {
+          "$ref": "#/definitions/LockOrderStatus"
+        },
+        "lock_quantity": {
+          "type": "string",
+          "format": "int64"
+        },
+        "settled_quantity": {
+          "type": "string",
+          "format": "int64"
+        },
+        "hold_for_handoff": {
+          "type": "boolean"
+        }
+      }
+    },
+    "ConfirmReply": {
+      "type": "object",
+      "properties": {
+        "request_no": {
+          "type": "string"
+        },
+        "quantity": {
+          "type": "string",
+          "format": "int64"
+        }
+      }
+    },
+    "ConfirmRequest": {
+      "type": "object",
+      "properties": {
+        "order_no": {
+          "type": "string"
+        },
+        "deduction_request_no": {
+          "type": "string"
+        }
+      }
+    },
+    "CreateAutoLockPlanReply": {
+      "type": "object",
+      "properties": {
+        "plan": {
+          "$ref": "#/definitions/AutoLockPlan"
+        }
+      }
+    },
+    "CreateAutoLockPlanRequest": {
+      "type": "object",
+      "properties": {
+        "inventory_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "lock_quantity": {
+          "type": "string",
+          "format": "int64"
+        },
+        "bucket_size": {
+          "type": "string",
+          "format": "int64"
+        },
+        "interval_seconds": {
+          "type": "integer",
+          "format": "int32",
+          "title": "执行周期，下限 60s（排期锁是给\"每天/每小时划拨\"用的）"
+        },
+        "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "DeductReply": {
+      "type": "object",
+      "properties": {
+        "request_no": {
+          "type": "string"
+        },
+        "path": {
+          "$ref": "#/definitions/DeductionPath"
+        },
+        "quantity": {
+          "type": "string",
+          "format": "int64"
+        },
+        "remaining": {
+          "type": "string",
+          "format": "int64"
+        }
+      }
+    },
+    "DeductRequest": {
+      "type": "object",
+      "properties": {
+        "tenant_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "sku_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "warehouse_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "quantity": {
+          "type": "string",
+          "format": "int64"
+        },
+        "order_no": {
+          "type": "string"
+        }
+      }
+    },
+    "DeductionPath": {
+      "type": "string",
+      "enum": [
+        "DEDUCTION_PATH_UNSPECIFIED",
+        "DEDUCTION_PATH_REDIS_BUCKET",
+        "DEDUCTION_PATH_DB"
+      ],
+      "default": "DEDUCTION_PATH_UNSPECIFIED",
+      "title": "扣减走的哪条路径，用于可观测与降级统计。"
+    },
+    "Error": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "integer",
+          "format": "int32",
+          "title": "HTTP 语义码（412/409/503…），与 gRPC status code 同一套映射。"
+        },
+        "reason": {
+          "$ref": "#/definitions/ErrorReason",
+          "title": "稳定分支键，调用方按它做决定；枚举值对外不带 ERROR_REASON_ 前缀。"
+        },
+        "message": {
+          "type": "string",
+          "title": "给人看的文案，随时可能改，不要解析。"
+        },
+        "metadata": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "机器可读的结构化字段：field（出错字段名）、retry_after（建议退避秒数）。"
+        }
+      },
+      "description": "定义在 proto 里而不是手写在 openapi：`error schema 由契约产出`，\n调用方生成的客户端模型与文档里的模型不会各说各话。",
+      "title": "Error 是所有失败响应的响应体（HTTP 与 gRPC 的 ErrorInfo 对应同一份内容）。",
+      "example": {
+        "code": 409,
+        "reason": "LOCK_NOT_READY",
+        "message": "静默期未过，稍后重试",
+        "metadata": {
+          "retry_after": "7"
+        }
+      }
+    },
+    "ErrorReason": {
+      "type": "string",
+      "enum": [
+        "INSUFFICIENT_STOCK",
+        "BUCKET_CLOSED",
+        "DUPLICATE_CONFLICT",
+        "OUTCOME_UNKNOWN",
+        "NOT_FOUND",
+        "STATE_CONFLICT",
+        "INVALID_ARGUMENT",
+        "LOCK_NOT_READY",
+        "LOCK_BUSY",
+        "REQUEST_NO_MISSING",
+        "REQUEST_NO_INVALID",
+        "RATE_LIMITED",
+        "INTERNAL"
+      ],
+      "description": "错误码目录。调用方按 reason 分支；完整语义见 /docs/errors.md。",
+      "title": "错误目录（单一真源）。",
+      "x-enum-descriptions": [
+        "412 · 可售库存不足",
+        "503 · 分桶已关闭（锁单进入结算）",
+        "400 · 幂等键重复但请求体不一致",
+        "503 · 结局未知（事务提交结果无法判定）",
+        "404 · 库存/锁单不存在",
+        "409 · 单据状态不允许该操作（如已确认的单不能回滚）",
+        "400 · 请求参数不合法（metadata.field 给出字段名）",
+        "409 · 静默期未过，锁单还不到可回收时刻",
+        "409 · 库存行正忙（锁等待超时或死锁被回滚）",
+        "400 · 缺少幂等键 x-request-no",
+        "400 · 幂等键格式非法（仅字母数字与 -_，长度 8..64）",
+        "429 · 触发限流",
+        "500 · 内部错误（不可归因）"
+      ]
+    },
+    "GetReply": {
+      "type": "object",
+      "properties": {
+        "inventory_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "sq": {
+          "type": "string",
+          "format": "int64"
+        },
+        "wq": {
+          "type": "string",
+          "format": "int64"
+        },
+        "oq": {
+          "type": "string",
+          "format": "int64"
+        },
+        "lq": {
+          "type": "string",
+          "format": "int64"
+        },
+        "db_sellable": {
+          "type": "string",
+          "format": "int64",
+          "title": "真正可卖给普通 DB 路径的量 = sq - lq"
+        },
+        "version": {
+          "type": "string",
+          "format": "int64"
+        }
+      }
+    },
+    "HandoffLockOrderBody": {
+      "type": "object",
+      "properties": {
+        "bucket_size": {
+          "type": "string",
+          "format": "int64"
+        }
+      }
+    },
+    "HandoffLockOrderReply": {
+      "type": "object",
+      "properties": {
+        "from_lock_order_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "to_lock_order_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "carried_quantity": {
+          "type": "string",
+          "format": "int64"
+        }
+      }
+    },
+    "ListAutoLockPlansReply": {
+      "type": "object",
+      "properties": {
+        "plans": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/AutoLockPlan"
+          }
+        }
+      }
+    },
+    "LockOrderStatus": {
+      "type": "string",
+      "enum": [
+        "LOCK_ORDER_STATUS_UNSPECIFIED",
+        "LOCK_ORDER_STATUS_ACTIVE",
+        "LOCK_ORDER_STATUS_CLOSED",
+        "LOCK_ORDER_STATUS_RECLAIMED"
+      ],
+      "default": "LOCK_ORDER_STATUS_UNSPECIFIED",
+      "title": "1 active / 0 closed / 2 reclaimed"
+    },
+    "LockReply": {
+      "type": "object",
+      "properties": {
+        "lock_order_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "lock_quantity": {
+          "type": "string",
+          "format": "int64"
+        }
+      }
+    },
+    "LockRequest": {
+      "type": "object",
+      "properties": {
+        "inventory_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "lock_quantity": {
+          "type": "string",
+          "format": "int64"
+        },
+        "bucket_size": {
+          "type": "string",
+          "format": "int64"
+        }
+      }
+    },
+    "MergeInventoryReply": {
+      "type": "object",
+      "properties": {
+        "inventory_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "lock_orders": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "delta": {
+          "type": "string",
+          "format": "int64"
+        },
+        "outcomes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/MergeOutcome"
+          }
+        }
+      }
+    },
+    "MergeOutcome": {
+      "type": "object",
+      "properties": {
+        "lock_order_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "delta": {
+          "type": "string",
+          "format": "int64"
+        },
+        "error": {
+          "type": "string"
+        }
+      }
+    },
+    "RebuildBucketsBody": {
+      "type": "object"
+    },
+    "RebuildBucketsReply": {
+      "type": "object",
+      "properties": {
+        "lock_order_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "buckets": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "total_quantity": {
+          "type": "string",
+          "format": "int64"
+        }
+      }
+    },
+    "ReclaimLockOrderBody": {
+      "type": "object"
+    },
+    "ReclaimLockOrderReply": {
+      "type": "object",
+      "properties": {
+        "lock_order_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "settled_quantity": {
+          "type": "string",
+          "format": "int64"
+        },
+        "released_quantity": {
+          "type": "string",
+          "format": "int64"
+        },
+        "remaining_lq": {
+          "type": "string",
+          "format": "int64"
+        }
+      }
+    },
+    "ReconcileFinding": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "title": "机器可读：SETTLED_GT_DETAIL / TERMINAL_NOT_SETTLED / ACCOUNTING_MISMATCH /\nDETAIL_GT_LOCK / LQ_MISMATCH / BUCKET_REMAINING_MISMATCH / BUCKET_UNREADABLE"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "expected": {
+          "type": "string",
+          "format": "int64"
+        },
+        "actual": {
+          "type": "string",
+          "format": "int64"
+        }
+      }
+    },
+    "ReconcileInventoryReply": {
+      "type": "object",
+      "properties": {
+        "inventory_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "lq": {
+          "type": "string",
+          "format": "int64"
+        },
+        "expected_lq": {
+          "type": "string",
+          "format": "int64"
+        },
+        "sq": {
+          "type": "string",
+          "format": "int64"
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/ReconcileFinding"
+          }
+        }
+      }
+    },
+    "ReconcileLockOrderReply": {
+      "type": "object",
+      "properties": {
+        "lock_order_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/ReconcileFinding"
+          }
+        },
+        "detail_quantity": {
+          "type": "string",
+          "format": "int64"
+        },
+        "settled_quantity": {
+          "type": "string",
+          "format": "int64"
+        },
+        "lock_quantity": {
+          "type": "string",
+          "format": "int64"
+        },
+        "bucket_remaining": {
+          "type": "string",
+          "format": "int64"
+        },
+        "status": {
+          "type": "integer",
+          "format": "int32"
+        }
+      }
+    },
+    "RecycleInventoryReply": {
+      "type": "object",
+      "properties": {
+        "inventory_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "count": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "released": {
+          "type": "string",
+          "format": "int64"
+        },
+        "outcomes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/RecycleOutcome"
+          }
+        }
+      }
+    },
+    "RecycleOutcome": {
+      "type": "object",
+      "properties": {
+        "lock_order_id": {
+          "type": "string",
+          "format": "int64"
+        },
+        "settled": {
+          "type": "string",
+          "format": "int64"
+        },
+        "released": {
+          "type": "string",
+          "format": "int64"
+        },
+        "error": {
+          "type": "string"
+        }
+      }
+    },
+    "RollbackReply": {
+      "type": "object",
+      "properties": {
+        "request_no": {
+          "type": "string"
+        },
+        "quantity": {
+          "type": "string",
+          "format": "int64"
+        }
+      }
+    },
+    "RollbackRequest": {
+      "type": "object",
+      "properties": {
+        "order_no": {
+          "type": "string"
+        },
+        "deduction_request_no": {
+          "type": "string"
+        }
       }
     }
   }

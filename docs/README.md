@@ -5,14 +5,17 @@
 | 层 | 位置 | 谁写的 | 什么时候看 |
 | --- | --- | --- | --- |
 | 1. 契约 | [`api/inventory/v1/inventory.proto`](../api/inventory/v1/inventory.proto)、[`errors.proto`](../api/inventory/v1/errors.proto) | 人手写 | 字段名、状态码、reason、RPC 是否存在 |
-| 2. 生成物 | [`docs/openapi.json`](openapi.json)、[`docs/errors.md`](errors.md) | 脚本生成 | 对接方读接口、错误语义 |
+| 2. 生成物 | [`docs/openapi.json`](openapi.json)、[`docs/errors.md`](errors.md) | `protoc` / 脚本生成 | 对接方读接口、错误语义 |
 | 3. 手写说明 | 本目录剩余文件（观测 / 分区 / 压测 / ADR） | 人手写 | 想弄明白"为什么这么设计""出事怎么办" |
 | 4. 代码注释 | `internal/**` | 人手写 | 具体某一行为什么这么写 |
 
-**第 2 层不要手改**：`openapi.json` 的描述段与 `errors.md` 整个文件都由脚本产出，手改会在下一次
-`make errors` 被冲掉（v0.0.3 真丢过一次手写 FAQ，现在那段正文已经挪进生成器模板）。
-`openapi.json` 里唯一由人维护的是**接口语义与错误码表以外**的部分（summary/description 的正文、
-`Error` schema 的 metadata 说明），它由 `scripts/check_openapi.py` 反向校验，改 proto 忘改文档会让 `make check` 红。
+**第 2 层不要手改**：`openapi.json` 由 `protoc-gen-openapiv2` 从 proto 注解生成，`errors.md` 由脚本生成。
+手改会在下一次 `make proto && make errors` 被冲掉（v0.0.3 丢过一次手写 FAQ，那段正文现在在生成器模板里）。
+
+要改接口描述就改 `inventory.proto`：**rpc 上方的注释就是 summary + description**（第一行是 summary，
+空行之后是 description，GFM 语法可用），错误响应、`x-request-no` 这类 header 契约写在
+`openapiv2_operation` 注解里。生成器读不到的东西只有两样，由 `gen_error_doc.py` 补：
+每个操作的"### 可能错误码"（来自 `errors.proto` 三列注释）和 `ErrorReason` 的短名归一。
 
 ## 文件清单
 
@@ -22,7 +25,7 @@
 | [partitions.md](partitions.md) | 月分区为什么用声明式 janitor、时区偏移陷阱、`_default` 告警处置、归档流程 | 分区告警、明细表膨胀、改 `app.partition` |
 | [loadtest.md](loadtest.md) | 压测口径（load / soak）、参数表、怎么读报告、容器排障、同机两组数字对比 | 改性能、做容量评估、压测结果对不上 |
 | [errors.md](errors.md) | 错误码目录 + metadata 约定（**生成物**） | 对接方写重试策略 |
-| [openapi.json](openapi.json) | OpenAPI 3 规范（生成 + 人工维护混合，见上） | 导 Postman/Apifox、生成客户端 |
+| [openapi.json](openapi.json) | Swagger 2.0 规范（**生成物**，源在 proto 注解里） | 导 Postman/Apifox、生成客户端 |
 | [swagger.html](swagger.html) | 浏览器里的 Swagger UI，服务端挂在 `/docs/swagger.html`（离线时自动降级成"直接看 JSON"的提示页） | 手动点接口 |
 | [adr/](adr/) | 架构决策记录，见下 | 想推翻/延续某个设计时先读 |
 | [images/](images/) | README 用的架构图、容量曲线、看板截图（png） | — |
@@ -35,32 +38,39 @@
 | [0002](adr/0002-sqlc-boundary.md) | sqlc 的覆盖边界 | 读写全走 sqlc，唯一例外是批量落账的 3 条多列 `unnest`（sqlc 解析不了多参数 unnest） |
 | [0003](adr/0003-wire-and-toolchain.md) | 装配与工具链 | 不用 Wire（上游归档且 Go 1.27 下 panic），改显式装配 + 编译期接口断言；全链路带 `-tags http2legacy` |
 | [0004](adr/0004-errors-as-contract.md) | 错误码即契约 | 码与 HTTP 语义写在 `errors.proto`，运行时可读、文档可生成；机器要读的放 metadata |
+| [0005](adr/0005-openapi-generated-from-proto.md) | OpenAPI 由 proto 生成 | 描述写在 rpc 注释、header/错误响应写在 `openapiv2_operation`；生成物是 Swagger 2.0，`make openapi-check` 用重生成 + diff 守 |
 
 ## 生成与校验链路
 
 ```
-errors.proto ──protoc──▶ errors.pb.go ──gen_error_doc.py──▶ errors.md（整篇重写）
-       │                                        └──▶ openapi.json（注入 ErrorReason + 每个操作的"可能错误码"）
-       └──check_openapi.py 反向校验：路由集合 / requestBody 与响应指向 / 字段集合
+inventory.proto ─┬─protoc──▶ *.pb.go（服务、gRPC、HTTP）──────────▶ 运行时
+（语义、错误响应、header 都在注解里）
+                 └─protoc-gen-openapiv2──▶ docs/openapi.json（路由 / schema / 描述 / 错误响应）
 
-inventory.proto ──protoc──▶ *.pb.go（服务、gRPC、HTTP）──▶ 运行时
-       └──openapi.json 的路由与 schema 由 check_openapi.py 对着 proto 校验
+errors.proto ──protoc──▶ errors.pb.go ──gen_error_doc.py──┬─▶ docs/errors.md（整篇重写）
+                                                          └─▶ openapi.json 后处理：
+                                                              ErrorReason 短名归一 + 每个操作的"可能错误码"
+                                                              + info 里的错误语义表
 ```
+
+一条铁律：**proto 是唯一真源**。`openapi.json` 里出现的每个路由、字段、错误码都能在 proto 里指到出处；
+指不到的部分（错误码段落、枚举短名）由脚本按规则补，不靠人手填。
 
 对应命令（都挂在 `make check` 里，CI 只跑一条）：
 
 | 命令 | 作用 |
 | --- | --- |
-| `make errors` | 重新生成 `docs/errors.md` 并把错误码注入 `docs/openapi.json` |
-| `make errors-check` | 重新生成到临时文件再 diff，检查生成物是否已提交 |
-| `make openapi-check` | 校验 `docs/openapi.json` 与 proto 的路由/字段是否漂移 |
+| `make proto` | 生成 `*.pb.go` 与 `docs/openapi.json`（需要 `KRATOS` / `GATEWAY` 两个 include 根，Makefile 会自动 `go list -m` 取） |
+| `make errors` | 生成 `docs/errors.md`，并给 `openapi.json` 补 `ErrorReason` 短名与每个操作的错误码段落 |
+| `make errors-check` | 重新生成 `errors.md` 到临时文件再 diff，检查是否已提交 |
+| `make openapi-check` | **重新生成 openapi.json 再 diff**：生成器保证不漂，漂了就是生成物没提交 |
 | `make check` | 上两条 + `gofmt` + `go vet` |
 
 ## 常见任务该看哪篇
 
 | 我要做的事 | 先读 |
 | --- | --- |
-| 加一个接口 / 改字段 | `inventory.proto` → 改完跑 `KRATOS=<kratos 模块目录> make proto`（要它的 `third_party` 注解），再按 `check_openapi.py` 的报错补 `openapi.json` |
+| 加一个接口 / 改字段 | 只改 `inventory.proto`：字段、注释（=文档）、`openapiv2_operation`（=header 与错误响应）→ `make proto && make errors`，`docs/openapi.json` 自己会变 |
 | 加一个错误码 | `errors.proto`（含 `(errors.code)` 注解与三列注释）→ `make errors` |
 | 排查一次 500 | [observability.md](observability.md) 的"失败日志字段" → 用 `trace_id` 跳 Tempo |
 | 加一个后台循环 | [adr/0001](adr/0001-layering-and-transaction.md) + `internal/biz` 现有的 loop（`BeforeStop` 挂载） |

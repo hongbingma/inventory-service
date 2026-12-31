@@ -7,6 +7,7 @@
 package v1
 
 import (
+	_ "github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2/options"
 	_ "google.golang.org/genproto/googleapis/api/annotations"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
@@ -2924,7 +2925,7 @@ var File_inventory_v1_inventory_proto protoreflect.FileDescriptor
 
 const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\n" +
-	"\x1cinventory/v1/inventory.proto\x12\finventory.v1\x1a\x1cgoogle/api/annotations.proto\"\x9d\x01\n" +
+	"\x1cinventory/v1/inventory.proto\x12\finventory.v1\x1a\x1cgoogle/api/annotations.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\x9d\x01\n" +
 	"\rDeductRequest\x12\x1b\n" +
 	"\ttenant_id\x18\x01 \x01(\x03R\btenantId\x12\x15\n" +
 	"\x06sku_id\x18\x02 \x01(\x03R\x05skuId\x12!\n" +
@@ -3141,27 +3142,482 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\x1dLOCK_ORDER_STATUS_UNSPECIFIED\x10\x00\x12\x1c\n" +
 	"\x18LOCK_ORDER_STATUS_ACTIVE\x10\x01\x12\x1c\n" +
 	"\x18LOCK_ORDER_STATUS_CLOSED\x10\x02\x12\x1f\n" +
-	"\x1bLOCK_ORDER_STATUS_RECLAIMED\x10\x032\xeb\x13\n" +
-	"\tInventory\x12e\n" +
-	"\x06Deduct\x12\x1b.inventory.v1.DeductRequest\x1a\x19.inventory.v1.DeductReply\"#\x82\xd3\xe4\x93\x02\x1d:\x01*\"\x18/api/v1/inventory/deduct\x12i\n" +
-	"\aConfirm\x12\x1c.inventory.v1.ConfirmRequest\x1a\x1a.inventory.v1.ConfirmReply\"$\x82\xd3\xe4\x93\x02\x1e:\x01*\"\x19/api/v1/inventory/confirm\x12m\n" +
-	"\bRollback\x12\x1d.inventory.v1.RollbackRequest\x1a\x1b.inventory.v1.RollbackReply\"%\x82\xd3\xe4\x93\x02\x1f:\x01*\"\x1a/api/v1/inventory/rollback\x12]\n" +
-	"\x04Lock\x12\x19.inventory.v1.LockRequest\x1a\x17.inventory.v1.LockReply\"!\x82\xd3\xe4\x93\x02\x1b:\x01*\"\x16/api/v1/inventory/lock\x12a\n" +
-	"\x03Get\x12\x18.inventory.v1.GetRequest\x1a\x16.inventory.v1.GetReply\"(\x82\xd3\xe4\x93\x02\"\x12 /api/v1/inventory/{inventory_id}\x12\x91\x01\n" +
-	"\x0eCloseLockOrder\x12#.inventory.v1.CloseLockOrderRequest\x1a!.inventory.v1.CloseLockOrderReply\"7\x82\xd3\xe4\x93\x021:\x01*\",/api/v1/inventory/lock/{lock_order_id}/close\x12\x99\x01\n" +
-	"\x10ReclaimLockOrder\x12%.inventory.v1.ReclaimLockOrderRequest\x1a#.inventory.v1.ReclaimLockOrderReply\"9\x82\xd3\xe4\x93\x023:\x01*\"./api/v1/inventory/lock/{lock_order_id}/reclaim\x12\x99\x01\n" +
-	"\x10HandoffLockOrder\x12%.inventory.v1.HandoffLockOrderRequest\x1a#.inventory.v1.HandoffLockOrderReply\"9\x82\xd3\xe4\x93\x023:\x01*\"./api/v1/inventory/lock/{lock_order_id}/handoff\x12\x9b\x01\n" +
-	"\x0eRebuildBuckets\x12#.inventory.v1.RebuildBucketsRequest\x1a!.inventory.v1.RebuildBucketsReply\"A\x82\xd3\xe4\x93\x02;:\x01*\"6/api/v1/inventory/lock/{lock_order_id}/buckets/rebuild\x12\x9e\x01\n" +
-	"\x12ReconcileLockOrder\x12'.inventory.v1.ReconcileLockOrderRequest\x1a%.inventory.v1.ReconcileLockOrderReply\"8\x82\xd3\xe4\x93\x022\"0/api/v1/inventory/lock/{lock_order_id}/reconcile\x12\x98\x01\n" +
-	"\x12ReconcileInventory\x12'.inventory.v1.ReconcileInventoryRequest\x1a%.inventory.v1.ReconcileInventoryReply\"2\x82\xd3\xe4\x93\x02,\"*/api/v1/inventory/{inventory_id}/reconcile\x12\x88\x01\n" +
-	"\x12CreateAutoLockPlan\x12'.inventory.v1.CreateAutoLockPlanRequest\x1a%.inventory.v1.CreateAutoLockPlanReply\"\"\x82\xd3\xe4\x93\x02\x1c:\x01*\"\x17/api/v1/inventory/plans\x12p\n" +
-	"\fAddInventory\x12!.inventory.v1.AddInventoryRequest\x1a\x1f.inventory.v1.AddInventoryReply\"\x1c\x82\xd3\xe4\x93\x02\x16:\x01*\"\x11/api/v1/inventory\x12\x85\x01\n" +
-	"\x11BatchAddInventory\x12&.inventory.v1.BatchAddInventoryRequest\x1a$.inventory.v1.BatchAddInventoryReply\"\"\x82\xd3\xe4\x93\x02\x1c:\x01*\"\x17/api/v1/inventory/batch\x12\x89\x01\n" +
-	"\x11BatchGetInventory\x12&.inventory.v1.BatchGetInventoryRequest\x1a$.inventory.v1.BatchGetInventoryReply\"&\x82\xd3\xe4\x93\x02 :\x01*\"\x1b/api/v1/inventory/batch-get\x12\x80\x01\n" +
-	"\x0fAdjustInventory\x12$.inventory.v1.AdjustInventoryRequest\x1a\".inventory.v1.AdjustInventoryReply\"#\x82\xd3\xe4\x93\x02\x1d:\x01*\"\x18/api/v1/inventory/adjust\x12\x88\x01\n" +
-	"\x0eMergeInventory\x12#.inventory.v1.MergeInventoryRequest\x1a!.inventory.v1.MergeInventoryReply\".\x82\xd3\xe4\x93\x02(\"&/api/v1/inventory/{inventory_id}/merge\x12\x90\x01\n" +
-	"\x10RecycleInventory\x12%.inventory.v1.RecycleInventoryRequest\x1a#.inventory.v1.RecycleInventoryReply\"0\x82\xd3\xe4\x93\x02*\"(/api/v1/inventory/{inventory_id}/recycle\x12\x82\x01\n" +
-	"\x11ListAutoLockPlans\x12&.inventory.v1.ListAutoLockPlansRequest\x1a$.inventory.v1.ListAutoLockPlansReply\"\x1f\x82\xd3\xe4\x93\x02\x19\x12\x17/api/v1/auto-lock-plansB=Z;github.com/hongbingma/inventory-service/api/inventory/v1;v1b\x06proto3"
+	"\x1bLOCK_ORDER_STATUS_RECLAIMED\x10\x032\xa9g\n" +
+	"\tInventory\x12\xd5\x05\n" +
+	"\x06Deduct\x12\x1b.inventory.v1.DeductRequest\x1a\x19.inventory.v1.DeductReply\"\x92\x05\x92A\xeb\x04\n" +
+	"\x06扣减JO\n" +
+	"\x03400\x12H\n" +
+	"-参数校验失败 / 幂等键缺失或非法\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ:\n" +
+	"\x03404\x123\n" +
+	"\x18库存或锁单不存在\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ\x7f\n" +
+	"\x03409\x12x\n" +
+	"]状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03412\x12'\n" +
+	"\f可售不足\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ+\n" +
+	"\x03429\x12$\n" +
+	"\t被限流\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03500\x12'\n" +
+	"\f内部错误\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJd\n" +
+	"\x03503\x12]\n" +
+	"B结果未知：写库超时，必须用同一幂等键重放核对\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.Errorr`\n" +
+	"^\n" +
+	"\fx-request-no\x12J幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。\x18\x01(\x01\x82\xd3\xe4\x93\x02\x1d:\x01*\"\x18/api/v1/inventory/deduct\x12\xd9\x05\n" +
+	"\aConfirm\x12\x1c.inventory.v1.ConfirmRequest\x1a\x1a.inventory.v1.ConfirmReply\"\x93\x05\x92A\xeb\x04\n" +
+	"\x06扣减JO\n" +
+	"\x03400\x12H\n" +
+	"-参数校验失败 / 幂等键缺失或非法\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ:\n" +
+	"\x03404\x123\n" +
+	"\x18库存或锁单不存在\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ\x7f\n" +
+	"\x03409\x12x\n" +
+	"]状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03412\x12'\n" +
+	"\f可售不足\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ+\n" +
+	"\x03429\x12$\n" +
+	"\t被限流\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03500\x12'\n" +
+	"\f内部错误\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJd\n" +
+	"\x03503\x12]\n" +
+	"B结果未知：写库超时，必须用同一幂等键重放核对\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.Errorr`\n" +
+	"^\n" +
+	"\fx-request-no\x12J幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。\x18\x01(\x01\x82\xd3\xe4\x93\x02\x1e:\x01*\"\x19/api/v1/inventory/confirm\x12\xdd\x05\n" +
+	"\bRollback\x12\x1d.inventory.v1.RollbackRequest\x1a\x1b.inventory.v1.RollbackReply\"\x94\x05\x92A\xeb\x04\n" +
+	"\x06扣减JO\n" +
+	"\x03400\x12H\n" +
+	"-参数校验失败 / 幂等键缺失或非法\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ:\n" +
+	"\x03404\x123\n" +
+	"\x18库存或锁单不存在\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ\x7f\n" +
+	"\x03409\x12x\n" +
+	"]状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03412\x12'\n" +
+	"\f可售不足\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ+\n" +
+	"\x03429\x12$\n" +
+	"\t被限流\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03500\x12'\n" +
+	"\f内部错误\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJd\n" +
+	"\x03503\x12]\n" +
+	"B结果未知：写库超时，必须用同一幂等键重放核对\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.Errorr`\n" +
+	"^\n" +
+	"\fx-request-no\x12J幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。\x18\x01(\x01\x82\xd3\xe4\x93\x02\x1f:\x01*\"\x1a/api/v1/inventory/rollback\x12\xcd\x05\n" +
+	"\x04Lock\x12\x19.inventory.v1.LockRequest\x1a\x17.inventory.v1.LockReply\"\x90\x05\x92A\xeb\x04\n" +
+	"\x06划拨JO\n" +
+	"\x03400\x12H\n" +
+	"-参数校验失败 / 幂等键缺失或非法\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ:\n" +
+	"\x03404\x123\n" +
+	"\x18库存或锁单不存在\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ\x7f\n" +
+	"\x03409\x12x\n" +
+	"]状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03412\x12'\n" +
+	"\f可售不足\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ+\n" +
+	"\x03429\x12$\n" +
+	"\t被限流\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03500\x12'\n" +
+	"\f内部错误\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJd\n" +
+	"\x03503\x12]\n" +
+	"B结果未知：写库超时，必须用同一幂等键重放核对\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.Errorr`\n" +
+	"^\n" +
+	"\fx-request-no\x12J幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。\x18\x01(\x01\x82\xd3\xe4\x93\x02\x1b:\x01*\"\x16/api/v1/inventory/lock\x12\xef\x04\n" +
+	"\x03Get\x12\x18.inventory.v1.GetRequest\x1a\x16.inventory.v1.GetReply\"\xb5\x04\x92A\x89\x04\n" +
+	"\x06库存JO\n" +
+	"\x03400\x12H\n" +
+	"-参数校验失败 / 幂等键缺失或非法\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ:\n" +
+	"\x03404\x123\n" +
+	"\x18库存或锁单不存在\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ\x7f\n" +
+	"\x03409\x12x\n" +
+	"]状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03412\x12'\n" +
+	"\f可售不足\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ+\n" +
+	"\x03429\x12$\n" +
+	"\t被限流\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03500\x12'\n" +
+	"\f内部错误\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJd\n" +
+	"\x03503\x12]\n" +
+	"B结果未知：写库超时，必须用同一幂等键重放核对\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.Error\x82\xd3\xe4\x93\x02\"\x12 /api/v1/inventory/{inventory_id}\x12\x9f\x05\n" +
+	"\x0eCloseLockOrder\x12#.inventory.v1.CloseLockOrderRequest\x1a!.inventory.v1.CloseLockOrderReply\"\xc4\x04\x92A\x89\x04\n" +
+	"\x06运营JO\n" +
+	"\x03400\x12H\n" +
+	"-参数校验失败 / 幂等键缺失或非法\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ:\n" +
+	"\x03404\x123\n" +
+	"\x18库存或锁单不存在\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ\x7f\n" +
+	"\x03409\x12x\n" +
+	"]状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03412\x12'\n" +
+	"\f可售不足\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ+\n" +
+	"\x03429\x12$\n" +
+	"\t被限流\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03500\x12'\n" +
+	"\f内部错误\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJd\n" +
+	"\x03503\x12]\n" +
+	"B结果未知：写库超时，必须用同一幂等键重放核对\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.Error\x82\xd3\xe4\x93\x021:\x01*\",/api/v1/inventory/lock/{lock_order_id}/close\x12\xa7\x05\n" +
+	"\x10ReclaimLockOrder\x12%.inventory.v1.ReclaimLockOrderRequest\x1a#.inventory.v1.ReclaimLockOrderReply\"\xc6\x04\x92A\x89\x04\n" +
+	"\x06运营JO\n" +
+	"\x03400\x12H\n" +
+	"-参数校验失败 / 幂等键缺失或非法\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ:\n" +
+	"\x03404\x123\n" +
+	"\x18库存或锁单不存在\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ\x7f\n" +
+	"\x03409\x12x\n" +
+	"]状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03412\x12'\n" +
+	"\f可售不足\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ+\n" +
+	"\x03429\x12$\n" +
+	"\t被限流\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03500\x12'\n" +
+	"\f内部错误\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJd\n" +
+	"\x03503\x12]\n" +
+	"B结果未知：写库超时，必须用同一幂等键重放核对\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.Error\x82\xd3\xe4\x93\x023:\x01*\"./api/v1/inventory/lock/{lock_order_id}/reclaim\x12\xa7\x05\n" +
+	"\x10HandoffLockOrder\x12%.inventory.v1.HandoffLockOrderRequest\x1a#.inventory.v1.HandoffLockOrderReply\"\xc6\x04\x92A\x89\x04\n" +
+	"\x06运营JO\n" +
+	"\x03400\x12H\n" +
+	"-参数校验失败 / 幂等键缺失或非法\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ:\n" +
+	"\x03404\x123\n" +
+	"\x18库存或锁单不存在\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ\x7f\n" +
+	"\x03409\x12x\n" +
+	"]状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03412\x12'\n" +
+	"\f可售不足\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ+\n" +
+	"\x03429\x12$\n" +
+	"\t被限流\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03500\x12'\n" +
+	"\f内部错误\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJd\n" +
+	"\x03503\x12]\n" +
+	"B结果未知：写库超时，必须用同一幂等键重放核对\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.Error\x82\xd3\xe4\x93\x023:\x01*\"./api/v1/inventory/lock/{lock_order_id}/handoff\x12\xa9\x05\n" +
+	"\x0eRebuildBuckets\x12#.inventory.v1.RebuildBucketsRequest\x1a!.inventory.v1.RebuildBucketsReply\"\xce\x04\x92A\x89\x04\n" +
+	"\x06运营JO\n" +
+	"\x03400\x12H\n" +
+	"-参数校验失败 / 幂等键缺失或非法\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ:\n" +
+	"\x03404\x123\n" +
+	"\x18库存或锁单不存在\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ\x7f\n" +
+	"\x03409\x12x\n" +
+	"]状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03412\x12'\n" +
+	"\f可售不足\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ+\n" +
+	"\x03429\x12$\n" +
+	"\t被限流\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03500\x12'\n" +
+	"\f内部错误\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJd\n" +
+	"\x03503\x12]\n" +
+	"B结果未知：写库超时，必须用同一幂等键重放核对\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.Error\x82\xd3\xe4\x93\x02;:\x01*\"6/api/v1/inventory/lock/{lock_order_id}/buckets/rebuild\x12\xac\x05\n" +
+	"\x12ReconcileLockOrder\x12'.inventory.v1.ReconcileLockOrderRequest\x1a%.inventory.v1.ReconcileLockOrderReply\"\xc5\x04\x92A\x89\x04\n" +
+	"\x06对账JO\n" +
+	"\x03400\x12H\n" +
+	"-参数校验失败 / 幂等键缺失或非法\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ:\n" +
+	"\x03404\x123\n" +
+	"\x18库存或锁单不存在\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ\x7f\n" +
+	"\x03409\x12x\n" +
+	"]状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03412\x12'\n" +
+	"\f可售不足\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ+\n" +
+	"\x03429\x12$\n" +
+	"\t被限流\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03500\x12'\n" +
+	"\f内部错误\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJd\n" +
+	"\x03503\x12]\n" +
+	"B结果未知：写库超时，必须用同一幂等键重放核对\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.Error\x82\xd3\xe4\x93\x022\"0/api/v1/inventory/lock/{lock_order_id}/reconcile\x12\xa6\x05\n" +
+	"\x12ReconcileInventory\x12'.inventory.v1.ReconcileInventoryRequest\x1a%.inventory.v1.ReconcileInventoryReply\"\xbf\x04\x92A\x89\x04\n" +
+	"\x06对账JO\n" +
+	"\x03400\x12H\n" +
+	"-参数校验失败 / 幂等键缺失或非法\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ:\n" +
+	"\x03404\x123\n" +
+	"\x18库存或锁单不存在\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ\x7f\n" +
+	"\x03409\x12x\n" +
+	"]状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03412\x12'\n" +
+	"\f可售不足\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ+\n" +
+	"\x03429\x12$\n" +
+	"\t被限流\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03500\x12'\n" +
+	"\f内部错误\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJd\n" +
+	"\x03503\x12]\n" +
+	"B结果未知：写库超时，必须用同一幂等键重放核对\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.Error\x82\xd3\xe4\x93\x02,\"*/api/v1/inventory/{inventory_id}/reconcile\x12\x96\x05\n" +
+	"\x12CreateAutoLockPlan\x12'.inventory.v1.CreateAutoLockPlanRequest\x1a%.inventory.v1.CreateAutoLockPlanReply\"\xaf\x04\x92A\x89\x04\n" +
+	"\x06排期JO\n" +
+	"\x03400\x12H\n" +
+	"-参数校验失败 / 幂等键缺失或非法\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ:\n" +
+	"\x03404\x123\n" +
+	"\x18库存或锁单不存在\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ\x7f\n" +
+	"\x03409\x12x\n" +
+	"]状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03412\x12'\n" +
+	"\f可售不足\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ+\n" +
+	"\x03429\x12$\n" +
+	"\t被限流\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03500\x12'\n" +
+	"\f内部错误\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJd\n" +
+	"\x03503\x12]\n" +
+	"B结果未知：写库超时，必须用同一幂等键重放核对\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.Error\x82\xd3\xe4\x93\x02\x1c:\x01*\"\x17/api/v1/inventory/plans\x12\xe0\x05\n" +
+	"\fAddInventory\x12!.inventory.v1.AddInventoryRequest\x1a\x1f.inventory.v1.AddInventoryReply\"\x8b\x05\x92A\xeb\x04\n" +
+	"\x06库存JO\n" +
+	"\x03400\x12H\n" +
+	"-参数校验失败 / 幂等键缺失或非法\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ:\n" +
+	"\x03404\x123\n" +
+	"\x18库存或锁单不存在\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ\x7f\n" +
+	"\x03409\x12x\n" +
+	"]状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03412\x12'\n" +
+	"\f可售不足\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ+\n" +
+	"\x03429\x12$\n" +
+	"\t被限流\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03500\x12'\n" +
+	"\f内部错误\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJd\n" +
+	"\x03503\x12]\n" +
+	"B结果未知：写库超时，必须用同一幂等键重放核对\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.Errorr`\n" +
+	"^\n" +
+	"\fx-request-no\x12J幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。\x18\x01(\x01\x82\xd3\xe4\x93\x02\x16:\x01*\"\x11/api/v1/inventory\x12\xf5\x05\n" +
+	"\x11BatchAddInventory\x12&.inventory.v1.BatchAddInventoryRequest\x1a$.inventory.v1.BatchAddInventoryReply\"\x91\x05\x92A\xeb\x04\n" +
+	"\x06库存JO\n" +
+	"\x03400\x12H\n" +
+	"-参数校验失败 / 幂等键缺失或非法\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ:\n" +
+	"\x03404\x123\n" +
+	"\x18库存或锁单不存在\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ\x7f\n" +
+	"\x03409\x12x\n" +
+	"]状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03412\x12'\n" +
+	"\f可售不足\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ+\n" +
+	"\x03429\x12$\n" +
+	"\t被限流\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03500\x12'\n" +
+	"\f内部错误\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJd\n" +
+	"\x03503\x12]\n" +
+	"B结果未知：写库超时，必须用同一幂等键重放核对\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.Errorr`\n" +
+	"^\n" +
+	"\fx-request-no\x12J幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。\x18\x01(\x01\x82\xd3\xe4\x93\x02\x1c:\x01*\"\x17/api/v1/inventory/batch\x12\x97\x05\n" +
+	"\x11BatchGetInventory\x12&.inventory.v1.BatchGetInventoryRequest\x1a$.inventory.v1.BatchGetInventoryReply\"\xb3\x04\x92A\x89\x04\n" +
+	"\x06库存JO\n" +
+	"\x03400\x12H\n" +
+	"-参数校验失败 / 幂等键缺失或非法\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ:\n" +
+	"\x03404\x123\n" +
+	"\x18库存或锁单不存在\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ\x7f\n" +
+	"\x03409\x12x\n" +
+	"]状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03412\x12'\n" +
+	"\f可售不足\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ+\n" +
+	"\x03429\x12$\n" +
+	"\t被限流\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03500\x12'\n" +
+	"\f内部错误\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJd\n" +
+	"\x03503\x12]\n" +
+	"B结果未知：写库超时，必须用同一幂等键重放核对\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.Error\x82\xd3\xe4\x93\x02 :\x01*\"\x1b/api/v1/inventory/batch-get\x12\xf0\x05\n" +
+	"\x0fAdjustInventory\x12$.inventory.v1.AdjustInventoryRequest\x1a\".inventory.v1.AdjustInventoryReply\"\x92\x05\x92A\xeb\x04\n" +
+	"\x06库存JO\n" +
+	"\x03400\x12H\n" +
+	"-参数校验失败 / 幂等键缺失或非法\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ:\n" +
+	"\x03404\x123\n" +
+	"\x18库存或锁单不存在\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ\x7f\n" +
+	"\x03409\x12x\n" +
+	"]状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03412\x12'\n" +
+	"\f可售不足\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ+\n" +
+	"\x03429\x12$\n" +
+	"\t被限流\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03500\x12'\n" +
+	"\f内部错误\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJd\n" +
+	"\x03503\x12]\n" +
+	"B结果未知：写库超时，必须用同一幂等键重放核对\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.Errorr`\n" +
+	"^\n" +
+	"\fx-request-no\x12J幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。\x18\x01(\x01\x82\xd3\xe4\x93\x02\x1d:\x01*\"\x18/api/v1/inventory/adjust\x12\x96\x05\n" +
+	"\x0eMergeInventory\x12#.inventory.v1.MergeInventoryRequest\x1a!.inventory.v1.MergeInventoryReply\"\xbb\x04\x92A\x89\x04\n" +
+	"\x06运营JO\n" +
+	"\x03400\x12H\n" +
+	"-参数校验失败 / 幂等键缺失或非法\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ:\n" +
+	"\x03404\x123\n" +
+	"\x18库存或锁单不存在\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ\x7f\n" +
+	"\x03409\x12x\n" +
+	"]状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03412\x12'\n" +
+	"\f可售不足\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ+\n" +
+	"\x03429\x12$\n" +
+	"\t被限流\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03500\x12'\n" +
+	"\f内部错误\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJd\n" +
+	"\x03503\x12]\n" +
+	"B结果未知：写库超时，必须用同一幂等键重放核对\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.Error\x82\xd3\xe4\x93\x02(\"&/api/v1/inventory/{inventory_id}/merge\x12\x9e\x05\n" +
+	"\x10RecycleInventory\x12%.inventory.v1.RecycleInventoryRequest\x1a#.inventory.v1.RecycleInventoryReply\"\xbd\x04\x92A\x89\x04\n" +
+	"\x06运营JO\n" +
+	"\x03400\x12H\n" +
+	"-参数校验失败 / 幂等键缺失或非法\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ:\n" +
+	"\x03404\x123\n" +
+	"\x18库存或锁单不存在\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ\x7f\n" +
+	"\x03409\x12x\n" +
+	"]状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03412\x12'\n" +
+	"\f可售不足\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ+\n" +
+	"\x03429\x12$\n" +
+	"\t被限流\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03500\x12'\n" +
+	"\f内部错误\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJd\n" +
+	"\x03503\x12]\n" +
+	"B结果未知：写库超时，必须用同一幂等键重放核对\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.Error\x82\xd3\xe4\x93\x02*\"(/api/v1/inventory/{inventory_id}/recycle\x12\x90\x05\n" +
+	"\x11ListAutoLockPlans\x12&.inventory.v1.ListAutoLockPlansRequest\x1a$.inventory.v1.ListAutoLockPlansReply\"\xac\x04\x92A\x89\x04\n" +
+	"\x06排期JO\n" +
+	"\x03400\x12H\n" +
+	"-参数校验失败 / 幂等键缺失或非法\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ:\n" +
+	"\x03404\x123\n" +
+	"\x18库存或锁单不存在\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ\x7f\n" +
+	"\x03409\x12x\n" +
+	"]状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03412\x12'\n" +
+	"\f可售不足\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ+\n" +
+	"\x03429\x12$\n" +
+	"\t被限流\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03500\x12'\n" +
+	"\f内部错误\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJd\n" +
+	"\x03503\x12]\n" +
+	"B结果未知：写库超时，必须用同一幂等键重放核对\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.Error\x82\xd3\xe4\x93\x02\x19\x12\x17/api/v1/auto-lock-plansB\xeb\v\x92A\xaa\v\x12\x95\t\n" +
+	"\x16热点库存服务 API\x12\xf3\bRedis 分桶扣减 + PostgreSQL 合并结算的热点库存服务。\n" +
+	"\n" +
+	"## 三条必须先读懂的设计约束\n" +
+	"\n" +
+	"1. **只有 `deduct`（以及 `lock`）在热路径上**：Redis 只做计数准入，DB 只做单据做账，两边靠水位幂等结算对齐。\n" +
+	"2. **`sq` 含 `lq`**：`lq` 是已划拨未结算的信用额度。结算做 `sq -= δ` 且 `lq -= δ`；回收只做 `lq -= released`，`sq` 不动 —— 把回收写成 `sq += released` 会凭空多卖。\n" +
+	"3. **幂等键只在请求头 `x-request-no`**：长度 8..64、字符集 `[A-Za-z0-9-_]`。只读与运营接口不要求它，它们靠自身状态幂等。\n" +
+	"\n" +
+	"## int64 的序列化\n" +
+	"\n" +
+	"用 protojson 编解码，`int64` 在 JSON 里是**字符串**（如 `\"123\"`），这是 proto 规范要求，不是笔误。\n" +
+	"\n" +
+	"错误码统一在 `api/inventory/v1/errors.proto` 定义，见 [错误码目录](/docs/errors.md)。\n" +
+	"\n" +
+	"## 字段命名\n" +
+	"\n" +
+	"本文件里的字段用 proto 原名（snake_case）。protojson 解析时不区分 snake_case 与 lowerCamel，响应默认输出 lowerCamel —— 生成客户端时按你所用工具的规范来，别拿文档里的字段名去硬拼接。2\x050.7.0*\x01\x012\x10application/json:\x10application/jsonj.\n" +
+	"\x06扣减\x12$扣减、确认、回滚的热路径j \n" +
+	"\x06划拨\x12\x16锁单/划拨与换发j%\n" +
+	"\x06库存\x12\x1b库存读写与人工调整j1\n" +
+	"\x06运营\x12'关桶、回收、合并结算、交接j\x1f\n" +
+	"\x06对账\x12\x15锁单与库存对账j\x1c\n" +
+	"\x06排期\x12\x12自动划拨排期Z;github.com/hongbingma/inventory-service/api/inventory/v1;v1b\x06proto3"
 
 var (
 	file_inventory_v1_inventory_proto_rawDescOnce sync.Once

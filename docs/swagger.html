@@ -18,8 +18,10 @@
   <h1>openapi.json 就在这里，但 Swagger UI 没加载出来</h1>
   <p>本页依赖 <code>unpkg.com</code> 上的 swagger-ui 静态资源。当前环境访问不到外网，
      于是渲染器没起来 —— 规范本身不受影响，直接用浏览器打开
-     <a href="./openapi.json">openapi.json</a>，或用任意支持 OpenAPI 3 的工具（Postman / Apifox / Insomnia）导入即可。</p>
-  <p>接口清单与错误语义的权威说明都在那份 JSON 的 <code>info.description</code> 里。</p>
+     <a href="./openapi.json">openapi.json</a>，或用任意支持 Swagger 2.0 的工具（Postman / Apifox / Insomnia / 各家 codegen）导入即可 ——
+     这份规范由 <code>protoc-gen-openapiv2</code> 从 <code>inventory.proto</code> 生成，格式是 Swagger 2.0。</p>
+  <p>接口清单与错误语义的权威说明都在那份 JSON 的 <code>info.description</code> 里，
+     而它本身来自 proto 注解（见 docs/adr/0005）。</p>
 </div>
 <p style="margin:8px 0 0;font-size:13px">
   错误码目录：<a href="./errors.md">errors.md</a>（由 errors.proto 生成，含 HTTP 码与是否该重试）

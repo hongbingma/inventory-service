@@ -105,7 +105,9 @@ HTTP 下它就是响应体的 `metadata` 字段；gRPC 下是 `google.rpc.ErrorI
 | `AdjustInventory` | `POST /api/v1/inventory/adjust` | 运营调整 |
 | `CreateAutoLockPlan` / `ListAutoLockPlans` | `POST /api/v1/inventory/plans`、`GET /api/v1/auto-lock-plans` | 自动锁库存计划 |
 
-服务起来后自带可点的 Swagger：`http://127.0.0.1:8000/docs/swagger.html`。
+服务起来后自带可点的 Swagger：`http://127.0.0.1:8000/docs/swagger.html`（规范在 `/docs/openapi.json`，
+错误码目录在 `/docs/errors.md`）。这份规范是 `protoc-gen-openapiv2` 从 proto 注解生成的 Swagger 2.0，
+接口语义写在 rpc 上方注释里 —— 想改文档就改 proto，见 [ADR-0005](docs/adr/0005-openapi-generated-from-proto.md)。
 
 ## 5. 性能与容量（实测，非估算）
 
@@ -222,7 +224,7 @@ deploy/observability/      Prometheus / Tempo / Loki / Promtail / Grafana 配置
 sqlc/{schema,queries}      SQL 唯一真源
 test/http/smoke.sh         52 项契约冒烟
 docs/                      文档地图、观测、压测、分区、错误码、ADR、图片
-scripts/                   生成/校验脚本（gen_error_doc.py、check_openapi.py）与脚本约定
+scripts/                   生成脚本（gen_error_doc.py）与脚本约定
 ```
 
 职责边界（重写的核心，其它都是配菜）：
@@ -239,7 +241,7 @@ scripts/                   生成/校验脚本（gen_error_doc.py、check_openap
 | --- | --- | --- |
 | 单元 | `make test` | 合批、桶脚本参数、错误映射、日志脱敏、压测工具解析与泄漏判定、分区边界解析与滚动计划 |
 | 集成 | `make test-integration` | 分区 janitor 连真库：边界接续、幂等、default 告警、DETACH、单实例互斥、无空洞路由；事务 savepoint：坏的一条只回滚自己 |
-| 静态 | `make check` | 文档与 proto 一致性（错误码目录 + openapi 路由/字段）、gofmt、`go vet` |
+| 静态 | `make check` | 文档与 proto 一致性（错误码目录 + openapi 生成物未漂）、gofmt、`go vet` |
 | 契约 | `make test-http` | 52 项 HTTP 断言：主链路、幂等、锁单生命周期、静默期、错误码、查询 |
 | 容量 | `make load` / `make soak` | 吞吐/分位、reason 分布、收尾对账、泄漏判定（退出码 2/3 可进 CI） |
 
@@ -254,7 +256,7 @@ scripts/                   生成/校验脚本（gen_error_doc.py、check_openap
 - **`sq` 不动是刻意的**：扣减只写 `wq`，`sq` 保持稳定基准，让对账退化成一次减法。
 - **批量接口用 SAVEPOINT 而不是"整批一事务 + 靠参数校验兜底"**：PG 里任意一条语句报错都会把事务标成 aborted，后面每条都只回 "current transaction is aborted"。不包 savepoint 的"逐条给结论"只在参数校验失败时成立，一个真实的 SQL 错误（唯一约束、锁超时、statement_timeout）会把整批连坐。代价是每条多两次往返（savepoint / release），而建库存是低频运维动作。
 - **accesslog 用 defer 记录**：顺序执行版本在 handler panic 时走不到日志 —— 外层 recovery 会给调用方 500、指标也有这次请求，日志却一行没有。panic 时打 `code=500 reason=PANIC` 再把 panic 上抛，错误转换与栈打印仍归 recovery。
-- **`docs/openapi.json` 是手写文档 + 机器校验**：Gnostic 那类 proto→openapi 生成器会把人工补的错误码表与语义说明全部冲掉，所以保留手写，用 `scripts/check_openapi.py` 反向校验（路由集合、requestBody/响应指向的 schema、字段集合）。改 proto 忘了改文档会直接让 `make check` 失败。
+- **`docs/openapi.json` 是生成物，不是手写文档**：早期版本手写它、再写一个反向校验脚本守着，结论是"手写就一定会漂"——校验器上线第一次跑就抓出 9 个字段过时、一个 query 参数漏写。现在改由 `protoc-gen-openapiv2` 从 `inventory.proto` 生成，接口语义写在 rpc 上方注释里，错误响应与 `x-request-no` 契约写在 `openapiv2_operation` 注解里，`make openapi-check` 用"重新生成 + diff"守住生成物已提交。迁移代价是格式从 OpenAPI 3.0 回到 Swagger 2.0（生成器只出 2.0，Swagger UI / Postman / Apifox 都吃），换来的是**描述文字也进了契约**：改接口忘了改文档这件事已经不可能发生，因为它就是同一份文件。
 
 ## 11. Roadmap
 

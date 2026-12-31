@@ -8,11 +8,15 @@
 
 | 脚本 | 方向 | 被谁调用 | 守什么 |
 | --- | --- | --- | --- |
-| [gen_error_doc.py](gen_error_doc.py) | proto → 文档 | `make errors`、`make check` | `docs/errors.md` 整篇、`openapi.json` 的 `ErrorReason` 与每个操作的"可能错误码" |
-| [check_openapi.py](check_openapi.py) | 文档 ↔ proto 反向校验 | `make openapi-check`、`make check` | 路由集合、`requestBody`/响应指向的 schema、字段集合是否与 proto 一致 |
+| [gen_error_doc.py](gen_error_doc.py) | proto → 文档 | `make errors`、`make check` | `docs/errors.md` 整篇；`openapi.json` 的 `ErrorReason` 短名、每个操作的"可能错误码"、info 里的错误语义表 |
 
-两个脚本都是**只用标准库**（`json` / `re` / `pathlib`），跑起来不需要 pip：
+只剩一个脚本，**只用标准库**（`json` / `re` / `pathlib`），跑起来不需要 pip：
 CI 与本地环境一致，不会出现"CI 里少装一个包"的偶发失败。
+
+> `check_openapi.py` 已在"openapi 迁到 proto 注解 + 生成器"那次改造里删除：
+> 它做的是"手写文档 vs proto"的反向校验，而现在 `openapi.json` 本身就是生成物，
+> 同一件事改由 `make openapi-check` 的"重新生成 + diff"承担，覆盖面反而更全
+> （连描述文本、错误响应都一起守住了）。
 
 ## gen_error_doc.py
 
@@ -25,23 +29,26 @@ CI 与本地环境一致，不会出现"CI 里少装一个包"的偶发失败。
 - 需要在文档里加的"人话正文"（FAQ、metadata 约定、三条纪律）**必须改这个脚本里的模板列表**，
   这是 v0.0.3 掉过一坑后的固定做法。
 
-## check_openapi.py
+## gen_error_doc.py 在生成链里的位置
 
-`docs/openapi.json` 是**手写文档**（刻意不接 Gnostic 那类生成器：它们会把人工补的错误码表和语义说明冲掉，
-而那些恰恰是这份文档最值钱的部分）。手写就一定会漂，所以用反向校验代替生成：
+```
+inventory.proto + errors.proto ──protoc-gen-openapiv2──▶ docs/openapi.json（路由/schema/描述/错误响应）
+errors.proto ──gen_error_doc.py──▶ docs/errors.md（整篇）
+             └──▶ 回填 openapi.json：ErrorReason 短名归一、每个操作追加"### 可能错误码"、info 追加错误语义表
+```
 
-1. RPC ↔ path/verb 一一对应；
-2. 每个 path 的 `requestBody` / 200 响应指向的 schema 就是该 RPC 的 `Request` / `Reply`；
-3. schema 属性集合 == proto 消息字段集合（改名、增删字段都会被抓到）。
+脚本只做生成器**读不到**的三件事：
 
-GET 的 RPC 没有 body，脚本改为校验"每个请求字段都出现在 path/query 参数里"。
+1. `ErrorReason` 的枚举值在 proto 里必须带 `ERROR_REASON_` 前缀（protobuf 枚举同 package 共享作用域），
+   而线上发出的 `reason` 是短名 —— 归一，否则文档里的枚举值对不上真实 JSON；
+2. 每个操作的"### 可能错误码"来自 `errors.proto` 三列注释的第三列，生成器不认这种约定；
+3. `info.description` 里的错误语义表，同样按 `(errors.code)` 注解现算。
 
-它复用 `gen_error_doc.py` 的解析逻辑的思路（正则按平衡括号切 message/rpc 块），
-但不共享代码 —— 两个脚本加起来 400 行，耦合起来反而更难读。
+其余一切都由 proto 注解决定。改描述就去改 proto 里 rpc 上方的注释，不要改 JSON。
 
 ## 加新脚本的约定
 
 - 能进 `make check` 就进：CI 只跑一条命令，漏挂等于没写。
-- 只读校验的脚本要能在**没网、没起服务、没连库**的情况下跑完（当前两个都满足）。
+- 只读校验的脚本要能在**没网、没起服务、没连库**的情况下跑完（当前脚本满足）。
 - 脚本失败要打印**具体哪一条**不一致，不要只 `exit 1`：报错信息就是它唯一的产出。
 - 不要往仓库里放带凭据的一次性脚本；发布流程写在 README/Release 里，凭据走环境变量。

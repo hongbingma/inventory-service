@@ -20,8 +20,9 @@
 4. **一致性由测试守**：`internal/pkg/errs/errs_test.go` 遍历枚举，要求除保留值外
    每个码都挂了合法状态码注解，且文案与 `Catalog()` 一一对应。
 5. **文档由脚本生成**：`scripts/gen_error_doc.py` 读注解产出 `docs/errors.md`，
-   并把 `ErrorReason` schema（含枚举说明）与每个操作的"可能错误码"段落注入
-   `docs/openapi.json`。`make errors` 重新生成，`make errors-check` 校验漂移。
+   并回填 `docs/openapi.json`：`ErrorReason` 短名归一、每个操作的"可能错误码"段落、info 里的错误语义表。
+   `make errors` 重新生成，`make errors-check` 校验漂移。
+   （`openapi.json` 本身从 v0.0.5 起由 proto 注解生成，见 [ADR-0005](0005-openapi-generated-from-proto.md)。）
 6. **机器要读的字段放 metadata**：`field`（出错字段名）与 `retry_after`（建议退避秒数）
    走 kratos 的 `Error.Metadata`，HTTP 下是响应体的 `metadata`，gRPC 下是
    `google.rpc.ErrorInfo.metadata` —— 两个协议同一份内容。

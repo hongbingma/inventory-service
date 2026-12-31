@@ -133,11 +133,95 @@ func (ErrorReason) EnumDescriptor() ([]byte, []int) {
 	return file_inventory_v1_errors_proto_rawDescGZIP(), []int{0}
 }
 
+// Error 是所有失败响应的响应体（HTTP 与 gRPC 的 ErrorInfo 对应同一份内容）。
+//
+// 定义在 proto 里而不是手写在 openapi：`error schema 由契约产出`，
+// 调用方生成的客户端模型与文档里的模型不会各说各话。
+type Error struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// HTTP 语义码（412/409/503…），与 gRPC status code 同一套映射。
+	Code int32 `protobuf:"varint,1,opt,name=code,proto3" json:"code,omitempty"`
+	// 稳定分支键，调用方按它做决定；枚举值对外不带 ERROR_REASON_ 前缀。
+	Reason ErrorReason `protobuf:"varint,2,opt,name=reason,proto3,enum=inventory.v1.ErrorReason" json:"reason,omitempty"`
+	// 给人看的文案，随时可能改，不要解析。
+	Message string `protobuf:"bytes,3,opt,name=message,proto3" json:"message,omitempty"`
+	// 机器可读的结构化字段：field（出错字段名）、retry_after（建议退避秒数）。
+	Metadata      map[string]string `protobuf:"bytes,4,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Error) Reset() {
+	*x = Error{}
+	mi := &file_inventory_v1_errors_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Error) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Error) ProtoMessage() {}
+
+func (x *Error) ProtoReflect() protoreflect.Message {
+	mi := &file_inventory_v1_errors_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Error.ProtoReflect.Descriptor instead.
+func (*Error) Descriptor() ([]byte, []int) {
+	return file_inventory_v1_errors_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *Error) GetCode() int32 {
+	if x != nil {
+		return x.Code
+	}
+	return 0
+}
+
+func (x *Error) GetReason() ErrorReason {
+	if x != nil {
+		return x.Reason
+	}
+	return ErrorReason_ERROR_REASON_UNSPECIFIED
+}
+
+func (x *Error) GetMessage() string {
+	if x != nil {
+		return x.Message
+	}
+	return ""
+}
+
+func (x *Error) GetMetadata() map[string]string {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
 var File_inventory_v1_errors_proto protoreflect.FileDescriptor
 
 const file_inventory_v1_errors_proto_rawDesc = "" +
 	"\n" +
-	"\x19inventory/v1/errors.proto\x12\finventory.v1\x1a\x13errors/errors.proto*\xb9\x04\n" +
+	"\x19inventory/v1/errors.proto\x12\finventory.v1\x1a\x13errors/errors.proto\"\xe4\x01\n" +
+	"\x05Error\x12\x12\n" +
+	"\x04code\x18\x01 \x01(\x05R\x04code\x121\n" +
+	"\x06reason\x18\x02 \x01(\x0e2\x19.inventory.v1.ErrorReasonR\x06reason\x12\x18\n" +
+	"\amessage\x18\x03 \x01(\tR\amessage\x12=\n" +
+	"\bmetadata\x18\x04 \x03(\v2!.inventory.v1.Error.MetadataEntryR\bmetadata\x1a;\n" +
+	"\rMetadataEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*\xb9\x04\n" +
 	"\vErrorReason\x12\x1c\n" +
 	"\x18ERROR_REASON_UNSPECIFIED\x10\x00\x12*\n" +
 	"\x1fERROR_REASON_INSUFFICIENT_STOCK\x10\xe9\a\x1a\x04\xa8E\x9c\x03\x12%\n" +
@@ -167,15 +251,20 @@ func file_inventory_v1_errors_proto_rawDescGZIP() []byte {
 }
 
 var file_inventory_v1_errors_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_inventory_v1_errors_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
 var file_inventory_v1_errors_proto_goTypes = []any{
 	(ErrorReason)(0), // 0: inventory.v1.ErrorReason
+	(*Error)(nil),    // 1: inventory.v1.Error
+	nil,              // 2: inventory.v1.Error.MetadataEntry
 }
 var file_inventory_v1_errors_proto_depIdxs = []int32{
-	0, // [0:0] is the sub-list for method output_type
-	0, // [0:0] is the sub-list for method input_type
-	0, // [0:0] is the sub-list for extension type_name
-	0, // [0:0] is the sub-list for extension extendee
-	0, // [0:0] is the sub-list for field type_name
+	0, // 0: inventory.v1.Error.reason:type_name -> inventory.v1.ErrorReason
+	2, // 1: inventory.v1.Error.metadata:type_name -> inventory.v1.Error.MetadataEntry
+	2, // [2:2] is the sub-list for method output_type
+	2, // [2:2] is the sub-list for method input_type
+	2, // [2:2] is the sub-list for extension type_name
+	2, // [2:2] is the sub-list for extension extendee
+	0, // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_inventory_v1_errors_proto_init() }
@@ -189,13 +278,14 @@ func file_inventory_v1_errors_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_inventory_v1_errors_proto_rawDesc), len(file_inventory_v1_errors_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   0,
+			NumMessages:   2,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
 		GoTypes:           file_inventory_v1_errors_proto_goTypes,
 		DependencyIndexes: file_inventory_v1_errors_proto_depIdxs,
 		EnumInfos:         file_inventory_v1_errors_proto_enumTypes,
+		MessageInfos:      file_inventory_v1_errors_proto_msgTypes,
 	}.Build()
 	File_inventory_v1_errors_proto = out.File
 	file_inventory_v1_errors_proto_goTypes = nil

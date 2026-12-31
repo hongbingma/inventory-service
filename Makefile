@@ -8,8 +8,15 @@ PKG := ./...
 # 自动跟着变，不需要改代码（改代码意味着发版还得多一个 commit，且容易忘）。
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -X main.version=$(VERSION)
+# proto 生成需要两个 include 根：kratos 的 third_party（google/api）与 grpc-gateway
+# （protoc-gen-openapiv2 的 options）。用 go list -m 现取，避免把机器路径写死。
+KRATOS ?= $(shell $(GO) list -m -f '{{.Dir}}' github.com/go-kratos/kratos/v3 2>/dev/null)
+GATEWAY ?= $(shell $(GO) list -m -f '{{.Dir}}' github.com/grpc-ecosystem/grpc-gateway/v2 2>/dev/null)
+# json_names_for_fields=false：文档里的字段与 path 参数都用 proto 原名。
+# 若改成 true，path 参数会被写成 {inventoryId}，与真实路由 {inventory_id} 对不上。
+OPENAPI_OPTS := json_names_for_fields=false,allow_merge=true,merge_file_name=openapi,openapi_naming_strategy=simple,disable_default_errors=true
 
-.PHONY: help build run run-bench test test-integration test-http load load-http load-csv soak sqlc proto errors errors-check openapi-check check fmt vet tidy migrate up down reset ps logs clean zip
+.PHONY: help build run run-bench test test-integration test-http load load-http load-csv soak sqlc proto errors errors-check openapi-check errors-check check fmt vet tidy migrate up down reset ps logs clean zip
 
 help:
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed 's/:.*##/\t/' | column -t -s "$$(printf '\t')"
@@ -64,29 +71,47 @@ soak: ## 长稳压测：make soak CONCURRENCY=100 SOAK_DURATION=30m
 sqlc: ## 由 sqlc/queries + sqlc/schema 重新生成 internal/data/db
 	sqlc generate
 
-proto: ## 重生成 api（pb / grpc / http）
+proto: ## 重生成 api（pb / grpc / http）与 docs/openapi.json
 	@test -n "$(KRATOS)" || (echo "需要 KRATOS=<kratos v3 module dir>" && exit 1)
-	protoc -I api -I "$(KRATOS)/third_party" \
+	@test -n "$(GATEWAY)" || (echo "需要 GATEWAY=<grpc-gateway v2 module dir>" && exit 1)
+	@command -v protoc-gen-openapiv2 >/dev/null || \
+		(echo "缺 protoc-gen-openapiv2：go install github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2@v2.28.0" && exit 1)
+	protoc -I api -I "$(KRATOS)/third_party" -I "$(GATEWAY)" \
 		--go_out=paths=source_relative:api \
 		--go-grpc_out=paths=source_relative:api \
 		--go-grpc_opt=require_unimplemented_servers=false \
 		--go-http_out=paths=source_relative:api \
 		api/inventory/v1/inventory.proto
 	# 错误目录单独生成（它没有 RPC，不需要 grpc/http 产物）
-	protoc -I api --go_out=paths=source_relative:api api/inventory/v1/errors.proto
+	protoc -I api -I "$(KRATOS)/third_party" --go_out=paths=source_relative:api api/inventory/v1/errors.proto
+	# OpenAPI 也是生成物：接口语义、header 契约、错误响应 schema 全在 proto 注解里。
+	# 两个 proto 一起喂进去（allow_merge），Error / ErrorReason 才会落进 definitions。
+	protoc -I api -I "$(KRATOS)/third_party" -I "$(GATEWAY)" \
+		--openapiv2_out=docs --openapiv2_opt=$(OPENAPI_OPTS) \
+		api/inventory/v1/inventory.proto api/inventory/v1/errors.proto
+	@mv docs/openapi.swagger.json docs/openapi.json
+	@echo "✓ 生成 api/inventory/v1/*.pb.go 与 docs/openapi.json"
 
-errors: ## 由 errors.proto 重新生成 docs/errors.md 并注入 openapi.json
+errors: ## 由 errors.proto 生成 docs/errors.md（并给 openapi.json 补错误码段落）
 	python3 scripts/gen_error_doc.py
 
-errors-check: ## 校验生成物是否与 proto 一致（CI 用）
+errors-check: ## 校验 docs/errors.md 是否与 errors.proto 一致（CI 用）
 	@cp docs/errors.md /tmp/.ec.md && cp docs/openapi.json /tmp/.ec.json
 	@python3 scripts/gen_error_doc.py >/dev/null
-	@if diff -q /tmp/.ec.md docs/errors.md >/dev/null && diff -q /tmp/.ec.json docs/openapi.json >/dev/null; then \
-		echo "✓ 文档与 errors.proto 一致"; \
-	else echo "✗ docs/errors.md 或 openapi.json 与 errors.proto 不一致，请先 make errors 并提交"; exit 1; fi
+	@if diff -q /tmp/.ec.md docs/errors.md >/dev/null; then \
+		echo "✓ errors.md 与 errors.proto 一致"; \
+	else echo "✗ docs/errors.md 与 errors.proto 不一致，请先 make errors 并提交"; exit 1; fi
 
-openapi-check: ## 校验 docs/openapi.json 与 proto 是否漂移（CI 用）
-	@python3 scripts/check_openapi.py
+openapi-check: ## 重新生成 openapi.json 并比对：生成器保证不漂，漂了就是没提交生成物（CI 用）
+	@cp docs/openapi.json /tmp/.oc.json
+	@$(MAKE) --no-print-directory proto >/dev/null || (echo "✗ 生成失败（检查 KRATOS / GATEWAY）" && exit 1)
+	@python3 scripts/gen_error_doc.py >/dev/null
+	@if diff -q /tmp/.oc.json docs/openapi.json >/dev/null; then \
+		echo "✓ docs/openapi.json 与 proto 注解一致"; \
+	else \
+		echo "✗ docs/openapi.json 与 proto 注解不一致，请先 make proto && make errors 并提交生成物"; \
+		diff -u /tmp/.oc.json docs/openapi.json | head -40; exit 1; \
+	fi
 
 check: ## CI 全量静态校验：文档与 proto 一致性 + gofmt + vet
 	@$(MAKE) errors-check

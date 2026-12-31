@@ -66,3 +66,18 @@ enum ErrorReason {
   // 内部错误（不可归因） | 上报，附 trace id | *
   ERROR_REASON_INTERNAL = 1013 [(errors.code) = 500];
 }
+
+// Error 是所有失败响应的响应体（HTTP 与 gRPC 的 ErrorInfo 对应同一份内容）。
+//
+// 定义在 proto 里而不是手写在 openapi：`error schema 由契约产出`，
+// 调用方生成的客户端模型与文档里的模型不会各说各话。
+message Error {
+  // HTTP 语义码（412/409/503…），与 gRPC status code 同一套映射。
+  int32 code = 1;
+  // 稳定分支键，调用方按它做决定；枚举值对外不带 ERROR_REASON_ 前缀。
+  ErrorReason reason = 2;
+  // 给人看的文案，随时可能改，不要解析。
+  string message = 3;
+  // 机器可读的结构化字段：field（出错字段名）、retry_after（建议退避秒数）。
+  map<string, string> metadata = 4;
+}

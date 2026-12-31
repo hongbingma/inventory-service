@@ -156,18 +156,34 @@ def write_markdown(items):
 
 
 def patch_openapi(items):
-    spec = json.loads(OPENAPI.read_text(encoding="utf-8"))
-    comps = spec.setdefault("components", {}).setdefault("schemas", {})
+    """在 protoc-gen-openapiv2 的生成物上做两处"只有脚本能知道的"后处理。
 
-    comps["ErrorReason"] = {
-        "type": "string",
-        "title": "ErrorReason",
-        "description": "错误码目录。调用方按 reason 分支；完整语义见 /docs/errors.md。",
-        "enum": [it["reason"] for it in items],
-        "x-enum-descriptions": [
-            f"{it['http']} · {it['meaning']}" for it in items
-        ],
-    }
+    docs/openapi.json 是生成物（Swagger 2.0），脚本不再手写 schema：
+    1. ErrorReason 的枚举值在 proto 里必须带 ERROR_REASON_ 前缀（protobuf 枚举
+       在同一 package 内共享作用域），而运行时发出的 reason 是短名 —— 归一化，
+       否则文档里写的枚举值与线上 JSON 对不上；
+    2. 每个操作的"### 可能错误码"来自 errors.proto 的第三列注释，生成器读不到。
+    """
+    spec = json.loads(OPENAPI.read_text(encoding="utf-8"))
+    defs = spec.setdefault("definitions", {})
+
+    er = defs.get("ErrorReason")
+    if er is None:
+        sys.exit("生成物里没有 ErrorReason：先跑 make proto（openapi 要把 errors.proto 一起喂给生成器）")
+    er["enum"] = [it["reason"] for it in items]
+    # 生成器会把零值（ERROR_REASON_UNSPECIFIED）塞成 default；运行时永远不会发出它
+    er.pop("default", None)
+    er["description"] = "错误码目录。调用方按 reason 分支；完整语义见 /docs/errors.md。"
+    er["x-enum-descriptions"] = [f"{it['http']} · {it['meaning']}" for it in items]
+
+    err = defs.get("Error")
+    if err is not None:
+        err["example"] = {
+            "code": 409,
+            "reason": "LOCK_NOT_READY",
+            "message": "静默期未过，稍后重试",
+            "metadata": {"retry_after": "7"},
+        }
 
     # 每个操作追加"可能错误码"段落；先剥掉旧段落，保证脚本可重复执行
     marker = "\n\n### 可能错误码\n"
@@ -211,9 +227,17 @@ def patch_openapi(items):
             touched += 1
 
     info = spec.setdefault("info", {})
-    tail = "\n\n错误码统一在 `api/inventory/v1/errors.proto` 定义，见 [错误码目录](/docs/errors.md)。"
-    if "/docs/errors.md" not in info.get("description", ""):
-        info["description"] = info.get("description", "") + tail
+    # 错误语义表也由 proto 生成：旧版是 info.description 里手写的一张表，
+    # 加一个错误码就要手改两处，正是这次迁移要消灭的那类重复。
+    desc = info.get("description", "")
+    marker = "\n\n## 错误语义\n"
+    if marker in desc:
+        desc = desc.split(marker)[0]
+    table = [marker, "| HTTP | reason | 含义 |", "|---|---|---|"]
+    for it in sorted(items, key=lambda i: (i["http"], i["reason"])):
+        table.append(f"| {it['http']} | `{it['reason']}` | {it['meaning']} |")
+    table += ["", "完整目录（含 metadata 约定与使用纪律）见 [错误码目录](/docs/errors.md)。", ""]
+    info["description"] = desc + "\n".join(table)
 
     OPENAPI.write_text(json.dumps(spec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return touched

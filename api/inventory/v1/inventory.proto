@@ -3,52 +3,379 @@ syntax = "proto3";
 package inventory.v1;
 
 import "google/api/annotations.proto";
+import "protoc-gen-openapiv2/options/annotations.proto";
 
 option go_package = "github.com/hongbingma/inventory-service/api/inventory/v1;v1";
+
+// OpenAPI 由本 proto 生成（protoc-gen-openapiv2），docs/openapi.json 是生成物、不再手写。
+// 接口语义写在 rpc 上方注释里，错误响应与 header 契约写在 openapiv2_operation 注解里，
+// 生成链见 Makefile 的 proto / openapi-check 目标。
+option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
+  info: {
+    title: "热点库存服务 API"
+    version: "0.7.0"
+    description: "Redis 分桶扣减 + PostgreSQL 合并结算的热点库存服务。\n\n## 三条必须先读懂的设计约束\n\n1. **只有 `deduct`（以及 `lock`）在热路径上**：Redis 只做计数准入，DB 只做单据做账，两边靠水位幂等结算对齐。\n2. **`sq` 含 `lq`**：`lq` 是已划拨未结算的信用额度。结算做 `sq -= δ` 且 `lq -= δ`；回收只做 `lq -= released`，`sq` 不动 —— 把回收写成 `sq += released` 会凭空多卖。\n3. **幂等键只在请求头 `x-request-no`**：长度 8..64、字符集 `[A-Za-z0-9-_]`。只读与运营接口不要求它，它们靠自身状态幂等。\n\n## int64 的序列化\n\n用 protojson 编解码，`int64` 在 JSON 里是**字符串**（如 `\"123\"`），这是 proto 规范要求，不是笔误。\n\n错误码统一在 `api/inventory/v1/errors.proto` 定义，见 [错误码目录](/docs/errors.md)。\n\n## 字段命名\n\n本文件里的字段用 proto 原名（snake_case）。protojson 解析时不区分 snake_case 与 lowerCamel，响应默认输出 lowerCamel —— 生成客户端时按你所用工具的规范来，别拿文档里的字段名去硬拼接。"
+  }
+  schemes: HTTP
+  consumes: "application/json"
+  produces: "application/json"
+  tags: { name: "扣减" description: "扣减、确认、回滚的热路径" }
+  tags: { name: "划拨" description: "锁单/划拨与换发" }
+  tags: { name: "库存" description: "库存读写与人工调整" }
+  tags: { name: "运营" description: "关桶、回收、合并结算、交接" }
+  tags: { name: "对账" description: "锁单与库存对账" }
+  tags: { name: "排期" description: "自动划拨排期" }
+};
 
 // Inventory 库存服务契约（阶段 0：只定契约与传输层，不含真实业务）。
 //
 // 幂等键约定：所有写接口的幂等键 x-request-no 由 metadata / HTTP header 传入，
-// 不出现在请求消息里。原因见 docs/adr/0001-request-no-in-metadata.md：
+// 不出现在请求消息里。原因见 docs/adr/0004-error-codes-as-contract.md 与 docs/errors.md：
 // 它必须在解析 body 之前校验，且两个协议必须完全一致。
 service Inventory {
+  // 扣减
+  //
+  // 热路径：Redis 分桶准入 + DB 单据记账。bucket 路径不落明细行，db 路径落一行明细。
+  //
   // 下单扣减
   rpc Deduct(DeductRequest) returns (DeductReply) {
     option (google.api.http) = {
       post: "/api/v1/inventory/deduct"
       body: "*"
     };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      tags: "扣减"
+      parameters: { headers: {
+        name: "x-request-no"
+        description: "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
+        type: STRING
+        required: true
+      } }
+      responses: {
+        key: "400"
+        value: {
+          description: "参数校验失败 / 幂等键缺失或非法"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "404"
+        value: {
+          description: "库存或锁单不存在"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "412"
+        value: {
+          description: "可售不足"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "429"
+        value: {
+          description: "被限流"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "500"
+        value: {
+          description: "内部错误"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "结果未知：写库超时，必须用同一幂等键重放核对"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+    };
   }
 
+  // 确认扣减
+  //
+  // 把已扣减的单据置为确认终态。
+  //
   // 支付确认：wq -> oq
   rpc Confirm(ConfirmRequest) returns (ConfirmReply) {
     option (google.api.http) = {
       post: "/api/v1/inventory/confirm"
       body: "*"
     };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      tags: "扣减"
+      parameters: { headers: {
+        name: "x-request-no"
+        description: "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
+        type: STRING
+        required: true
+      } }
+      responses: {
+        key: "400"
+        value: {
+          description: "参数校验失败 / 幂等键缺失或非法"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "404"
+        value: {
+          description: "库存或锁单不存在"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "412"
+        value: {
+          description: "可售不足"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "429"
+        value: {
+          description: "被限流"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "500"
+        value: {
+          description: "内部错误"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "结果未知：写库超时，必须用同一幂等键重放核对"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+    };
   }
 
+  // 回滚扣减
+  //
+  // 把已扣减的量归还到原池（bucket 归还桶，db 归还库存行）。
+  //
   // 取消回补：wq/oq -> sq
   rpc Rollback(RollbackRequest) returns (RollbackReply) {
     option (google.api.http) = {
       post: "/api/v1/inventory/rollback"
       body: "*"
     };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      tags: "扣减"
+      parameters: { headers: {
+        name: "x-request-no"
+        description: "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
+        type: STRING
+        required: true
+      } }
+      responses: {
+        key: "400"
+        value: {
+          description: "参数校验失败 / 幂等键缺失或非法"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "404"
+        value: {
+          description: "库存或锁单不存在"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "412"
+        value: {
+          description: "可售不足"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "429"
+        value: {
+          description: "被限流"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "500"
+        value: {
+          description: "内部错误"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "结果未知：写库超时，必须用同一幂等键重放核对"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+    };
   }
 
+  // 创建锁单
+  //
+  // 把库存的一部分额度划给一次活动：DB 记 lq，Redis 建桶。
+  //
   // 预锁库存：sq 不动，lq 增加，初始化 Redis 分桶
   rpc Lock(LockRequest) returns (LockReply) {
     option (google.api.http) = {
       post: "/api/v1/inventory/lock"
       body: "*"
     };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      tags: "划拨"
+      parameters: { headers: {
+        name: "x-request-no"
+        description: "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
+        type: STRING
+        required: true
+      } }
+      responses: {
+        key: "400"
+        value: {
+          description: "参数校验失败 / 幂等键缺失或非法"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "404"
+        value: {
+          description: "库存或锁单不存在"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "412"
+        value: {
+          description: "可售不足"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "429"
+        value: {
+          description: "被限流"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "500"
+        value: {
+          description: "内部错误"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "结果未知：写库超时，必须用同一幂等键重放核对"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+    };
   }
 
   // 查询库存
+  //
+  // 只读，走 DB 状态读（FOR SHARE）；不要求幂等键，也不单独限流。
   rpc Get(GetRequest) returns (GetReply) {
     option (google.api.http) = {get: "/api/v1/inventory/{inventory_id}"};
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      tags: "库存"
+      responses: {
+        key: "400"
+        value: {
+          description: "参数校验失败 / 幂等键缺失或非法"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "404"
+        value: {
+          description: "库存或锁单不存在"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "412"
+        value: {
+          description: "可售不足"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "429"
+        value: {
+          description: "被限流"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "500"
+        value: {
+          description: "内部错误"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "结果未知：写库超时，必须用同一幂等键重放核对"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+    };
   }
 
+  // 关桶
+  //
+  // 停止往桶里放新额度并进入静默期；静默期内仍允许落账。
+  //
   // 关桶：此后不再有新请求走这个锁单的桶路径，静默期内仍允许在途落账。
   // 幂等：已关/已回收都返回当前状态，不报错。
   rpc CloseLockOrder(CloseLockOrderRequest) returns (CloseLockOrderReply) {
@@ -56,8 +383,64 @@ service Inventory {
       post: "/api/v1/inventory/lock/{lock_order_id}/close"
       body: "*"
     };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      tags: "运营"
+      responses: {
+        key: "400"
+        value: {
+          description: "参数校验失败 / 幂等键缺失或非法"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "404"
+        value: {
+          description: "库存或锁单不存在"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "412"
+        value: {
+          description: "可售不足"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "429"
+        value: {
+          description: "被限流"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "500"
+        value: {
+          description: "内部错误"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "结果未知：写库超时，必须用同一幂等键重放核对"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+    };
   }
 
+  // 回收
+  //
+  // 静默期后把桶里剩余额度归还库存：只减 lq，sq 不动。
+  //
   // 回收：静默期后结算最后一批，把未售出的额度从 lq 摘掉。
   // 静默期未过返回 409 LOCK_NOT_READY（语义是"稍后重试"，不是失败）。
   rpc ReclaimLockOrder(ReclaimLockOrderRequest) returns (ReclaimLockOrderReply) {
@@ -65,21 +448,185 @@ service Inventory {
       post: "/api/v1/inventory/lock/{lock_order_id}/reclaim"
       body: "*"
     };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      tags: "运营"
+      responses: {
+        key: "400"
+        value: {
+          description: "参数校验失败 / 幂等键缺失或非法"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "404"
+        value: {
+          description: "库存或锁单不存在"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "412"
+        value: {
+          description: "可售不足"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "429"
+        value: {
+          description: "被限流"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "500"
+        value: {
+          description: "内部错误"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "结果未知：写库超时，必须用同一幂等键重放核对"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+    };
   }
 
+  // 交接
+  //
+  // 把未结算量继承给一个新锁单，旧锁单直接置回收态。
+  //
   // 交接：把已关桶锁单的剩余额度转给新锁单，lq 不动。前置同回收（已关桶 + 静默期已过）。
   rpc HandoffLockOrder(HandoffLockOrderRequest) returns (HandoffLockOrderReply) {
     option (google.api.http) = {
       post: "/api/v1/inventory/lock/{lock_order_id}/handoff"
       body: "*"
     };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      tags: "运营"
+      responses: {
+        key: "400"
+        value: {
+          description: "参数校验失败 / 幂等键缺失或非法"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "404"
+        value: {
+          description: "库存或锁单不存在"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "412"
+        value: {
+          description: "可售不足"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "429"
+        value: {
+          description: "被限流"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "500"
+        value: {
+          description: "内部错误"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "结果未知：写库超时，必须用同一幂等键重放核对"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+    };
   }
 
+  // 重建桶
+  //
+  // 桶丢了（Redis 重启/被驱逐）时按 DB 水位重建，幂等。
+  //
   // 桶重建：以 DB 事实为准恢复桶（桶被驱逐/Redis 丢数据时用）。
   rpc RebuildBuckets(RebuildBucketsRequest) returns (RebuildBucketsReply) {
     option (google.api.http) = {
       post: "/api/v1/inventory/lock/{lock_order_id}/buckets/rebuild"
       body: "*"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      tags: "运营"
+      responses: {
+        key: "400"
+        value: {
+          description: "参数校验失败 / 幂等键缺失或非法"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "404"
+        value: {
+          description: "库存或锁单不存在"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "412"
+        value: {
+          description: "可售不足"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "429"
+        value: {
+          description: "被限流"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "500"
+        value: {
+          description: "内部错误"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "结果未知：写库超时，必须用同一幂等键重放核对"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
     };
   }
 
@@ -88,82 +635,664 @@ service Inventory {
   // 对账是只读的：发现差异只报告，不自动修。自动修会把"有人直连改库"这类
   // 需要人看的证据擦掉。修账动作只允许 rebuild（以 DB 为准恢复缓存）。
 
+  // 对账锁单
+  //
+  // 只读只报不修；findings 为空表示一致。
+  //
+  // ===== 阶段 5：对账与排期自动锁 =====
+  // 对账是只读的：发现差异只报告，不自动修。自动修会把"有人直连改库"这类
+  // 需要人看的证据擦掉。修账动作只允许 rebuild（以 DB 为准恢复缓存）。
   // 对账一张锁单：DB 账目 + Redis 桶余量
   rpc ReconcileLockOrder(ReconcileLockOrderRequest) returns (ReconcileLockOrderReply) {
     option (google.api.http) = {
       post: "/api/v1/inventory/lock/{lock_order_id}/reconcile"
     };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      tags: "对账"
+      responses: {
+        key: "400"
+        value: {
+          description: "参数校验失败 / 幂等键缺失或非法"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "404"
+        value: {
+          description: "库存或锁单不存在"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "412"
+        value: {
+          description: "可售不足"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "429"
+        value: {
+          description: "被限流"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "500"
+        value: {
+          description: "内部错误"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "结果未知：写库超时，必须用同一幂等键重放核对"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+    };
   }
 
+  // 对账库存
+  //
+  // 核对 sq/wq/oq/lq 恒等式与各锁单；只读。
+  //
   // 对账一个库存：inventory.lq 是否等于所有未终态锁单的剩余额度之和
   rpc ReconcileInventory(ReconcileInventoryRequest) returns (ReconcileInventoryReply) {
     option (google.api.http) = {
       post: "/api/v1/inventory/{inventory_id}/reconcile"
     };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      tags: "对账"
+      responses: {
+        key: "400"
+        value: {
+          description: "参数校验失败 / 幂等键缺失或非法"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "404"
+        value: {
+          description: "库存或锁单不存在"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "412"
+        value: {
+          description: "可售不足"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "429"
+        value: {
+          description: "被限流"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "500"
+        value: {
+          description: "内部错误"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "结果未知：写库超时，必须用同一幂等键重放核对"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+    };
   }
 
+  // 建自动锁排期
+  //
+  // 按周期自动建锁单。next_run_at 由一条认领语句原子推进（FOR UPDATE SKIP LOCKED），多实例安全。
+  //
   // 建一条排期自动划拨（到点才建锁单，不提前冻结额度）
   rpc CreateAutoLockPlan(CreateAutoLockPlanRequest) returns (CreateAutoLockPlanReply) {
     option (google.api.http) = {
       post: "/api/v1/inventory/plans"
       body: "*"
     };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      tags: "排期"
+      responses: {
+        key: "400"
+        value: {
+          description: "参数校验失败 / 幂等键缺失或非法"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "404"
+        value: {
+          description: "库存或锁单不存在"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "412"
+        value: {
+          description: "可售不足"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "429"
+        value: {
+          description: "被限流"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "500"
+        value: {
+          description: "内部错误"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "结果未知：写库超时，必须用同一幂等键重放核对"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+    };
   }
 
   // ===== 阶段 6：库存维护 + 运营三件套（merge / recycle / adjust）=====
 
+  // 新建库存
+  //
+  // 业务键 (tenant,sku,warehouse) 冲突时返回既有行并 created=false，不报错。
+  //
+  // ===== 阶段 6：库存维护 + 运营三件套（merge / recycle / adjust）=====
   // 新建库存行（业务键重复时返回现有行，created=false）
   rpc AddInventory(AddInventoryRequest) returns (AddInventoryReply) {
     option (google.api.http) = {
       post: "/api/v1/inventory"
       body: "*"
     };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      tags: "库存"
+      parameters: { headers: {
+        name: "x-request-no"
+        description: "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
+        type: STRING
+        required: true
+      } }
+      responses: {
+        key: "400"
+        value: {
+          description: "参数校验失败 / 幂等键缺失或非法"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "404"
+        value: {
+          description: "库存或锁单不存在"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "412"
+        value: {
+          description: "可售不足"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "429"
+        value: {
+          description: "被限流"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "500"
+        value: {
+          description: "内部错误"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "结果未知：写库超时，必须用同一幂等键重放核对"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+    };
   }
 
+  // 批量新建库存
+  //
+  // 逐条给结论（outcomes 与 items 等长）；一条脏数据不连坐整批。
+  //
   // 批量新建（逐条结论，不连坐）
   rpc BatchAddInventory(BatchAddInventoryRequest) returns (BatchAddInventoryReply) {
     option (google.api.http) = {
       post: "/api/v1/inventory/batch"
       body: "*"
     };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      tags: "库存"
+      parameters: { headers: {
+        name: "x-request-no"
+        description: "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
+        type: STRING
+        required: true
+      } }
+      responses: {
+        key: "400"
+        value: {
+          description: "参数校验失败 / 幂等键缺失或非法"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "404"
+        value: {
+          description: "库存或锁单不存在"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "412"
+        value: {
+          description: "可售不足"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "429"
+        value: {
+          description: "被限流"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "500"
+        value: {
+          description: "内部错误"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "结果未知：写库超时，必须用同一幂等键重放核对"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+    };
   }
 
+  // 批量查询库存
+  //
+  // 按 id 批量查；查不到的落 missing_ids，不伪造空行。
+  //
   // 批量查询（按 id）
   rpc BatchGetInventory(BatchGetInventoryRequest) returns (BatchGetInventoryReply) {
     option (google.api.http) = {
       post: "/api/v1/inventory/batch-get"
       body: "*"
     };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      tags: "库存"
+      responses: {
+        key: "400"
+        value: {
+          description: "参数校验失败 / 幂等键缺失或非法"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "404"
+        value: {
+          description: "库存或锁单不存在"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "412"
+        value: {
+          description: "可售不足"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "429"
+        value: {
+          description: "被限流"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "500"
+        value: {
+          description: "内部错误"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "结果未知：写库超时，必须用同一幂等键重放核对"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+    };
   }
 
+  // 人工调整
+  //
+  // 唯一允许直接改 sq/wq/oq/lq 的入口：行锁 + 不变量校验 + 审计表留痕，三件事同一事务。
+  //
   // 人工调整（唯一允许直接改 sq/wq/oq/lq 的入口，强制审计）
   rpc AdjustInventory(AdjustInventoryRequest) returns (AdjustInventoryReply) {
     option (google.api.http) = {
       post: "/api/v1/inventory/adjust"
       body: "*"
     };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      tags: "库存"
+      parameters: { headers: {
+        name: "x-request-no"
+        description: "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
+        type: STRING
+        required: true
+      } }
+      responses: {
+        key: "400"
+        value: {
+          description: "参数校验失败 / 幂等键缺失或非法"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "404"
+        value: {
+          description: "库存或锁单不存在"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "412"
+        value: {
+          description: "可售不足"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "429"
+        value: {
+          description: "被限流"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "500"
+        value: {
+          description: "内部错误"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "结果未知：写库超时，必须用同一幂等键重放核对"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+    };
   }
 
+  // 合并结算
+  //
+  // 把该库存下所有生效锁单的未结算明细现在一次性搬进 DB，不等后台结算周期。
+  //
   // 合并结算：把该库存下所有生效锁单的未结算明细现在就搬进 DB
   rpc MergeInventory(MergeInventoryRequest) returns (MergeInventoryReply) {
     option (google.api.http) = {
       post: "/api/v1/inventory/{inventory_id}/merge"
     };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      tags: "运营"
+      responses: {
+        key: "400"
+        value: {
+          description: "参数校验失败 / 幂等键缺失或非法"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "404"
+        value: {
+          description: "库存或锁单不存在"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "412"
+        value: {
+          description: "可售不足"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "429"
+        value: {
+          description: "被限流"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "500"
+        value: {
+          description: "内部错误"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "结果未知：写库超时，必须用同一幂等键重放核对"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+    };
   }
 
+  // 批量回收
+  //
+  // 静默期已过的锁单现在收掉；inventory_id=0 表示全部。
+  //
   // 批量回收：静默期已过的锁单现在收掉（inventory_id=0 表示全部）
   rpc RecycleInventory(RecycleInventoryRequest) returns (RecycleInventoryReply) {
     option (google.api.http) = {
       post: "/api/v1/inventory/{inventory_id}/recycle"
     };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      tags: "运营"
+      responses: {
+        key: "400"
+        value: {
+          description: "参数校验失败 / 幂等键缺失或非法"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "404"
+        value: {
+          description: "库存或锁单不存在"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "412"
+        value: {
+          description: "可售不足"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "429"
+        value: {
+          description: "被限流"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "500"
+        value: {
+          description: "内部错误"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "结果未知：写库超时，必须用同一幂等键重放核对"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+    };
   }
 
+  // 列出排期
+  //
+  // limit 0 取默认，上限 500。
+  //
   // 列出排期。
   // 路径不能挂在 /api/v1/inventory/ 下：GET /api/v1/inventory/{inventory_id} 会把
   // "plans" 当成 inventory_id 解析，直接 400 CODEC（踩过）。
   rpc ListAutoLockPlans(ListAutoLockPlansRequest) returns (ListAutoLockPlansReply) {
     option (google.api.http) = {
       get: "/api/v1/auto-lock-plans"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      tags: "排期"
+      responses: {
+        key: "400"
+        value: {
+          description: "参数校验失败 / 幂等键缺失或非法"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "404"
+        value: {
+          description: "库存或锁单不存在"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "412"
+        value: {
+          description: "可售不足"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "429"
+        value: {
+          description: "被限流"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "500"
+        value: {
+          description: "内部错误"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "结果未知：写库超时，必须用同一幂等键重放核对"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
     };
   }
 }
