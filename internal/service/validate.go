@@ -2,6 +2,7 @@ package service
 
 import (
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/hongbingma/inventory-service/internal/biz"
@@ -22,6 +23,8 @@ const (
 	maxBatchGetCount = 200
 	// 调整库存时的目标值上限：再大就不是"修账"而是"改业务"了，必须走人工流程。
 	maxInventorySq = 1_000_000_000
+	// 编辑库存（收口预锁 + 结明确细）的重操作预算。
+	editBudget = 15 * time.Second
 	// 版本号只用来做 CAS，超过这个值一定是传错了。
 	maxVersion = 1 << 40
 )

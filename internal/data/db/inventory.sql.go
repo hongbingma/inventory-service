@@ -440,6 +440,44 @@ func (q *Queries) SetInventorySq(ctx context.Context, arg SetInventorySqParams) 
 	return i, err
 }
 
+const setInventorySqClearLq = `-- name: SetInventorySqClearLq :one
+update inventory
+   set sq = $1, lq = 0, version = version + 1, updated_at = now()
+ where inventory_id = $2
+returning inventory_id, sq, wq, oq, lq, version
+`
+
+type SetInventorySqClearLqParams struct {
+	TargetSq    int64
+	InventoryID int64
+}
+
+type SetInventorySqClearLqRow struct {
+	InventoryID int64
+	Sq          int64
+	Wq          int64
+	Oq          int64
+	Lq          int64
+	Version     int64
+}
+
+// 编辑库存的收尾语句：sq 设成绝对值、lq 归零。
+// 调用方必须已经把该库存下所有未终态锁单收口（结清明细 + 摘掉未售额度），
+// 否则 lq 归零就等于把还没结账的额度凭空抹掉。
+func (q *Queries) SetInventorySqClearLq(ctx context.Context, arg SetInventorySqClearLqParams) (SetInventorySqClearLqRow, error) {
+	row := q.db.QueryRow(ctx, setInventorySqClearLq, arg.TargetSq, arg.InventoryID)
+	var i SetInventorySqClearLqRow
+	err := row.Scan(
+		&i.InventoryID,
+		&i.Sq,
+		&i.Wq,
+		&i.Oq,
+		&i.Lq,
+		&i.Version,
+	)
+	return i, err
+}
+
 const settleInventory = `-- name: SettleInventory :one
 update inventory
    set sq = sq - $1, lq = lq - $1, wq = wq + $1,

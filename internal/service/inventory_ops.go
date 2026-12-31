@@ -149,6 +149,53 @@ func (s *Service) AdjustInventory(ctx context.Context, in *v1.AdjustInventoryReq
 	}, nil
 }
 
+// SetInventoryQuantity 是"商家编辑库存"：把可售改成给定值，并先把预锁收干净。
+// 参数校验与 Adjust 同口径（绝对值 + 版本），差别在 biz 的收口动作。
+func (s *Service) SetInventoryQuantity(ctx context.Context, in *v1.SetInventoryQuantityRequest) (*v1.SetInventoryQuantityReply, error) {
+	if err := requireID(in.InventoryId, "inventory_id"); err != nil {
+		return nil, mapError(err)
+	}
+	if err := requireText(in.Operator, "operator", maxOperatorLen); err != nil {
+		return nil, mapError(err)
+	}
+	if err := requireText(in.Reason, "reason", maxReasonLen); err != nil {
+		return nil, mapError(err)
+	}
+	if err := requireRange(in.TargetSq, 0, maxInventorySq, "target_sq"); err != nil {
+		return nil, mapError(err)
+	}
+	if err := requireRange(in.ExpectedVersion, 0, maxVersion, "expected_version"); err != nil {
+		return nil, mapError(err)
+	}
+
+	// 这是一次重操作（要收口锁单、结清在途明细），全局 request_timeout（默认 1s）
+	// 对它太紧：压测 30 并发时实测会 504 TIMEOUT。给它自己的预算，并且脱离上游取消 ——
+	// 编辑已经开始改账，半路被掐断只会留下"账改了一半"的中间态。
+	// 语义是"目标值 + 版本 CAS"，所以超时后用同一个 body 重试是安全的：
+	// 若上一轮其实已经写成了，biz 会认出"当前值已经是目标值"并直接返回成功。
+	ectx, ecancel := context.WithTimeout(context.WithoutCancel(ctx), editBudget)
+	defer ecancel()
+
+	res, err := s.uc.SetInventoryQuantity(ectx, biz.SetQuantityCmd{
+		InventoryID:     in.InventoryId,
+		TargetSq:        in.TargetSq,
+		ExpectedVersion: in.ExpectedVersion,
+		Operator:        in.Operator,
+		Reason:          in.Reason,
+	})
+	if err != nil {
+		return nil, mapError(err)
+	}
+	return &v1.SetInventoryQuantityReply{
+		InventoryId:        res.InventoryID,
+		Sq:                 res.After.Sq,
+		Version:            res.After.Version,
+		ReleasedLockOrders: res.ReleasedLockOrders,
+		SettledQuantity:    res.SettledQuantity,
+		ReleasedQuantity:   res.ReleasedQuantity,
+	}, nil
+}
+
 func (s *Service) MergeInventory(ctx context.Context, in *v1.MergeInventoryRequest) (*v1.MergeInventoryReply, error) {
 	if err := requireID(in.InventoryId, "inventory_id"); err != nil {
 		return nil, mapError(err)

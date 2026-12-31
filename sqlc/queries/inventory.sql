@@ -86,6 +86,15 @@ returning lq;
 -- name: GetInventoryCredit :one
 select lq from inventory where inventory_id = $1;
 
+-- name: SetInventorySqClearLq :one
+-- 编辑库存的收尾语句：sq 设成绝对值、lq 归零。
+-- 调用方必须已经把该库存下所有未终态锁单收口（结清明细 + 摘掉未售额度），
+-- 否则 lq 归零就等于把还没结账的额度凭空抹掉。
+update inventory
+   set sq = sqlc.arg(target_sq), lq = 0, version = version + 1, updated_at = now()
+ where inventory_id = sqlc.arg(inventory_id)
+returning inventory_id, sq, wq, oq, lq, version;
+
 -- name: SetInventorySq :one
 update inventory
    set sq = sqlc.arg(target_sq), version = version + 1, updated_at = now()

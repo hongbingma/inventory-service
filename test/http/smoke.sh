@@ -147,6 +147,50 @@ has "有 lock_orders 字段" "$(body_of "$r")" lock_orders
 r=$(http POST "/api/v1/inventory/$IID/recycle" "{\"inventoryId\":$IID}")
 eq "recycle=200" "$(status_of "$r")" 200
 
+echo "== 8b. 编辑库存：先把预锁收干净，再把 sq 设成绝对值"
+# 独立库存：sq=100 → lock 20（4 桶×5）→ 扣 3（桶余 17、明细未结算）
+E_SKU=$((SKU + 1))
+r=$(http POST /api/v1/inventory "{\"tenantId\":$TID,\"skuId\":$E_SKU,\"warehouseId\":1,\"sq\":100}" -H "x-request-no: e-add-$RUN")
+eq "edit 备料 add=200" "$(status_of "$r")" 200
+EID=$(body_of "$r" | sed -n 's/.*"inventory_id":"\([0-9]*\)".*/\1/p')
+r=$(http POST /api/v1/inventory/lock "{\"inventoryId\":$EID,\"lockQuantity\":20,\"bucketSize\":5}" -H "x-request-no: e-lock-$RUN")
+eq "edit 备料 lock=200" "$(status_of "$r")" 200
+ELID=$(body_of "$r" | sed -n 's/.*"lock_order_id":"\([0-9]*\)".*/\1/p')
+r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$E_SKU,\"warehouseId\":1,\"quantity\":3,\"orderNo\":\"E-$RUN\"}" -H "x-request-no: e-ded-$RUN")
+eq "edit 备料 deduct=200" "$(status_of "$r")" 200
+has "edit 备料走桶路径" "$(body_of "$r")" DEDUCTION_PATH_REDIS_BUCKET
+r=$(http POST "/api/v1/inventory/$EID/reconcile" '{}')
+has "编辑前 lq=20" "$(body_of "$r")" '"lq":"20'
+
+# 编辑成 0：桶余 17 要放回、明细 3 要结清、锁单要收口、lq 归零
+r=$(http POST "/api/v1/inventory/$EID/quantity" '{"targetSq":0,"operator":"smoke","reason":"下架清零"}' -H "x-request-no: e-edit-$RUN")
+eq "edit=200" "$(status_of "$r")" 200
+has "sq 归 0" "$(body_of "$r")" '"sq":"0"'
+has "收口 1 个锁单" "$(body_of "$r")" '"released_lock_orders":1'
+has "结清在途 3 件" "$(body_of "$r")" '"settled_quantity":"3"'
+has "放回未售 17 件" "$(body_of "$r")" '"released_quantity":"17"'
+r=$(http POST "/api/v1/inventory/$EID/reconcile" '{}')
+has "编辑后 lq=0（预锁清干净）" "$(body_of "$r")" '"lq":"0'
+has "编辑后 wq=3（明细已结账）" "$(body_of "$r")" '"wq":"3"'
+has "编辑后 sq=0" "$(body_of "$r")" '"sq":"0'
+
+# 清空之后扣减必须是 412，而不是"跑到桶里再失败"
+r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$E_SKU,\"warehouseId\":1,\"quantity\":1,\"orderNo\":\"E2-$RUN\"}" -H "x-request-no: e-ded2-$RUN")
+eq "清空后扣减 -> 412" "$(status_of "$r")" 412
+EQ_V=$(http GET "/api/v1/inventory/$EID" | sed -n 's/.*"version":"\([0-9]*\)".*/\1/p')
+
+# 再编辑回 50：这次也用版本 CAS，过期版本必须 409
+r=$(http POST "/api/v1/inventory/$EID/quantity" "{\"targetSq\":50,\"operator\":\"smoke\",\"reason\":\"重新上架\",\"expectedVersion\":$((EQ_V+7))}" -H "x-request-no: e-edit-stale-$RUN")
+eq "编辑版本过期 -> 409" "$(status_of "$r")" 409
+has "STALE_VERSION" "$(body_of "$r")" STALE_VERSION
+r=$(http POST "/api/v1/inventory/$EID/quantity" "{\"targetSq\":50,\"operator\":\"smoke\",\"reason\":\"重新上架\",\"expectedVersion\":$EQ_V}" -H "x-request-no: e-edit2-$RUN")
+eq "编辑回 50 -> 200" "$(status_of "$r")" 200
+has "没有锁单可收（已是终态）" "$(body_of "$r")" '"released_lock_orders":0'
+r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$E_SKU,\"warehouseId\":1,\"quantity\":1,\"orderNo\":\"E3-$RUN\"}" -H "x-request-no: e-ded3-$RUN")
+eq "重新上架后扣 1 = 200" "$(status_of "$r")" 200
+has "走 DB 路径（桶已删）" "$(body_of "$r")" '"path":"DEDUCTION_PATH_DB"'
+has "remaining=49" "$(body_of "$r")" '"remaining":"49'
+
 echo "== 9. 关桶 / 回收 / 交接"
 # 关桶时声明"要交接"：否则静默期一过，后台自动回收会把单子收掉，交接方永远抢不到。
 r=$(http POST "/api/v1/inventory/lock/$LID/close" '{"holdForHandoff":true}'); eq "close=200" "$(status_of "$r")" 200

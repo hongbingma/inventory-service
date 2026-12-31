@@ -213,6 +213,11 @@ func (u *Usecase) deductViaBucket(ctx context.Context, in DeductInput, invID int
 		// 回填失败：状态不可判定，同样要求同键重试
 		return DeductResult{}, ErrBucketClosed
 	}
+	if adm.Code == BucketGated {
+		// 锁单正在被收口（编辑库存/强制回收）。额度一分没扣，用同一个键稍后重试即可：
+		// 收口完成后锁单进终态，选路会自动改走 DB 路径。
+		return DeductResult{}, ErrBucketClosed
+	}
 	if adm.Code == BucketInsufficient {
 		return DeductResult{}, ErrInsufficientStock
 	}

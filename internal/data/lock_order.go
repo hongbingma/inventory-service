@@ -100,6 +100,19 @@ func (d *Data) ListActiveLockOrdersByInventory(ctx context.Context, inventoryID 
 	return ids, nil
 }
 
+func (d *Data) ListOpenLockOrdersByInventory(ctx context.Context, inventoryID int64, limit int32) ([]int64, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	ids, err := d.queries(ctx).ListOpenLockOrdersByInventory(ctx, db.ListOpenLockOrdersByInventoryParams{
+		InventoryID: inventoryID, Limit: limit,
+	})
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	return ids, nil
+}
+
 func (d *Data) LockLockOrderForUpdate(ctx context.Context, lockOrderID int64) (biz.LockOrder, error) {
 	if err := mustTx(ctx); err != nil {
 		return biz.LockOrder{}, err

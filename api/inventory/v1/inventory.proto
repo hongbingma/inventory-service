@@ -1035,11 +1035,13 @@ service Inventory {
     };
   }
 
-  // 人工调整
+  // 人工调整（修账）
   //
-  // 唯一允许直接改 sq/wq/oq/lq 的入口：行锁 + 不变量校验 + 审计表留痕，三件事同一事务。
+  // 只改 sq，且必须提交绝对值 target_sq + expected_version（CAS）。不改锁单、不动预锁——
+  // 要动预锁请用 SetInventoryQuantity：那是"商家编辑库存"的语义，和运营修账不是一回事。
+  // 行锁 + 版本校验 + 审计表留痕在同一事务里。
   //
-  // 人工调整（唯一允许直接改 sq/wq/oq/lq 的入口，强制审计）
+  // 人工调整（只改 sq 的绝对值；不同步锁单，强制审计）
   rpc AdjustInventory(AdjustInventoryRequest) returns (AdjustInventoryReply) {
     option (google.api.http) = {
       post: "/api/v1/inventory/adjust"
@@ -1078,6 +1080,80 @@ service Inventory {
         key: "412"
         value: {
           description: "可售不足"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "429"
+        value: {
+          description: "被限流"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "500"
+        value: {
+          description: "内部错误"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "结果未知：写库超时，必须用同一幂等键重放核对"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+    };
+  }
+
+  // 编辑库存（商家语义：把可售改成给定量）
+  //
+  // 与 AdjustInventory 的区别：这里是"我现在只想要 N 件可卖"，所以必须先把预锁清干净，
+  // 否则 Redis 桶里还留着已划出去的额度、DB 的 lq 也还占着，改完 sq 之后两边会打架。
+  //
+  // 动作顺序（前两步不在事务里，因为要让在途事务先落地）：
+  //  1. 屏障：把批量落账队列里积压的条目强制 flush 并等它写完；
+  //  2. 事务内逐单 GET FOR UPDATE 锁单——这一步本身就是栅栏，会等所有"已开始插入明细
+  //     但未提交"的事务结束（它们持 FOR KEY SHARE）；
+  //  3. 每单结清在途明细（sq -= d, lq -= d, wq += d），把未售出的额度从 lq 摘掉；
+  //  4. 锁单置终态（status=2）：此后 gate 会拒收任何新明细，等价于"epoch 已翻页"；
+  //  5. sq = target、lq = 0（绝对值 + 版本 CAS），写审计；
+  //  6. 事务外删桶键，让桶路径彻底失效。
+  //
+  // 之后被拒的"Redis 已扣、DB 未落"的请求会拿到 503 BUCKET_CLOSED 并用同键重试走 DB 路径 ——
+  // 那些额度已经从桶里扣掉且不会被放回，安全方向是"少卖"，不会超卖。
+  rpc SetInventoryQuantity(SetInventoryQuantityRequest) returns (SetInventoryQuantityReply) {
+    option (google.api.http) = {
+      post: "/api/v1/inventory/{inventory_id}/quantity"
+      body: "*"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      tags: "库存"
+      parameters: { headers: {
+        name: "x-request-no"
+        description: "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
+        type: STRING
+        required: true
+      } }
+      responses: {
+        key: "400"
+        value: {
+          description: "参数校验失败 / 幂等键缺失或非法"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "404"
+        value: {
+          description: "库存不存在"
+          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "版本已过期（STALE_VERSION）：重新读一次再改"
           schema: { json_schema: { ref: ".inventory.v1.Error" } }
         }
       }
@@ -1593,6 +1669,29 @@ message AdjustInventoryReply {
   reserved 7, 8, 9;
   reserved "wq_delta", "oq_delta", "lq_delta";
   int64 version = 10;
+}
+
+
+// SetInventoryQuantityRequest 是"商家编辑库存"：只收目标可售量 + 版本号。
+message SetInventoryQuantityRequest {
+  int64 inventory_id = 1;
+  // 只允许改这一个量。预锁、在途明细由服务端自己清，调用方不用（也不该）知道。
+  int64 target_sq = 2;
+  // 读到的 version；0 = 不做 CAS（人工应急）。非 0 且对不上 -> 409 STALE_VERSION。
+  int64 expected_version = 3;
+  string operator = 4;
+  string reason = 5;
+}
+
+message SetInventoryQuantityReply {
+  int64 inventory_id = 1;
+  // 编辑后的剩余可售（= target_sq）
+  int64 sq = 2;
+  int64 version = 3;
+  // 这次编辑顺带清掉的东西：被强制收口的锁单数 / 结清的在途明细量 / 摘掉的未售额度
+  int32 released_lock_orders = 4;
+  int64 settled_quantity = 5;
+  int64 released_quantity = 6;
 }
 
 message MergeInventoryRequest {

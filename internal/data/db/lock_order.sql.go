@@ -333,6 +333,40 @@ func (q *Queries) ListInventoryIDsWithOpenLockOrders(ctx context.Context, limit 
 	return items, nil
 }
 
+const listOpenLockOrdersByInventory = `-- name: ListOpenLockOrdersByInventory :many
+select lock_order_id
+  from lock_order
+ where inventory_id = $1 and status in (0, 1)
+ order by lock_order_id
+ limit $2
+`
+
+type ListOpenLockOrdersByInventoryParams struct {
+	InventoryID int64
+	Limit       int32
+}
+
+// 未终态（active + closed）的锁单：编辑库存要把它们全部收口，只取 active 会漏掉"已关桶等在途"的单子。
+func (q *Queries) ListOpenLockOrdersByInventory(ctx context.Context, arg ListOpenLockOrdersByInventoryParams) ([]int64, error) {
+	rows, err := q.db.Query(ctx, listOpenLockOrdersByInventory, arg.InventoryID, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []int64{}
+	for rows.Next() {
+		var lock_order_id int64
+		if err := rows.Scan(&lock_order_id); err != nil {
+			return nil, err
+		}
+		items = append(items, lock_order_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listReclaimableLockOrders = `-- name: ListReclaimableLockOrders :many
 select lock_order_id
   from lock_order

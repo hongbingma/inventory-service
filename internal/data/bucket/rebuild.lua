@@ -2,6 +2,7 @@
 --
 -- KEYS[1..N] = 桶 key
 -- KEYS[N+1]  = db 可卖量快照 key
+-- KEYS[N+2]  = gate key（重建后重新开放）
 -- ARGV[1..N] = 每个桶的新容量
 -- ARGV[N+1]  = db 可卖量（重建那一刻的 sq-lq）
 -- 返回：写入的桶数
@@ -13,10 +14,11 @@
 -- 代价是标记里记的 totalAfter 是重建前的值，重放返回的 remaining 会偏旧 ——
 -- 那是显示问题，不是正确性问题（真正的 remaining_after 已经固化在 DB 单据里）。
 local n = 0
-local m = #KEYS - 1
+local m = #KEYS - 2
 for i = 1, m do
   redis.call('SET', KEYS[i], ARGV[i])
   n = n + 1
 end
-redis.call('SET', KEYS[#KEYS], ARGV[#ARGV])
+redis.call('SET', KEYS[#KEYS - 1], ARGV[#ARGV])
+redis.call('DEL', KEYS[#KEYS])
 return n

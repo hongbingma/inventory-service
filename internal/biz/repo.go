@@ -42,6 +42,9 @@ type InventoryRepo interface {
 	LockInventoryForUpdate(ctx context.Context, inventoryID int64) (Inventory, error)
 	// SetSq 把 sq 设成绝对值。"不能小于 lq"与版本 CAS 由 biz 在行锁内判断。
 	SetSq(ctx context.Context, inventoryID, targetSq int64) (Inventory, error)
+	// SetSqClearLq 把 sq 设成绝对值、lq 归零。只给"编辑库存"用：调用方必须已经
+	// 把该库存下所有未终态锁单收口（结清明细 + 摘掉未售额度），否则归零就是抹账。
+	SetSqClearLq(ctx context.Context, inventoryID, targetSq int64) (Inventory, error)
 	// DeductToWQ：sq -> wq，条件 sq-lq >= qty。0 行时返回 ErrInsufficientStock 或 ErrNotFound。
 	// 返回扣减后的 (sq, lq)。
 	DeductToWQ(ctx context.Context, inventoryID, quantity int64) (sq, lq int64, err error)
@@ -89,6 +92,9 @@ type LockOrderRepo interface {
 	GetActiveLockOrder(ctx context.Context, inventoryID int64) (LockOrder, bool, error)
 	ListActiveLockOrders(ctx context.Context, limit int32) ([]int64, error)
 	ListActiveLockOrdersByInventory(ctx context.Context, inventoryID int64, limit int32) ([]int64, error)
+	// ListOpenLockOrdersByInventory 取未终态（active + closed）的锁单：编辑库存要全部收口，
+	// 只取 active 会漏掉"已关桶、等在途"的单子。
+	ListOpenLockOrdersByInventory(ctx context.Context, inventoryID int64, limit int32) ([]int64, error)
 	LockLockOrderForUpdate(ctx context.Context, lockOrderID int64) (LockOrder, error)
 	// LockForClosure 锁行 并 用数据库时间算出 ready（静默期是否已过）。
 	LockLockOrderForClosure(ctx context.Context, lockOrderID, quietMillis int64) (LockOrder, error)
@@ -120,6 +126,13 @@ type BucketStore interface {
 	Remaining(ctx context.Context, lockOrderID int64, bucketCount int32) (int64, error)
 	// SetDBSellable 刷新"DB 可卖量"快照（sq-lq），用于把桶余折成对外全局剩余。
 	SetDBSellable(ctx context.Context, lockOrderID int64, dbSellable int64) error
+	// SetGate 关上这个锁单的闸门：新扣减立刻被拒（不扣额度、不落明细）。
+	// 编辑库存/强制收口前必须关：否则 DB 侧要和源源不断的新插入抢行锁。
+	// 建桶与重建会自动清掉闸门（那意味着"重新开放"）。
+	SetGate(ctx context.Context, lockOrderID int64) error
+	// OpenGate 重新开闸（收口失败时的回滚动作）。闸门不能长留：留着的效果是
+	// 这个锁单永久 503，比"编辑失败"严重得多。
+	OpenGate(ctx context.Context, lockOrderID int64) error
 	Drop(ctx context.Context, lockOrderID int64) error
 }
 
@@ -144,6 +157,7 @@ const (
 	BucketOK             = 0
 	BucketReplayed       = 2
 	BucketDBSnapshotLost = 3
+	BucketGated          = 4
 	BucketLost           = -1
 	BucketInsufficient   = -2
 )

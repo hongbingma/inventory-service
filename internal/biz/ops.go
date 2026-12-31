@@ -191,7 +191,7 @@ func (u *Usecase) Recycle(ctx context.Context, inventoryID int64) (RecycleResult
 		if inventoryID != 0 && lo.InventoryID != inventoryID {
 			continue
 		}
-		rres, rerr := u.reclaimOnce(ctx, id)
+		rres, rerr := u.reclaimOnce(ctx, id, false)
 		if rerr != nil {
 			res.Items = append(res.Items, RecycleOutcome{LockOrderID: id, Err: rerr})
 			continue

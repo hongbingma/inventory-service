@@ -5,6 +5,7 @@
 //	inv:{ld<id>}:b<idx>      桶余量
 //	inv:{ld<id>}:r:<reqNo>   幂等标记，值 "bucket|totalAfter|dbSellable"，带 TTL
 //	inv:{ld<id>}:db          db 可卖量快照（sq-lq），用于把"桶余"折成全局剩余
+//	inv:{ld<id>}:gate        存在即拒绝新扣减（收口/编辑库存时用，见 SetGate）
 //
 // 为什么是"一个锁单一个 slot"：跨桶 all-or-nothing 只能在同一个 Lua 脚本、
 // 同一 slot 里原子完成。代价是单锁单 TPS 被单 slot 限制（约 2–4 万/s），
@@ -112,6 +113,29 @@ func dbKey(lockOrderID int64) string {
 	return keyPrefix + tag(lockOrderID) + ":db"
 }
 
+// gateKey 是"停止流入"的开关：存在时 Admit 直接返回 BucketGated，不扣任何额度。
+func gateKey(lockOrderID int64) string {
+	return keyPrefix + tag(lockOrderID) + ":gate"
+}
+
+// SetGate 关上闸门（编辑库存/强制收口前调用）。新请求立刻被挡回去，
+// 已经进了批次或在途的插入不受影响，仍由 DB 侧的 FOR UPDATE 收口。
+func (b *Bucket) SetGate(ctx context.Context, lockOrderID int64) error {
+	if err := b.rdb.Set(ctx, gateKey(lockOrderID), 1, b.markerTTL).Err(); err != nil {
+		return fmt.Errorf("%w: set gate: %v", biz.ErrBucketUnavailable, err)
+	}
+	return nil
+}
+
+// OpenGate 重新开闸。建桶/重建也会清闸门，但失败路径上不一定有重建发生，
+// 所以需要一个显式的"撤销"。
+func (b *Bucket) OpenGate(ctx context.Context, lockOrderID int64) error {
+	if err := b.rdb.Del(ctx, gateKey(lockOrderID)).Err(); err != nil {
+		return fmt.Errorf("%w: open gate: %v", biz.ErrBucketUnavailable, err)
+	}
+	return nil
+}
+
 func (b *Bucket) Init(ctx context.Context, lockOrderID int64, caps []int64, dbSellable int64) (int, error) {
 	if len(caps) == 0 {
 		return 0, nil
@@ -122,7 +146,7 @@ func (b *Bucket) Init(ctx context.Context, lockOrderID int64, caps []int64, dbSe
 		keys[i] = bucketKey(lockOrderID, i)
 		args[i] = c
 	}
-	keys = append(keys, dbKey(lockOrderID))
+	keys = append(keys, dbKey(lockOrderID), gateKey(lockOrderID))
 	args = append(args, dbSellable)
 	n, err := b.init.Run(ctx, b.rdb, keys, args...).Int()
 	if err != nil {
@@ -141,7 +165,7 @@ func (b *Bucket) Rebuild(ctx context.Context, lockOrderID int64, caps []int64, d
 		keys[i] = bucketKey(lockOrderID, i)
 		args[i] = c
 	}
-	keys = append(keys, dbKey(lockOrderID))
+	keys = append(keys, dbKey(lockOrderID), gateKey(lockOrderID))
 	args = append(args, dbSellable)
 	n, err := b.rebuild.Run(ctx, b.rdb, keys, args...).Int()
 	if err != nil {
@@ -177,12 +201,14 @@ func (b *Bucket) Admit(ctx context.Context, req biz.BucketRequest) (biz.BucketRe
 	n := int(req.BucketCount)
 	start := startIndex(req.RequestNo, req.BucketCount)
 
-	keys := make([]string, 0, n+2)
+	keys := make([]string, 0, n+3)
 	keys = append(keys, markerKey(req.LockOrderID, req.RequestNo))
 	for i := 0; i < n; i++ {
 		keys = append(keys, bucketKey(req.LockOrderID, (start+i)%n))
 	}
-	keys = append(keys, dbKey(req.LockOrderID))
+	// db 快照必须是倒数第二个、gate 是最后一个：Lua 里用 KEYS[#KEYS] 判 gate、
+	// 用 KEYS[#KEYS-1] 取快照，顺序写死。
+	keys = append(keys, dbKey(req.LockOrderID), gateKey(req.LockOrderID))
 
 	raw, err := b.deduct.Run(ctx, b.rdb, keys, req.Quantity, int(b.markerTTL.Seconds())).Result()
 	if err != nil {
@@ -238,8 +264,8 @@ func (b *Bucket) Remaining(ctx context.Context, lockOrderID int64, bucketCount i
 // Drop 只删桶键与 db 快照，保留 :r: 幂等标记：桶里的余量已经作废，
 // 但"哪些 request-no 已经扣过"必须还记得（否则回收后同键重试会再扣一次额度）。
 func (b *Bucket) Drop(ctx context.Context, lockOrderID int64) error {
-	if err := b.rdb.Del(ctx, dbKey(lockOrderID)).Err(); err != nil {
-		return fmt.Errorf("%w: del db snapshot: %v", biz.ErrBucketUnavailable, err)
+	if err := b.rdb.Del(ctx, dbKey(lockOrderID), gateKey(lockOrderID)).Err(); err != nil {
+		return fmt.Errorf("%w: del db snapshot/gate: %v", biz.ErrBucketUnavailable, err)
 	}
 	return b.scanDel(ctx, keyPrefix+tag(lockOrderID)+":b*")
 }

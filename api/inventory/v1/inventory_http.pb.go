@@ -36,6 +36,7 @@ const OperationInventoryReconcileInventory = "/inventory.v1.Inventory/ReconcileI
 const OperationInventoryReconcileLockOrder = "/inventory.v1.Inventory/ReconcileLockOrder"
 const OperationInventoryRecycleInventory = "/inventory.v1.Inventory/RecycleInventory"
 const OperationInventoryRollback = "/inventory.v1.Inventory/Rollback"
+const OperationInventorySetInventoryQuantity = "/inventory.v1.Inventory/SetInventoryQuantity"
 
 type InventoryHTTPServer interface {
 	// AddInventory 新建库存
@@ -45,11 +46,13 @@ type InventoryHTTPServer interface {
 	// ===== 阶段 6：库存维护 + 运营三件套（merge / recycle / adjust）=====
 	// 新建库存行（业务键重复时返回现有行，created=false）
 	AddInventory(context.Context, *AddInventoryRequest) (*AddInventoryReply, error)
-	// AdjustInventory 人工调整
+	// AdjustInventory 人工调整（修账）
 	//
-	// 唯一允许直接改 sq/wq/oq/lq 的入口：行锁 + 不变量校验 + 审计表留痕，三件事同一事务。
+	// 只改 sq，且必须提交绝对值 target_sq + expected_version（CAS）。不改锁单、不动预锁——
+	// 要动预锁请用 SetInventoryQuantity：那是"商家编辑库存"的语义，和运营修账不是一回事。
+	// 行锁 + 版本校验 + 审计表留痕在同一事务里。
 	//
-	// 人工调整（唯一允许直接改 sq/wq/oq/lq 的入口，强制审计）
+	// 人工调整（只改 sq 的绝对值；不同步锁单，强制审计）
 	AdjustInventory(context.Context, *AdjustInventoryRequest) (*AdjustInventoryReply, error)
 	// BatchAddInventory 批量新建库存
 	//
@@ -158,6 +161,23 @@ type InventoryHTTPServer interface {
 	//
 	// 取消回补：wq/oq -> sq
 	Rollback(context.Context, *RollbackRequest) (*RollbackReply, error)
+	// SetInventoryQuantity 编辑库存（商家语义：把可售改成给定量）
+	//
+	// 与 AdjustInventory 的区别：这里是"我现在只想要 N 件可卖"，所以必须先把预锁清干净，
+	// 否则 Redis 桶里还留着已划出去的额度、DB 的 lq 也还占着，改完 sq 之后两边会打架。
+	//
+	// 动作顺序（前两步不在事务里，因为要让在途事务先落地）：
+	//  1. 屏障：把批量落账队列里积压的条目强制 flush 并等它写完；
+	//  2. 事务内逐单 GET FOR UPDATE 锁单——这一步本身就是栅栏，会等所有"已开始插入明细
+	//     但未提交"的事务结束（它们持 FOR KEY SHARE）；
+	//  3. 每单结清在途明细（sq -= d, lq -= d, wq += d），把未售出的额度从 lq 摘掉；
+	//  4. 锁单置终态（status=2）：此后 gate 会拒收任何新明细，等价于"epoch 已翻页"；
+	//  5. sq = target、lq = 0（绝对值 + 版本 CAS），写审计；
+	//  6. 事务外删桶键，让桶路径彻底失效。
+	//
+	// 之后被拒的"Redis 已扣、DB 未落"的请求会拿到 503 BUCKET_CLOSED 并用同键重试走 DB 路径 ——
+	// 那些额度已经从桶里扣掉且不会被放回，安全方向是"少卖"，不会超卖。
+	SetInventoryQuantity(context.Context, *SetInventoryQuantityRequest) (*SetInventoryQuantityReply, error)
 }
 
 func RegisterInventoryHTTPServer(s *http.Server, srv InventoryHTTPServer) {
@@ -178,6 +198,7 @@ func RegisterInventoryHTTPServer(s *http.Server, srv InventoryHTTPServer) {
 	r.Handle("POST", "/api/v1/inventory/batch", _Inventory_BatchAddInventory0_HTTP_Handler(srv))
 	r.Handle("POST", "/api/v1/inventory/batch-get", _Inventory_BatchGetInventory0_HTTP_Handler(srv))
 	r.Handle("POST", "/api/v1/inventory/adjust", _Inventory_AdjustInventory0_HTTP_Handler(srv))
+	r.Handle("POST", "/api/v1/inventory/{inventory_id}/quantity", _Inventory_SetInventoryQuantity0_HTTP_Handler(srv))
 	r.Handle("POST", "/api/v1/inventory/{inventory_id}/merge", _Inventory_MergeInventory0_HTTP_Handler(srv))
 	r.Handle("POST", "/api/v1/inventory/{inventory_id}/recycle", _Inventory_RecycleInventory0_HTTP_Handler(srv))
 	r.Handle("GET", "/api/v1/auto-lock-plans", _Inventory_ListAutoLockPlans0_HTTP_Handler(srv))
@@ -508,6 +529,28 @@ func _Inventory_AdjustInventory0_HTTP_Handler(srv InventoryHTTPServer) func(ctx 
 	}
 }
 
+func _Inventory_SetInventoryQuantity0_HTTP_Handler(srv InventoryHTTPServer) func(ctx http.Context) error {
+	return func(ctx http.Context) error {
+		var in SetInventoryQuantityRequest
+		if err := ctx.Bind(&in); err != nil {
+			return err
+		}
+		if err := ctx.BindVars(&in); err != nil {
+			return err
+		}
+		http.SetOperation(ctx, OperationInventorySetInventoryQuantity)
+		h := ctx.Middleware(func(ctx context.Context, req interface{}) (interface{}, error) {
+			return srv.SetInventoryQuantity(ctx, req.(*SetInventoryQuantityRequest))
+		})
+		out, err := h(ctx, &in)
+		if err != nil {
+			return err
+		}
+		reply := out.(*SetInventoryQuantityReply)
+		return ctx.Result(200, reply)
+	}
+}
+
 func _Inventory_MergeInventory0_HTTP_Handler(srv InventoryHTTPServer) func(ctx http.Context) error {
 	return func(ctx http.Context) error {
 		var in MergeInventoryRequest
@@ -579,11 +622,13 @@ type InventoryHTTPClient interface {
 	// ===== 阶段 6：库存维护 + 运营三件套（merge / recycle / adjust）=====
 	// 新建库存行（业务键重复时返回现有行，created=false）
 	AddInventory(ctx context.Context, req *AddInventoryRequest, opts ...http.CallOption) (rsp *AddInventoryReply, err error)
-	// AdjustInventory 人工调整
+	// AdjustInventory 人工调整（修账）
 	//
-	// 唯一允许直接改 sq/wq/oq/lq 的入口：行锁 + 不变量校验 + 审计表留痕，三件事同一事务。
+	// 只改 sq，且必须提交绝对值 target_sq + expected_version（CAS）。不改锁单、不动预锁——
+	// 要动预锁请用 SetInventoryQuantity：那是"商家编辑库存"的语义，和运营修账不是一回事。
+	// 行锁 + 版本校验 + 审计表留痕在同一事务里。
 	//
-	// 人工调整（唯一允许直接改 sq/wq/oq/lq 的入口，强制审计）
+	// 人工调整（只改 sq 的绝对值；不同步锁单，强制审计）
 	AdjustInventory(ctx context.Context, req *AdjustInventoryRequest, opts ...http.CallOption) (rsp *AdjustInventoryReply, err error)
 	// BatchAddInventory 批量新建库存
 	//
@@ -692,6 +737,23 @@ type InventoryHTTPClient interface {
 	//
 	// 取消回补：wq/oq -> sq
 	Rollback(ctx context.Context, req *RollbackRequest, opts ...http.CallOption) (rsp *RollbackReply, err error)
+	// SetInventoryQuantity 编辑库存（商家语义：把可售改成给定量）
+	//
+	// 与 AdjustInventory 的区别：这里是"我现在只想要 N 件可卖"，所以必须先把预锁清干净，
+	// 否则 Redis 桶里还留着已划出去的额度、DB 的 lq 也还占着，改完 sq 之后两边会打架。
+	//
+	// 动作顺序（前两步不在事务里，因为要让在途事务先落地）：
+	//  1. 屏障：把批量落账队列里积压的条目强制 flush 并等它写完；
+	//  2. 事务内逐单 GET FOR UPDATE 锁单——这一步本身就是栅栏，会等所有"已开始插入明细
+	//     但未提交"的事务结束（它们持 FOR KEY SHARE）；
+	//  3. 每单结清在途明细（sq -= d, lq -= d, wq += d），把未售出的额度从 lq 摘掉；
+	//  4. 锁单置终态（status=2）：此后 gate 会拒收任何新明细，等价于"epoch 已翻页"；
+	//  5. sq = target、lq = 0（绝对值 + 版本 CAS），写审计；
+	//  6. 事务外删桶键，让桶路径彻底失效。
+	//
+	// 之后被拒的"Redis 已扣、DB 未落"的请求会拿到 503 BUCKET_CLOSED 并用同键重试走 DB 路径 ——
+	// 那些额度已经从桶里扣掉且不会被放回，安全方向是"少卖"，不会超卖。
+	SetInventoryQuantity(ctx context.Context, req *SetInventoryQuantityRequest, opts ...http.CallOption) (rsp *SetInventoryQuantityReply, err error)
 }
 
 type InventoryHTTPClientImpl struct {
@@ -725,11 +787,13 @@ func (c *InventoryHTTPClientImpl) AddInventory(ctx context.Context, in *AddInven
 	return &out, nil
 }
 
-// AdjustInventory 人工调整
+// AdjustInventory 人工调整（修账）
 //
-// 唯一允许直接改 sq/wq/oq/lq 的入口：行锁 + 不变量校验 + 审计表留痕，三件事同一事务。
+// 只改 sq，且必须提交绝对值 target_sq + expected_version（CAS）。不改锁单、不动预锁——
+// 要动预锁请用 SetInventoryQuantity：那是"商家编辑库存"的语义，和运营修账不是一回事。
+// 行锁 + 版本校验 + 审计表留痕在同一事务里。
 //
-// 人工调整（唯一允许直接改 sq/wq/oq/lq 的入口，强制审计）
+// 人工调整（只改 sq 的绝对值；不同步锁单，强制审计）
 func (c *InventoryHTTPClientImpl) AdjustInventory(ctx context.Context, in *AdjustInventoryRequest, opts ...http.CallOption) (*AdjustInventoryReply, error) {
 	var out AdjustInventoryReply
 	pattern := "/api/v1/inventory/adjust"
@@ -1111,6 +1175,39 @@ func (c *InventoryHTTPClientImpl) Rollback(ctx context.Context, in *RollbackRequ
 		http.Accept("application/protojson"),
 		http.ContentType("application/protojson"),
 		http.Operation(OperationInventoryRollback),
+		http.PathTemplate(pattern),
+	}, opts...)
+	err := c.cc.Invoke(ctx, "POST", path, in, &out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SetInventoryQuantity 编辑库存（商家语义：把可售改成给定量）
+//
+// 与 AdjustInventory 的区别：这里是"我现在只想要 N 件可卖"，所以必须先把预锁清干净，
+// 否则 Redis 桶里还留着已划出去的额度、DB 的 lq 也还占着，改完 sq 之后两边会打架。
+//
+// 动作顺序（前两步不在事务里，因为要让在途事务先落地）：
+//  1. 屏障：把批量落账队列里积压的条目强制 flush 并等它写完；
+//  2. 事务内逐单 GET FOR UPDATE 锁单——这一步本身就是栅栏，会等所有"已开始插入明细
+//     但未提交"的事务结束（它们持 FOR KEY SHARE）；
+//  3. 每单结清在途明细（sq -= d, lq -= d, wq += d），把未售出的额度从 lq 摘掉；
+//  4. 锁单置终态（status=2）：此后 gate 会拒收任何新明细，等价于"epoch 已翻页"；
+//  5. sq = target、lq = 0（绝对值 + 版本 CAS），写审计；
+//  6. 事务外删桶键，让桶路径彻底失效。
+//
+// 之后被拒的"Redis 已扣、DB 未落"的请求会拿到 503 BUCKET_CLOSED 并用同键重试走 DB 路径 ——
+// 那些额度已经从桶里扣掉且不会被放回，安全方向是"少卖"，不会超卖。
+func (c *InventoryHTTPClientImpl) SetInventoryQuantity(ctx context.Context, in *SetInventoryQuantityRequest, opts ...http.CallOption) (*SetInventoryQuantityReply, error) {
+	var out SetInventoryQuantityReply
+	pattern := "/api/v1/inventory/{inventory_id}/quantity"
+	path := http.BuildPath(pattern, in)
+	opts = append([]http.CallOption{
+		http.Accept("application/protojson"),
+		http.ContentType("application/protojson"),
+		http.Operation(OperationInventorySetInventoryQuantity),
 		http.PathTemplate(pattern),
 	}, opts...)
 	err := c.cc.Invoke(ctx, "POST", path, in, &out, opts...)

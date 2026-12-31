@@ -40,6 +40,14 @@ select lock_order_id
  order by lock_order_id
  limit $2;
 
+-- name: ListOpenLockOrdersByInventory :many
+-- 未终态（active + closed）的锁单：编辑库存要把它们全部收口，只取 active 会漏掉"已关桶等在途"的单子。
+select lock_order_id
+  from lock_order
+ where inventory_id = $1 and status in (0, 1)
+ order by lock_order_id
+ limit $2;
+
 -- name: LockLockOrderForUpdate :one
 select lock_order_id, inventory_id, request_no, lock_quantity, bucket_count, bucket_size,
        status, settled_quantity, settled_detail_id,

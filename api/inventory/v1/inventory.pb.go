@@ -2482,6 +2482,171 @@ func (x *AdjustInventoryReply) GetVersion() int64 {
 	return 0
 }
 
+// SetInventoryQuantityRequest 是"商家编辑库存"：只收目标可售量 + 版本号。
+type SetInventoryQuantityRequest struct {
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	InventoryId int64                  `protobuf:"varint,1,opt,name=inventory_id,json=inventoryId,proto3" json:"inventory_id,omitempty"`
+	// 只允许改这一个量。预锁、在途明细由服务端自己清，调用方不用（也不该）知道。
+	TargetSq int64 `protobuf:"varint,2,opt,name=target_sq,json=targetSq,proto3" json:"target_sq,omitempty"`
+	// 读到的 version；0 = 不做 CAS（人工应急）。非 0 且对不上 -> 409 STALE_VERSION。
+	ExpectedVersion int64  `protobuf:"varint,3,opt,name=expected_version,json=expectedVersion,proto3" json:"expected_version,omitempty"`
+	Operator        string `protobuf:"bytes,4,opt,name=operator,proto3" json:"operator,omitempty"`
+	Reason          string `protobuf:"bytes,5,opt,name=reason,proto3" json:"reason,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *SetInventoryQuantityRequest) Reset() {
+	*x = SetInventoryQuantityRequest{}
+	mi := &file_inventory_v1_inventory_proto_msgTypes[38]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SetInventoryQuantityRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SetInventoryQuantityRequest) ProtoMessage() {}
+
+func (x *SetInventoryQuantityRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_inventory_v1_inventory_proto_msgTypes[38]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SetInventoryQuantityRequest.ProtoReflect.Descriptor instead.
+func (*SetInventoryQuantityRequest) Descriptor() ([]byte, []int) {
+	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{38}
+}
+
+func (x *SetInventoryQuantityRequest) GetInventoryId() int64 {
+	if x != nil {
+		return x.InventoryId
+	}
+	return 0
+}
+
+func (x *SetInventoryQuantityRequest) GetTargetSq() int64 {
+	if x != nil {
+		return x.TargetSq
+	}
+	return 0
+}
+
+func (x *SetInventoryQuantityRequest) GetExpectedVersion() int64 {
+	if x != nil {
+		return x.ExpectedVersion
+	}
+	return 0
+}
+
+func (x *SetInventoryQuantityRequest) GetOperator() string {
+	if x != nil {
+		return x.Operator
+	}
+	return ""
+}
+
+func (x *SetInventoryQuantityRequest) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+type SetInventoryQuantityReply struct {
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	InventoryId int64                  `protobuf:"varint,1,opt,name=inventory_id,json=inventoryId,proto3" json:"inventory_id,omitempty"`
+	// 编辑后的剩余可售（= target_sq）
+	Sq      int64 `protobuf:"varint,2,opt,name=sq,proto3" json:"sq,omitempty"`
+	Version int64 `protobuf:"varint,3,opt,name=version,proto3" json:"version,omitempty"`
+	// 这次编辑顺带清掉的东西：被强制收口的锁单数 / 结清的在途明细量 / 摘掉的未售额度
+	ReleasedLockOrders int32 `protobuf:"varint,4,opt,name=released_lock_orders,json=releasedLockOrders,proto3" json:"released_lock_orders,omitempty"`
+	SettledQuantity    int64 `protobuf:"varint,5,opt,name=settled_quantity,json=settledQuantity,proto3" json:"settled_quantity,omitempty"`
+	ReleasedQuantity   int64 `protobuf:"varint,6,opt,name=released_quantity,json=releasedQuantity,proto3" json:"released_quantity,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *SetInventoryQuantityReply) Reset() {
+	*x = SetInventoryQuantityReply{}
+	mi := &file_inventory_v1_inventory_proto_msgTypes[39]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SetInventoryQuantityReply) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SetInventoryQuantityReply) ProtoMessage() {}
+
+func (x *SetInventoryQuantityReply) ProtoReflect() protoreflect.Message {
+	mi := &file_inventory_v1_inventory_proto_msgTypes[39]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SetInventoryQuantityReply.ProtoReflect.Descriptor instead.
+func (*SetInventoryQuantityReply) Descriptor() ([]byte, []int) {
+	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{39}
+}
+
+func (x *SetInventoryQuantityReply) GetInventoryId() int64 {
+	if x != nil {
+		return x.InventoryId
+	}
+	return 0
+}
+
+func (x *SetInventoryQuantityReply) GetSq() int64 {
+	if x != nil {
+		return x.Sq
+	}
+	return 0
+}
+
+func (x *SetInventoryQuantityReply) GetVersion() int64 {
+	if x != nil {
+		return x.Version
+	}
+	return 0
+}
+
+func (x *SetInventoryQuantityReply) GetReleasedLockOrders() int32 {
+	if x != nil {
+		return x.ReleasedLockOrders
+	}
+	return 0
+}
+
+func (x *SetInventoryQuantityReply) GetSettledQuantity() int64 {
+	if x != nil {
+		return x.SettledQuantity
+	}
+	return 0
+}
+
+func (x *SetInventoryQuantityReply) GetReleasedQuantity() int64 {
+	if x != nil {
+		return x.ReleasedQuantity
+	}
+	return 0
+}
+
 type MergeInventoryRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	InventoryId   int64                  `protobuf:"varint,1,opt,name=inventory_id,json=inventoryId,proto3" json:"inventory_id,omitempty"`
@@ -2491,7 +2656,7 @@ type MergeInventoryRequest struct {
 
 func (x *MergeInventoryRequest) Reset() {
 	*x = MergeInventoryRequest{}
-	mi := &file_inventory_v1_inventory_proto_msgTypes[38]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2503,7 +2668,7 @@ func (x *MergeInventoryRequest) String() string {
 func (*MergeInventoryRequest) ProtoMessage() {}
 
 func (x *MergeInventoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_inventory_v1_inventory_proto_msgTypes[38]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2516,7 +2681,7 @@ func (x *MergeInventoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MergeInventoryRequest.ProtoReflect.Descriptor instead.
 func (*MergeInventoryRequest) Descriptor() ([]byte, []int) {
-	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{38}
+	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *MergeInventoryRequest) GetInventoryId() int64 {
@@ -2537,7 +2702,7 @@ type MergeOutcome struct {
 
 func (x *MergeOutcome) Reset() {
 	*x = MergeOutcome{}
-	mi := &file_inventory_v1_inventory_proto_msgTypes[39]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2549,7 +2714,7 @@ func (x *MergeOutcome) String() string {
 func (*MergeOutcome) ProtoMessage() {}
 
 func (x *MergeOutcome) ProtoReflect() protoreflect.Message {
-	mi := &file_inventory_v1_inventory_proto_msgTypes[39]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2562,7 +2727,7 @@ func (x *MergeOutcome) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MergeOutcome.ProtoReflect.Descriptor instead.
 func (*MergeOutcome) Descriptor() ([]byte, []int) {
-	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{39}
+	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *MergeOutcome) GetLockOrderId() int64 {
@@ -2598,7 +2763,7 @@ type MergeInventoryReply struct {
 
 func (x *MergeInventoryReply) Reset() {
 	*x = MergeInventoryReply{}
-	mi := &file_inventory_v1_inventory_proto_msgTypes[40]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2610,7 +2775,7 @@ func (x *MergeInventoryReply) String() string {
 func (*MergeInventoryReply) ProtoMessage() {}
 
 func (x *MergeInventoryReply) ProtoReflect() protoreflect.Message {
-	mi := &file_inventory_v1_inventory_proto_msgTypes[40]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2623,7 +2788,7 @@ func (x *MergeInventoryReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MergeInventoryReply.ProtoReflect.Descriptor instead.
 func (*MergeInventoryReply) Descriptor() ([]byte, []int) {
-	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{40}
+	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *MergeInventoryReply) GetInventoryId() int64 {
@@ -2665,7 +2830,7 @@ type RecycleInventoryRequest struct {
 
 func (x *RecycleInventoryRequest) Reset() {
 	*x = RecycleInventoryRequest{}
-	mi := &file_inventory_v1_inventory_proto_msgTypes[41]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2677,7 +2842,7 @@ func (x *RecycleInventoryRequest) String() string {
 func (*RecycleInventoryRequest) ProtoMessage() {}
 
 func (x *RecycleInventoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_inventory_v1_inventory_proto_msgTypes[41]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2690,7 +2855,7 @@ func (x *RecycleInventoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecycleInventoryRequest.ProtoReflect.Descriptor instead.
 func (*RecycleInventoryRequest) Descriptor() ([]byte, []int) {
-	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{41}
+	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *RecycleInventoryRequest) GetInventoryId() int64 {
@@ -2719,7 +2884,7 @@ type RecycleOutcome struct {
 
 func (x *RecycleOutcome) Reset() {
 	*x = RecycleOutcome{}
-	mi := &file_inventory_v1_inventory_proto_msgTypes[42]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2731,7 +2896,7 @@ func (x *RecycleOutcome) String() string {
 func (*RecycleOutcome) ProtoMessage() {}
 
 func (x *RecycleOutcome) ProtoReflect() protoreflect.Message {
-	mi := &file_inventory_v1_inventory_proto_msgTypes[42]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2744,7 +2909,7 @@ func (x *RecycleOutcome) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecycleOutcome.ProtoReflect.Descriptor instead.
 func (*RecycleOutcome) Descriptor() ([]byte, []int) {
-	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{42}
+	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *RecycleOutcome) GetLockOrderId() int64 {
@@ -2787,7 +2952,7 @@ type RecycleInventoryReply struct {
 
 func (x *RecycleInventoryReply) Reset() {
 	*x = RecycleInventoryReply{}
-	mi := &file_inventory_v1_inventory_proto_msgTypes[43]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2799,7 +2964,7 @@ func (x *RecycleInventoryReply) String() string {
 func (*RecycleInventoryReply) ProtoMessage() {}
 
 func (x *RecycleInventoryReply) ProtoReflect() protoreflect.Message {
-	mi := &file_inventory_v1_inventory_proto_msgTypes[43]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2812,7 +2977,7 @@ func (x *RecycleInventoryReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecycleInventoryReply.ProtoReflect.Descriptor instead.
 func (*RecycleInventoryReply) Descriptor() ([]byte, []int) {
-	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{43}
+	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *RecycleInventoryReply) GetInventoryId() int64 {
@@ -3019,7 +3184,20 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\bsq_delta\x18\x06 \x01(\x03R\asqDelta\x12\x18\n" +
 	"\aversion\x18\n" +
 	" \x01(\x03R\aversionJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\a\x10\bJ\x04\b\b\x10\tJ\x04\b\t\x10\n" +
-	"R\x02wqR\x02oqR\x02lqR\bwq_deltaR\boq_deltaR\blq_delta\":\n" +
+	"R\x02wqR\x02oqR\x02lqR\bwq_deltaR\boq_deltaR\blq_delta\"\xbc\x01\n" +
+	"\x1bSetInventoryQuantityRequest\x12!\n" +
+	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\x12\x1b\n" +
+	"\ttarget_sq\x18\x02 \x01(\x03R\btargetSq\x12)\n" +
+	"\x10expected_version\x18\x03 \x01(\x03R\x0fexpectedVersion\x12\x1a\n" +
+	"\boperator\x18\x04 \x01(\tR\boperator\x12\x16\n" +
+	"\x06reason\x18\x05 \x01(\tR\x06reason\"\xf2\x01\n" +
+	"\x19SetInventoryQuantityReply\x12!\n" +
+	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\x12\x0e\n" +
+	"\x02sq\x18\x02 \x01(\x03R\x02sq\x12\x18\n" +
+	"\aversion\x18\x03 \x01(\x03R\aversion\x120\n" +
+	"\x14released_lock_orders\x18\x04 \x01(\x05R\x12releasedLockOrders\x12)\n" +
+	"\x10settled_quantity\x18\x05 \x01(\x03R\x0fsettledQuantity\x12+\n" +
+	"\x11released_quantity\x18\x06 \x01(\x03R\x10releasedQuantity\":\n" +
 	"\x15MergeInventoryRequest\x12!\n" +
 	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\"^\n" +
 	"\fMergeOutcome\x12\"\n" +
@@ -3053,7 +3231,7 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\x1dLOCK_ORDER_STATUS_UNSPECIFIED\x10\x00\x12\x1c\n" +
 	"\x18LOCK_ORDER_STATUS_ACTIVE\x10\x01\x12\x1c\n" +
 	"\x18LOCK_ORDER_STATUS_CLOSED\x10\x02\x12\x1f\n" +
-	"\x1bLOCK_ORDER_STATUS_RECLAIMED\x10\x032\xa9g\n" +
+	"\x1bLOCK_ORDER_STATUS_RECLAIMED\x10\x032\xe0l\n" +
 	"\tInventory\x12\xd5\x05\n" +
 	"\x06Deduct\x12\x1b.inventory.v1.DeductRequest\x1a\x19.inventory.v1.DeductReply\"\x92\x05\x92A\xeb\x04\n" +
 	"\x06扣减JO\n" +
@@ -3436,7 +3614,29 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"B结果未知：写库超时，必须用同一幂等键重放核对\x12\x17\n" +
 	"\x15\x1a\x13.inventory.v1.Errorr`\n" +
 	"^\n" +
-	"\fx-request-no\x12J幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。\x18\x01(\x01\x82\xd3\xe4\x93\x02\x1d:\x01*\"\x18/api/v1/inventory/adjust\x12\x96\x05\n" +
+	"\fx-request-no\x12J幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。\x18\x01(\x01\x82\xd3\xe4\x93\x02\x1d:\x01*\"\x18/api/v1/inventory/adjust\x12\xb4\x05\n" +
+	"\x14SetInventoryQuantity\x12).inventory.v1.SetInventoryQuantityRequest\x1a'.inventory.v1.SetInventoryQuantityReply\"\xc7\x04\x92A\x8f\x04\n" +
+	"\x06库存JO\n" +
+	"\x03400\x12H\n" +
+	"-参数校验失败 / 幂等键缺失或非法\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ1\n" +
+	"\x03404\x12*\n" +
+	"\x0f库存不存在\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ\\\n" +
+	"\x03409\x12U\n" +
+	":版本已过期（STALE_VERSION）：重新读一次再改\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ+\n" +
+	"\x03429\x12$\n" +
+	"\t被限流\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
+	"\x03500\x12'\n" +
+	"\f内部错误\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.ErrorJd\n" +
+	"\x03503\x12]\n" +
+	"B结果未知：写库超时，必须用同一幂等键重放核对\x12\x17\n" +
+	"\x15\x1a\x13.inventory.v1.Errorr`\n" +
+	"^\n" +
+	"\fx-request-no\x12J幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。\x18\x01(\x01\x82\xd3\xe4\x93\x02.:\x01*\")/api/v1/inventory/{inventory_id}/quantity\x12\x96\x05\n" +
 	"\x0eMergeInventory\x12#.inventory.v1.MergeInventoryRequest\x1a!.inventory.v1.MergeInventoryReply\"\xbb\x04\x92A\x89\x04\n" +
 	"\x06运营JO\n" +
 	"\x03400\x12H\n" +
@@ -3543,54 +3743,56 @@ func file_inventory_v1_inventory_proto_rawDescGZIP() []byte {
 }
 
 var file_inventory_v1_inventory_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_inventory_v1_inventory_proto_msgTypes = make([]protoimpl.MessageInfo, 44)
+var file_inventory_v1_inventory_proto_msgTypes = make([]protoimpl.MessageInfo, 46)
 var file_inventory_v1_inventory_proto_goTypes = []any{
-	(DeductionPath)(0),                // 0: inventory.v1.DeductionPath
-	(LockOrderStatus)(0),              // 1: inventory.v1.LockOrderStatus
-	(*DeductRequest)(nil),             // 2: inventory.v1.DeductRequest
-	(*DeductReply)(nil),               // 3: inventory.v1.DeductReply
-	(*ConfirmRequest)(nil),            // 4: inventory.v1.ConfirmRequest
-	(*ConfirmReply)(nil),              // 5: inventory.v1.ConfirmReply
-	(*RollbackRequest)(nil),           // 6: inventory.v1.RollbackRequest
-	(*RollbackReply)(nil),             // 7: inventory.v1.RollbackReply
-	(*LockRequest)(nil),               // 8: inventory.v1.LockRequest
-	(*LockReply)(nil),                 // 9: inventory.v1.LockReply
-	(*GetRequest)(nil),                // 10: inventory.v1.GetRequest
-	(*CloseLockOrderRequest)(nil),     // 11: inventory.v1.CloseLockOrderRequest
-	(*CloseLockOrderReply)(nil),       // 12: inventory.v1.CloseLockOrderReply
-	(*ReclaimLockOrderRequest)(nil),   // 13: inventory.v1.ReclaimLockOrderRequest
-	(*ReclaimLockOrderReply)(nil),     // 14: inventory.v1.ReclaimLockOrderReply
-	(*HandoffLockOrderRequest)(nil),   // 15: inventory.v1.HandoffLockOrderRequest
-	(*HandoffLockOrderReply)(nil),     // 16: inventory.v1.HandoffLockOrderReply
-	(*RebuildBucketsRequest)(nil),     // 17: inventory.v1.RebuildBucketsRequest
-	(*RebuildBucketsReply)(nil),       // 18: inventory.v1.RebuildBucketsReply
-	(*GetReply)(nil),                  // 19: inventory.v1.GetReply
-	(*ReconcileFinding)(nil),          // 20: inventory.v1.ReconcileFinding
-	(*ReconcileLockOrderRequest)(nil), // 21: inventory.v1.ReconcileLockOrderRequest
-	(*ReconcileLockOrderReply)(nil),   // 22: inventory.v1.ReconcileLockOrderReply
-	(*ReconcileInventoryRequest)(nil), // 23: inventory.v1.ReconcileInventoryRequest
-	(*ReconcileInventoryReply)(nil),   // 24: inventory.v1.ReconcileInventoryReply
-	(*AutoLockPlan)(nil),              // 25: inventory.v1.AutoLockPlan
-	(*CreateAutoLockPlanRequest)(nil), // 26: inventory.v1.CreateAutoLockPlanRequest
-	(*CreateAutoLockPlanReply)(nil),   // 27: inventory.v1.CreateAutoLockPlanReply
-	(*ListAutoLockPlansRequest)(nil),  // 28: inventory.v1.ListAutoLockPlansRequest
-	(*ListAutoLockPlansReply)(nil),    // 29: inventory.v1.ListAutoLockPlansReply
-	(*AddInventoryItem)(nil),          // 30: inventory.v1.AddInventoryItem
-	(*AddInventoryRequest)(nil),       // 31: inventory.v1.AddInventoryRequest
-	(*AddInventoryReply)(nil),         // 32: inventory.v1.AddInventoryReply
-	(*BatchAddInventoryRequest)(nil),  // 33: inventory.v1.BatchAddInventoryRequest
-	(*BatchAddOutcome)(nil),           // 34: inventory.v1.BatchAddOutcome
-	(*BatchAddInventoryReply)(nil),    // 35: inventory.v1.BatchAddInventoryReply
-	(*BatchGetInventoryRequest)(nil),  // 36: inventory.v1.BatchGetInventoryRequest
-	(*BatchGetInventoryReply)(nil),    // 37: inventory.v1.BatchGetInventoryReply
-	(*AdjustInventoryRequest)(nil),    // 38: inventory.v1.AdjustInventoryRequest
-	(*AdjustInventoryReply)(nil),      // 39: inventory.v1.AdjustInventoryReply
-	(*MergeInventoryRequest)(nil),     // 40: inventory.v1.MergeInventoryRequest
-	(*MergeOutcome)(nil),              // 41: inventory.v1.MergeOutcome
-	(*MergeInventoryReply)(nil),       // 42: inventory.v1.MergeInventoryReply
-	(*RecycleInventoryRequest)(nil),   // 43: inventory.v1.RecycleInventoryRequest
-	(*RecycleOutcome)(nil),            // 44: inventory.v1.RecycleOutcome
-	(*RecycleInventoryReply)(nil),     // 45: inventory.v1.RecycleInventoryReply
+	(DeductionPath)(0),                  // 0: inventory.v1.DeductionPath
+	(LockOrderStatus)(0),                // 1: inventory.v1.LockOrderStatus
+	(*DeductRequest)(nil),               // 2: inventory.v1.DeductRequest
+	(*DeductReply)(nil),                 // 3: inventory.v1.DeductReply
+	(*ConfirmRequest)(nil),              // 4: inventory.v1.ConfirmRequest
+	(*ConfirmReply)(nil),                // 5: inventory.v1.ConfirmReply
+	(*RollbackRequest)(nil),             // 6: inventory.v1.RollbackRequest
+	(*RollbackReply)(nil),               // 7: inventory.v1.RollbackReply
+	(*LockRequest)(nil),                 // 8: inventory.v1.LockRequest
+	(*LockReply)(nil),                   // 9: inventory.v1.LockReply
+	(*GetRequest)(nil),                  // 10: inventory.v1.GetRequest
+	(*CloseLockOrderRequest)(nil),       // 11: inventory.v1.CloseLockOrderRequest
+	(*CloseLockOrderReply)(nil),         // 12: inventory.v1.CloseLockOrderReply
+	(*ReclaimLockOrderRequest)(nil),     // 13: inventory.v1.ReclaimLockOrderRequest
+	(*ReclaimLockOrderReply)(nil),       // 14: inventory.v1.ReclaimLockOrderReply
+	(*HandoffLockOrderRequest)(nil),     // 15: inventory.v1.HandoffLockOrderRequest
+	(*HandoffLockOrderReply)(nil),       // 16: inventory.v1.HandoffLockOrderReply
+	(*RebuildBucketsRequest)(nil),       // 17: inventory.v1.RebuildBucketsRequest
+	(*RebuildBucketsReply)(nil),         // 18: inventory.v1.RebuildBucketsReply
+	(*GetReply)(nil),                    // 19: inventory.v1.GetReply
+	(*ReconcileFinding)(nil),            // 20: inventory.v1.ReconcileFinding
+	(*ReconcileLockOrderRequest)(nil),   // 21: inventory.v1.ReconcileLockOrderRequest
+	(*ReconcileLockOrderReply)(nil),     // 22: inventory.v1.ReconcileLockOrderReply
+	(*ReconcileInventoryRequest)(nil),   // 23: inventory.v1.ReconcileInventoryRequest
+	(*ReconcileInventoryReply)(nil),     // 24: inventory.v1.ReconcileInventoryReply
+	(*AutoLockPlan)(nil),                // 25: inventory.v1.AutoLockPlan
+	(*CreateAutoLockPlanRequest)(nil),   // 26: inventory.v1.CreateAutoLockPlanRequest
+	(*CreateAutoLockPlanReply)(nil),     // 27: inventory.v1.CreateAutoLockPlanReply
+	(*ListAutoLockPlansRequest)(nil),    // 28: inventory.v1.ListAutoLockPlansRequest
+	(*ListAutoLockPlansReply)(nil),      // 29: inventory.v1.ListAutoLockPlansReply
+	(*AddInventoryItem)(nil),            // 30: inventory.v1.AddInventoryItem
+	(*AddInventoryRequest)(nil),         // 31: inventory.v1.AddInventoryRequest
+	(*AddInventoryReply)(nil),           // 32: inventory.v1.AddInventoryReply
+	(*BatchAddInventoryRequest)(nil),    // 33: inventory.v1.BatchAddInventoryRequest
+	(*BatchAddOutcome)(nil),             // 34: inventory.v1.BatchAddOutcome
+	(*BatchAddInventoryReply)(nil),      // 35: inventory.v1.BatchAddInventoryReply
+	(*BatchGetInventoryRequest)(nil),    // 36: inventory.v1.BatchGetInventoryRequest
+	(*BatchGetInventoryReply)(nil),      // 37: inventory.v1.BatchGetInventoryReply
+	(*AdjustInventoryRequest)(nil),      // 38: inventory.v1.AdjustInventoryRequest
+	(*AdjustInventoryReply)(nil),        // 39: inventory.v1.AdjustInventoryReply
+	(*SetInventoryQuantityRequest)(nil), // 40: inventory.v1.SetInventoryQuantityRequest
+	(*SetInventoryQuantityReply)(nil),   // 41: inventory.v1.SetInventoryQuantityReply
+	(*MergeInventoryRequest)(nil),       // 42: inventory.v1.MergeInventoryRequest
+	(*MergeOutcome)(nil),                // 43: inventory.v1.MergeOutcome
+	(*MergeInventoryReply)(nil),         // 44: inventory.v1.MergeInventoryReply
+	(*RecycleInventoryRequest)(nil),     // 45: inventory.v1.RecycleInventoryRequest
+	(*RecycleOutcome)(nil),              // 46: inventory.v1.RecycleOutcome
+	(*RecycleInventoryReply)(nil),       // 47: inventory.v1.RecycleInventoryReply
 }
 var file_inventory_v1_inventory_proto_depIdxs = []int32{
 	0,  // 0: inventory.v1.DeductReply.path:type_name -> inventory.v1.DeductionPath
@@ -3602,8 +3804,8 @@ var file_inventory_v1_inventory_proto_depIdxs = []int32{
 	30, // 6: inventory.v1.BatchAddInventoryRequest.items:type_name -> inventory.v1.AddInventoryItem
 	34, // 7: inventory.v1.BatchAddInventoryReply.outcomes:type_name -> inventory.v1.BatchAddOutcome
 	19, // 8: inventory.v1.BatchGetInventoryReply.inventories:type_name -> inventory.v1.GetReply
-	41, // 9: inventory.v1.MergeInventoryReply.outcomes:type_name -> inventory.v1.MergeOutcome
-	44, // 10: inventory.v1.RecycleInventoryReply.outcomes:type_name -> inventory.v1.RecycleOutcome
+	43, // 9: inventory.v1.MergeInventoryReply.outcomes:type_name -> inventory.v1.MergeOutcome
+	46, // 10: inventory.v1.RecycleInventoryReply.outcomes:type_name -> inventory.v1.RecycleOutcome
 	2,  // 11: inventory.v1.Inventory.Deduct:input_type -> inventory.v1.DeductRequest
 	4,  // 12: inventory.v1.Inventory.Confirm:input_type -> inventory.v1.ConfirmRequest
 	6,  // 13: inventory.v1.Inventory.Rollback:input_type -> inventory.v1.RollbackRequest
@@ -3620,30 +3822,32 @@ var file_inventory_v1_inventory_proto_depIdxs = []int32{
 	33, // 24: inventory.v1.Inventory.BatchAddInventory:input_type -> inventory.v1.BatchAddInventoryRequest
 	36, // 25: inventory.v1.Inventory.BatchGetInventory:input_type -> inventory.v1.BatchGetInventoryRequest
 	38, // 26: inventory.v1.Inventory.AdjustInventory:input_type -> inventory.v1.AdjustInventoryRequest
-	40, // 27: inventory.v1.Inventory.MergeInventory:input_type -> inventory.v1.MergeInventoryRequest
-	43, // 28: inventory.v1.Inventory.RecycleInventory:input_type -> inventory.v1.RecycleInventoryRequest
-	28, // 29: inventory.v1.Inventory.ListAutoLockPlans:input_type -> inventory.v1.ListAutoLockPlansRequest
-	3,  // 30: inventory.v1.Inventory.Deduct:output_type -> inventory.v1.DeductReply
-	5,  // 31: inventory.v1.Inventory.Confirm:output_type -> inventory.v1.ConfirmReply
-	7,  // 32: inventory.v1.Inventory.Rollback:output_type -> inventory.v1.RollbackReply
-	9,  // 33: inventory.v1.Inventory.Lock:output_type -> inventory.v1.LockReply
-	19, // 34: inventory.v1.Inventory.Get:output_type -> inventory.v1.GetReply
-	12, // 35: inventory.v1.Inventory.CloseLockOrder:output_type -> inventory.v1.CloseLockOrderReply
-	14, // 36: inventory.v1.Inventory.ReclaimLockOrder:output_type -> inventory.v1.ReclaimLockOrderReply
-	16, // 37: inventory.v1.Inventory.HandoffLockOrder:output_type -> inventory.v1.HandoffLockOrderReply
-	18, // 38: inventory.v1.Inventory.RebuildBuckets:output_type -> inventory.v1.RebuildBucketsReply
-	22, // 39: inventory.v1.Inventory.ReconcileLockOrder:output_type -> inventory.v1.ReconcileLockOrderReply
-	24, // 40: inventory.v1.Inventory.ReconcileInventory:output_type -> inventory.v1.ReconcileInventoryReply
-	27, // 41: inventory.v1.Inventory.CreateAutoLockPlan:output_type -> inventory.v1.CreateAutoLockPlanReply
-	32, // 42: inventory.v1.Inventory.AddInventory:output_type -> inventory.v1.AddInventoryReply
-	35, // 43: inventory.v1.Inventory.BatchAddInventory:output_type -> inventory.v1.BatchAddInventoryReply
-	37, // 44: inventory.v1.Inventory.BatchGetInventory:output_type -> inventory.v1.BatchGetInventoryReply
-	39, // 45: inventory.v1.Inventory.AdjustInventory:output_type -> inventory.v1.AdjustInventoryReply
-	42, // 46: inventory.v1.Inventory.MergeInventory:output_type -> inventory.v1.MergeInventoryReply
-	45, // 47: inventory.v1.Inventory.RecycleInventory:output_type -> inventory.v1.RecycleInventoryReply
-	29, // 48: inventory.v1.Inventory.ListAutoLockPlans:output_type -> inventory.v1.ListAutoLockPlansReply
-	30, // [30:49] is the sub-list for method output_type
-	11, // [11:30] is the sub-list for method input_type
+	40, // 27: inventory.v1.Inventory.SetInventoryQuantity:input_type -> inventory.v1.SetInventoryQuantityRequest
+	42, // 28: inventory.v1.Inventory.MergeInventory:input_type -> inventory.v1.MergeInventoryRequest
+	45, // 29: inventory.v1.Inventory.RecycleInventory:input_type -> inventory.v1.RecycleInventoryRequest
+	28, // 30: inventory.v1.Inventory.ListAutoLockPlans:input_type -> inventory.v1.ListAutoLockPlansRequest
+	3,  // 31: inventory.v1.Inventory.Deduct:output_type -> inventory.v1.DeductReply
+	5,  // 32: inventory.v1.Inventory.Confirm:output_type -> inventory.v1.ConfirmReply
+	7,  // 33: inventory.v1.Inventory.Rollback:output_type -> inventory.v1.RollbackReply
+	9,  // 34: inventory.v1.Inventory.Lock:output_type -> inventory.v1.LockReply
+	19, // 35: inventory.v1.Inventory.Get:output_type -> inventory.v1.GetReply
+	12, // 36: inventory.v1.Inventory.CloseLockOrder:output_type -> inventory.v1.CloseLockOrderReply
+	14, // 37: inventory.v1.Inventory.ReclaimLockOrder:output_type -> inventory.v1.ReclaimLockOrderReply
+	16, // 38: inventory.v1.Inventory.HandoffLockOrder:output_type -> inventory.v1.HandoffLockOrderReply
+	18, // 39: inventory.v1.Inventory.RebuildBuckets:output_type -> inventory.v1.RebuildBucketsReply
+	22, // 40: inventory.v1.Inventory.ReconcileLockOrder:output_type -> inventory.v1.ReconcileLockOrderReply
+	24, // 41: inventory.v1.Inventory.ReconcileInventory:output_type -> inventory.v1.ReconcileInventoryReply
+	27, // 42: inventory.v1.Inventory.CreateAutoLockPlan:output_type -> inventory.v1.CreateAutoLockPlanReply
+	32, // 43: inventory.v1.Inventory.AddInventory:output_type -> inventory.v1.AddInventoryReply
+	35, // 44: inventory.v1.Inventory.BatchAddInventory:output_type -> inventory.v1.BatchAddInventoryReply
+	37, // 45: inventory.v1.Inventory.BatchGetInventory:output_type -> inventory.v1.BatchGetInventoryReply
+	39, // 46: inventory.v1.Inventory.AdjustInventory:output_type -> inventory.v1.AdjustInventoryReply
+	41, // 47: inventory.v1.Inventory.SetInventoryQuantity:output_type -> inventory.v1.SetInventoryQuantityReply
+	44, // 48: inventory.v1.Inventory.MergeInventory:output_type -> inventory.v1.MergeInventoryReply
+	47, // 49: inventory.v1.Inventory.RecycleInventory:output_type -> inventory.v1.RecycleInventoryReply
+	29, // 50: inventory.v1.Inventory.ListAutoLockPlans:output_type -> inventory.v1.ListAutoLockPlansReply
+	31, // [31:51] is the sub-list for method output_type
+	11, // [11:31] is the sub-list for method input_type
 	11, // [11:11] is the sub-list for extension type_name
 	11, // [11:11] is the sub-list for extension extendee
 	0,  // [0:11] is the sub-list for field type_name
@@ -3660,7 +3864,7 @@ func file_inventory_v1_inventory_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_inventory_v1_inventory_proto_rawDesc), len(file_inventory_v1_inventory_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   44,
+			NumMessages:   46,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

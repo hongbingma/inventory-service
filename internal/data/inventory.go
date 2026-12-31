@@ -131,6 +131,25 @@ func (d *Data) SetSq(ctx context.Context, inventoryID, targetSq int64) (biz.Inve
 		Lq: row.Lq, Version: row.Version}, nil
 }
 
+// SetSqClearLq 是编辑库存的收尾：sq 设成绝对值、lq 归零。
+// 判断"能不能归零"由 biz 保证（它已经把该库存下所有未终态锁单收口了）。
+func (d *Data) SetSqClearLq(ctx context.Context, inventoryID, targetSq int64) (biz.Inventory, error) {
+	if err := mustTx(ctx); err != nil {
+		return biz.Inventory{}, err
+	}
+	row, err := d.queries(ctx).SetInventorySqClearLq(ctx, db.SetInventorySqClearLqParams{
+		InventoryID: inventoryID, TargetSq: targetSq,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return biz.Inventory{}, biz.ErrNotFound
+	}
+	if err != nil {
+		return biz.Inventory{}, mapErr(err)
+	}
+	return biz.Inventory{ID: row.InventoryID, Sq: row.Sq, Wq: row.Wq, Oq: row.Oq,
+		Lq: row.Lq, Version: row.Version}, nil
+}
+
 // DeductToWQ 是条件更新：不足则 0 行，不做"先读后判"（那是 TOCTOU，热点上必然多卖）。
 func (d *Data) DeductToWQ(ctx context.Context, inventoryID, quantity int64) (int64, int64, error) {
 	if err := mustTx(ctx); err != nil {

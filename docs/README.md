@@ -40,6 +40,7 @@
 | [0004](adr/0004-errors-as-contract.md) | 错误码即契约 | 码与 HTTP 语义写在 `errors.proto`，运行时可读、文档可生成；机器要读的放 metadata |
 | [0005](adr/0005-openapi-generated-from-proto.md) | OpenAPI 由 proto 生成 | 描述写在 rpc 注释、header/错误响应写在 `openapiv2_operation`；生成物是 Swagger 2.0，`make openapi-check` 用重生成 + diff 守 |
 | [0006](adr/0006-single-external-quantity.md) | 对外只暴露一个数量 `sq` | `wq/oq/lq/db_sellable` 用 `reserved` 永久占位；`AdjustInventory` 改绝对值 + 版本 CAS（`409 STALE_VERSION`）；全量只在运维面 `ReconcileInventory` 可见 |
+| [0007](adr/0007-merchant-edit-inventory.md) | 商家改库存：关闸、屏障、结清、再写绝对值 | 新增 `SetInventoryQuantity` 与运营修账分开；顺序是关闸 → flush → 抢行锁 → 结算/摘额度/收尾 → CAS 写 `sq` → 删桶；收口失败必须开闸，否则锁单永久 503；编辑另立 15s 预算 |
 
 ## 生成与校验链路
 

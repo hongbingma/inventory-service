@@ -26,7 +26,11 @@ type BatchWriter struct {
 	window  time.Duration
 	timeout time.Duration
 
-	in   chan *batchItem
+	in chan *batchItem
+	// bar 是"屏障"通道：塞进去一个 ack，run 循环会先把手里的批写完、
+	// 把 in 里积压的条目也取干净，再关掉 ack。编辑库存/收口前必须用一次，
+	// 否则"刚 Admit 完、还在批里排队"的那些条目会在我们结清之后才落账。
+	bar  chan chan struct{}
 	quit chan struct{}
 	once sync.Once
 	wg   sync.WaitGroup
@@ -51,7 +55,7 @@ func newBatchWriter(u *Usecase, size int, window time.Duration) *BatchWriter {
 	}
 	b := &BatchWriter{
 		u: u, size: size, window: window, timeout: 5 * time.Second,
-		in: make(chan *batchItem, size*4), quit: make(chan struct{}),
+		in: make(chan *batchItem, size*4), bar: make(chan chan struct{}), quit: make(chan struct{}),
 	}
 	b.wg.Add(1)
 	go b.run()
@@ -85,6 +89,27 @@ func (b *BatchWriter) Submit(ctx context.Context, cmd BatchDeductCmd) (DeductRes
 	}
 }
 
+// Flush 等"此刻已经进批的条目"全部写完。语义是屏障，不是取消：
+// 返回 nil 表示调用时刻之前提交的那些条目都已经有结论（写成功或写失败）。
+func (b *BatchWriter) Flush(ctx context.Context) error {
+	ack := make(chan struct{})
+	select {
+	case b.bar <- ack:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-b.quit:
+		return ErrRetryable
+	}
+	select {
+	case <-ack:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-b.quit:
+		return ErrRetryable
+	}
+}
+
 func (b *BatchWriter) Stop() {
 	b.once.Do(func() {
 		close(b.quit)
@@ -104,6 +129,24 @@ func (b *BatchWriter) run() {
 		case <-b.quit:
 			b.flush(batch)
 			return
+		case ack := <-b.bar:
+			// 屏障：先把积压的 in 取干净（不阻塞），再flush，最后才放行。
+			for {
+				select {
+				case it := <-b.in:
+					batch = append(batch, it)
+					if len(batch) >= b.size {
+						b.flush(batch)
+						batch = batch[:0]
+					}
+					continue
+				default:
+				}
+				break
+			}
+			b.flush(batch)
+			batch = batch[:0]
+			close(ack)
 		case it := <-b.in:
 			batch = append(batch, it)
 			if len(batch) >= b.size {

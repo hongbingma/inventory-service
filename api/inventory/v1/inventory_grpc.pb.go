@@ -19,25 +19,26 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Inventory_Deduct_FullMethodName             = "/inventory.v1.Inventory/Deduct"
-	Inventory_Confirm_FullMethodName            = "/inventory.v1.Inventory/Confirm"
-	Inventory_Rollback_FullMethodName           = "/inventory.v1.Inventory/Rollback"
-	Inventory_Lock_FullMethodName               = "/inventory.v1.Inventory/Lock"
-	Inventory_Get_FullMethodName                = "/inventory.v1.Inventory/Get"
-	Inventory_CloseLockOrder_FullMethodName     = "/inventory.v1.Inventory/CloseLockOrder"
-	Inventory_ReclaimLockOrder_FullMethodName   = "/inventory.v1.Inventory/ReclaimLockOrder"
-	Inventory_HandoffLockOrder_FullMethodName   = "/inventory.v1.Inventory/HandoffLockOrder"
-	Inventory_RebuildBuckets_FullMethodName     = "/inventory.v1.Inventory/RebuildBuckets"
-	Inventory_ReconcileLockOrder_FullMethodName = "/inventory.v1.Inventory/ReconcileLockOrder"
-	Inventory_ReconcileInventory_FullMethodName = "/inventory.v1.Inventory/ReconcileInventory"
-	Inventory_CreateAutoLockPlan_FullMethodName = "/inventory.v1.Inventory/CreateAutoLockPlan"
-	Inventory_AddInventory_FullMethodName       = "/inventory.v1.Inventory/AddInventory"
-	Inventory_BatchAddInventory_FullMethodName  = "/inventory.v1.Inventory/BatchAddInventory"
-	Inventory_BatchGetInventory_FullMethodName  = "/inventory.v1.Inventory/BatchGetInventory"
-	Inventory_AdjustInventory_FullMethodName    = "/inventory.v1.Inventory/AdjustInventory"
-	Inventory_MergeInventory_FullMethodName     = "/inventory.v1.Inventory/MergeInventory"
-	Inventory_RecycleInventory_FullMethodName   = "/inventory.v1.Inventory/RecycleInventory"
-	Inventory_ListAutoLockPlans_FullMethodName  = "/inventory.v1.Inventory/ListAutoLockPlans"
+	Inventory_Deduct_FullMethodName               = "/inventory.v1.Inventory/Deduct"
+	Inventory_Confirm_FullMethodName              = "/inventory.v1.Inventory/Confirm"
+	Inventory_Rollback_FullMethodName             = "/inventory.v1.Inventory/Rollback"
+	Inventory_Lock_FullMethodName                 = "/inventory.v1.Inventory/Lock"
+	Inventory_Get_FullMethodName                  = "/inventory.v1.Inventory/Get"
+	Inventory_CloseLockOrder_FullMethodName       = "/inventory.v1.Inventory/CloseLockOrder"
+	Inventory_ReclaimLockOrder_FullMethodName     = "/inventory.v1.Inventory/ReclaimLockOrder"
+	Inventory_HandoffLockOrder_FullMethodName     = "/inventory.v1.Inventory/HandoffLockOrder"
+	Inventory_RebuildBuckets_FullMethodName       = "/inventory.v1.Inventory/RebuildBuckets"
+	Inventory_ReconcileLockOrder_FullMethodName   = "/inventory.v1.Inventory/ReconcileLockOrder"
+	Inventory_ReconcileInventory_FullMethodName   = "/inventory.v1.Inventory/ReconcileInventory"
+	Inventory_CreateAutoLockPlan_FullMethodName   = "/inventory.v1.Inventory/CreateAutoLockPlan"
+	Inventory_AddInventory_FullMethodName         = "/inventory.v1.Inventory/AddInventory"
+	Inventory_BatchAddInventory_FullMethodName    = "/inventory.v1.Inventory/BatchAddInventory"
+	Inventory_BatchGetInventory_FullMethodName    = "/inventory.v1.Inventory/BatchGetInventory"
+	Inventory_AdjustInventory_FullMethodName      = "/inventory.v1.Inventory/AdjustInventory"
+	Inventory_SetInventoryQuantity_FullMethodName = "/inventory.v1.Inventory/SetInventoryQuantity"
+	Inventory_MergeInventory_FullMethodName       = "/inventory.v1.Inventory/MergeInventory"
+	Inventory_RecycleInventory_FullMethodName     = "/inventory.v1.Inventory/RecycleInventory"
+	Inventory_ListAutoLockPlans_FullMethodName    = "/inventory.v1.Inventory/ListAutoLockPlans"
 )
 
 // InventoryClient is the client API for Inventory service.
@@ -144,12 +145,31 @@ type InventoryClient interface {
 	//
 	// 批量查询（按 id）
 	BatchGetInventory(ctx context.Context, in *BatchGetInventoryRequest, opts ...grpc.CallOption) (*BatchGetInventoryReply, error)
-	// 人工调整
+	// 人工调整（修账）
 	//
-	// 唯一允许直接改 sq/wq/oq/lq 的入口：行锁 + 不变量校验 + 审计表留痕，三件事同一事务。
+	// 只改 sq，且必须提交绝对值 target_sq + expected_version（CAS）。不改锁单、不动预锁——
+	// 要动预锁请用 SetInventoryQuantity：那是"商家编辑库存"的语义，和运营修账不是一回事。
+	// 行锁 + 版本校验 + 审计表留痕在同一事务里。
 	//
-	// 人工调整（唯一允许直接改 sq/wq/oq/lq 的入口，强制审计）
+	// 人工调整（只改 sq 的绝对值；不同步锁单，强制审计）
 	AdjustInventory(ctx context.Context, in *AdjustInventoryRequest, opts ...grpc.CallOption) (*AdjustInventoryReply, error)
+	// 编辑库存（商家语义：把可售改成给定量）
+	//
+	// 与 AdjustInventory 的区别：这里是"我现在只想要 N 件可卖"，所以必须先把预锁清干净，
+	// 否则 Redis 桶里还留着已划出去的额度、DB 的 lq 也还占着，改完 sq 之后两边会打架。
+	//
+	// 动作顺序（前两步不在事务里，因为要让在途事务先落地）：
+	//  1. 屏障：把批量落账队列里积压的条目强制 flush 并等它写完；
+	//  2. 事务内逐单 GET FOR UPDATE 锁单——这一步本身就是栅栏，会等所有"已开始插入明细
+	//     但未提交"的事务结束（它们持 FOR KEY SHARE）；
+	//  3. 每单结清在途明细（sq -= d, lq -= d, wq += d），把未售出的额度从 lq 摘掉；
+	//  4. 锁单置终态（status=2）：此后 gate 会拒收任何新明细，等价于"epoch 已翻页"；
+	//  5. sq = target、lq = 0（绝对值 + 版本 CAS），写审计；
+	//  6. 事务外删桶键，让桶路径彻底失效。
+	//
+	// 之后被拒的"Redis 已扣、DB 未落"的请求会拿到 503 BUCKET_CLOSED 并用同键重试走 DB 路径 ——
+	// 那些额度已经从桶里扣掉且不会被放回，安全方向是"少卖"，不会超卖。
+	SetInventoryQuantity(ctx context.Context, in *SetInventoryQuantityRequest, opts ...grpc.CallOption) (*SetInventoryQuantityReply, error)
 	// 合并结算
 	//
 	// 把该库存下所有生效锁单的未结算明细现在一次性搬进 DB，不等后台结算周期。
@@ -340,6 +360,16 @@ func (c *inventoryClient) AdjustInventory(ctx context.Context, in *AdjustInvento
 	return out, nil
 }
 
+func (c *inventoryClient) SetInventoryQuantity(ctx context.Context, in *SetInventoryQuantityRequest, opts ...grpc.CallOption) (*SetInventoryQuantityReply, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SetInventoryQuantityReply)
+	err := c.cc.Invoke(ctx, Inventory_SetInventoryQuantity_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *inventoryClient) MergeInventory(ctx context.Context, in *MergeInventoryRequest, opts ...grpc.CallOption) (*MergeInventoryReply, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(MergeInventoryReply)
@@ -474,12 +504,31 @@ type InventoryServer interface {
 	//
 	// 批量查询（按 id）
 	BatchGetInventory(context.Context, *BatchGetInventoryRequest) (*BatchGetInventoryReply, error)
-	// 人工调整
+	// 人工调整（修账）
 	//
-	// 唯一允许直接改 sq/wq/oq/lq 的入口：行锁 + 不变量校验 + 审计表留痕，三件事同一事务。
+	// 只改 sq，且必须提交绝对值 target_sq + expected_version（CAS）。不改锁单、不动预锁——
+	// 要动预锁请用 SetInventoryQuantity：那是"商家编辑库存"的语义，和运营修账不是一回事。
+	// 行锁 + 版本校验 + 审计表留痕在同一事务里。
 	//
-	// 人工调整（唯一允许直接改 sq/wq/oq/lq 的入口，强制审计）
+	// 人工调整（只改 sq 的绝对值；不同步锁单，强制审计）
 	AdjustInventory(context.Context, *AdjustInventoryRequest) (*AdjustInventoryReply, error)
+	// 编辑库存（商家语义：把可售改成给定量）
+	//
+	// 与 AdjustInventory 的区别：这里是"我现在只想要 N 件可卖"，所以必须先把预锁清干净，
+	// 否则 Redis 桶里还留着已划出去的额度、DB 的 lq 也还占着，改完 sq 之后两边会打架。
+	//
+	// 动作顺序（前两步不在事务里，因为要让在途事务先落地）：
+	//  1. 屏障：把批量落账队列里积压的条目强制 flush 并等它写完；
+	//  2. 事务内逐单 GET FOR UPDATE 锁单——这一步本身就是栅栏，会等所有"已开始插入明细
+	//     但未提交"的事务结束（它们持 FOR KEY SHARE）；
+	//  3. 每单结清在途明细（sq -= d, lq -= d, wq += d），把未售出的额度从 lq 摘掉；
+	//  4. 锁单置终态（status=2）：此后 gate 会拒收任何新明细，等价于"epoch 已翻页"；
+	//  5. sq = target、lq = 0（绝对值 + 版本 CAS），写审计；
+	//  6. 事务外删桶键，让桶路径彻底失效。
+	//
+	// 之后被拒的"Redis 已扣、DB 未落"的请求会拿到 503 BUCKET_CLOSED 并用同键重试走 DB 路径 ——
+	// 那些额度已经从桶里扣掉且不会被放回，安全方向是"少卖"，不会超卖。
+	SetInventoryQuantity(context.Context, *SetInventoryQuantityRequest) (*SetInventoryQuantityReply, error)
 	// 合并结算
 	//
 	// 把该库存下所有生效锁单的未结算明细现在一次性搬进 DB，不等后台结算周期。
@@ -556,6 +605,9 @@ func (UnimplementedInventoryServer) BatchGetInventory(context.Context, *BatchGet
 }
 func (UnimplementedInventoryServer) AdjustInventory(context.Context, *AdjustInventoryRequest) (*AdjustInventoryReply, error) {
 	return nil, status.Error(codes.Unimplemented, "method AdjustInventory not implemented")
+}
+func (UnimplementedInventoryServer) SetInventoryQuantity(context.Context, *SetInventoryQuantityRequest) (*SetInventoryQuantityReply, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetInventoryQuantity not implemented")
 }
 func (UnimplementedInventoryServer) MergeInventory(context.Context, *MergeInventoryRequest) (*MergeInventoryReply, error) {
 	return nil, status.Error(codes.Unimplemented, "method MergeInventory not implemented")
@@ -874,6 +926,24 @@ func _Inventory_AdjustInventory_Handler(srv interface{}, ctx context.Context, de
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Inventory_SetInventoryQuantity_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetInventoryQuantityRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(InventoryServer).SetInventoryQuantity(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Inventory_SetInventoryQuantity_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(InventoryServer).SetInventoryQuantity(ctx, req.(*SetInventoryQuantityRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Inventory_MergeInventory_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(MergeInventoryRequest)
 	if err := dec(in); err != nil {
@@ -998,6 +1068,10 @@ var Inventory_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "AdjustInventory",
 			Handler:    _Inventory_AdjustInventory_Handler,
+		},
+		{
+			MethodName: "SetInventoryQuantity",
+			Handler:    _Inventory_SetInventoryQuantity_Handler,
 		},
 		{
 			MethodName: "MergeInventory",

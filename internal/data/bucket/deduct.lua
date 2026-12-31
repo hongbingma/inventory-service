@@ -3,11 +3,13 @@
 -- KEYS[1]      = 幂等标记 key（同一锁单同一 slot）
 -- KEYS[2..N+1] = 桶 key，顺序由客户端按 request-no 旋转得到（打散热点桶）
 -- KEYS[N+2]    = db 可卖量快照 key（值 = 建桶时的 sq-lq）
+-- KEYS[N+3]    = gate key（存在即"这个锁单正在被收口"，一律拒绝新扣减）
 -- ARGV[1]      = 数量
 -- ARGV[2]      = 标记 TTL（秒）
 --
 -- 返回 {code, totalAfter, bucketIndex, dbSellable}
 --   code  0 = 成功，2 = 同键重放，3 = db 快照缺失（需调用方回填），
+--         4 = gate 已关（锁单正在被收口/编辑，稍后用同一个键重试）,
 --         -1 = 桶丢失，-2 = 总量不足
 --
 -- 三条设计要点：
@@ -22,6 +24,14 @@
 -- 存一份就够；任何改动 sq 或 lq 的管理动作负责刷新它。缺失时返回 code=3 让上层从 DB 回填，
 -- 属于自愈路径，不会长期缺。
 
+-- gate 必须最先判：它是"停止流入"的开关。
+-- 编辑库存这类重操作会先把 gate 关上，让新请求立刻被挡回去（一次 EXISTS，不扣任何额度），
+-- 之后 DB 侧才不会被源源不断的新明细插入拖住 —— 没有这一步，编辑要和压测抢同一个行锁，
+-- 实测 30 并发下要 14 秒才拿到，直接把请求预算耗光。
+if redis.call('EXISTS', KEYS[#KEYS]) == 1 then
+  return {4, 0, 0, 0}
+end
+
 local marker = redis.call('GET', KEYS[1])
 if marker then
   local b, total, db = string.match(marker, '^(%-?%d+)|(%-?%d+)|(%-?%d+)$')
@@ -32,7 +42,7 @@ if marker then
   -- 让上层回填 db 快照后重来（扣减本身仍幂等，标记已存在就不会多扣）。
 end
 
-local dbraw = redis.call('GET', KEYS[#KEYS])
+local dbraw = redis.call('GET', KEYS[#KEYS - 1])
 if not dbraw then
   return {3, 0, 0, 0}
 end
@@ -46,7 +56,7 @@ if qty == nil or qty <= 0 then
   return {-2, 0, 0, dbv}
 end
 
-local n = #KEYS - 2
+local n = #KEYS - 3
 local per = {}
 local total = 0
 for i = 1, n do

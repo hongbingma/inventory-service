@@ -80,6 +80,25 @@ lq  ── 已划拨给锁单、还没结账的额度（lq ⊂ sq）
 关键细节是**静默期（quiet_period）**：桶关闭后要等一段静默期才允许交接，
 否则"已经读到桶余额、还没写 Redis"的飞行请求会打在已交接的桶上，造成超卖。
 
+### 3.3.1 商家改库存：关闸 → 屏障 → 结清 → 写绝对值
+
+商家把库存改成某个值（最常见是"改成 0，先别卖了"），和运营修账不是一回事，接口也分开：
+`SetInventoryQuantity` 管前者（会动预锁额度和桶），`AdjustInventory` 只管总账。
+
+顺序是硬的，少一步就会留下 `lq > sq` 或者白卖：
+
+1. **关闸** —— Redis `inv:{ld<id>}:gate`，`deduct.lua` 第一条判它，命中直接 `503 BUCKET_CLOSED`。先挡住新流量，否则后面抢不到锁。
+2. **屏障** —— `batcher.Flush` 等在飞的明细落库，让 Redis 与 DB 对齐。
+3. **抢行锁并结清** —— 逐单 `LockLockOrderForUpdate`（本身就是栅栏，会等掉所有 `FOR KEY SHARE`）→ `settleInTx` 入账 → `ReleaseCredit` 摘掉未卖额度 → `FinalizeReclaim(force)` 收尾。
+4. **写绝对值** —— `sq = target, lq = 0`，带 `expected_version` CAS，冲突回 `409 STALE_VERSION`；随后 `Drop` 删桶、幂等标记、DB 快照、闸门。
+
+两个容易被忽略的点：
+
+- **失败必须开闸**。闸门留着不会自愈（请求命中闸门就返回，走不到桶重建），等于这个锁单永久 503，比"编辑失败"严重得多。所以失败路径用 `context.WithoutCancel` + 2s 预算逐个 `OpenGate`。
+- **编辑另立预算**。改数是秒级重操作，service 层脱开全局 1s 的 `request_timeout` 用 15s；CAS 失败但库里已经是目标值时判为重放成功，不折腾客户端超时重试。
+
+实测（30 并发在打、`targetSq=0`）：关闸前要 `14804 ms` 才拿到行锁、必然 504；关闸后 `3301 ms` 完成，期间新扣减落成 118 条 `503 BUCKET_CLOSED`（可重试），收尾 `lq=0`、`wq 增量 = 成功笔数`。
+
 ### 3.4 错误契约写在 proto 里
 
 错误码集中在 `api/inventory/v1/errors.proto` 的 enum，HTTP 语义码用 `(errors.code)` 注解声明，Go 侧运行时从描述符读：
@@ -121,6 +140,7 @@ HTTP 下它就是响应体的 `metadata` 字段；gRPC 下是 `google.rpc.ErrorI
 | `RebuildBuckets` | `POST /api/v1/inventory/lock/{lock_order_id}/buckets/rebuild` | 重建桶 |
 | `ReconcileInventory` / `ReconcileLockOrder` | `POST /api/v1/inventory/{inventory_id}/reconcile`、`/inventory/lock/{lock_order_id}/reconcile` | 对账 |
 | `MergeInventory` / `RecycleInventory` | `POST /api/v1/inventory/{inventory_id}/merge`、`/recycle` | 合并、回收 |
+| `SetInventoryQuantity` | `POST /api/v1/inventory/{inventory_id}/quantity` | 商家改库存：收绝对值 `target_sq` + `expected_version`，先释放预锁与在途再写（见 [ADR-0007](docs/adr/0007-merchant-edit-inventory.md)） |
 | `AdjustInventory` | `POST /api/v1/inventory/adjust` | 运营调整：收绝对值 `target_sq` + 版本 CAS（`expected_version`，冲突回 409 `STALE_VERSION`） |
 | `CreateAutoLockPlan` / `ListAutoLockPlans` | `POST /api/v1/inventory/plans`、`GET /api/v1/auto-lock-plans` | 自动锁库存计划 |
 

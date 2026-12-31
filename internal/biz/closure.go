@@ -57,7 +57,7 @@ func (u *Usecase) Reclaim(ctx context.Context, lockOrderID int64) (ReclaimResult
 		return ReclaimResult{}, Invalid("lock_order_id", "锁单 id 必须为正")
 	}
 	res, err := retry(ctx, func() (ReclaimResult, error) {
-		return u.reclaimOnce(ctx, lockOrderID)
+		return u.reclaimOnce(ctx, lockOrderID, false)
 	})
 	if err != nil {
 		return ReclaimResult{}, err
@@ -85,7 +85,9 @@ func notReady(lo LockOrder) error {
 	return nil
 }
 
-func (u *Usecase) reclaimOnce(ctx context.Context, lockOrderID int64) (ReclaimResult, error) {
+// force=true 跳过静默期检查：只有"编辑库存"用。那边已经在事务内用 GET FOR UPDATE
+// 等过所有在途插入（栅栏成立），静默期对它没有额外价值，反而是几分钟的阻塞。
+func (u *Usecase) reclaimOnce(ctx context.Context, lockOrderID int64, force bool) (ReclaimResult, error) {
 	var out ReclaimResult
 	err := u.tx.InTx(ctx, func(ctx context.Context) error {
 		lo, err := u.lo.LockLockOrderForClosure(ctx, lockOrderID, u.quiet.Milliseconds())
@@ -105,8 +107,10 @@ func (u *Usecase) reclaimOnce(ctx context.Context, lockOrderID int64) (ReclaimRe
 			out.Replayed = true
 			return nil
 		}
-		if err := notReady(lo); err != nil {
-			return err
+		if !force {
+			if err := notReady(lo); err != nil {
+				return err
+			}
 		}
 
 		// 最后一轮结算：把静默期里落进来的明细全部搬进 sq/wq
@@ -335,7 +339,7 @@ func (u *Usecase) ReclaimOnce(ctx context.Context) (count int, released int64) {
 	}
 	for _, id := range ids {
 		rctx, cancel := context.WithTimeout(ctx, reclaimTimeout)
-		res, rerr := u.reclaimOnce(rctx, id)
+		res, rerr := u.reclaimOnce(rctx, id, false)
 		cancel()
 		if rerr != nil {
 			if errors.Is(rerr, ErrLockNotReady) {
