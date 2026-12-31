@@ -32,12 +32,10 @@ func (s *Service) Deduct(ctx context.Context, in *v1.DeductRequest) (*v1.DeductR
 	if err != nil {
 		return nil, mapError(err)
 	}
-	return &v1.DeductReply{
-		RequestNo: out.RequestNo,
-		Path:      toProtoPath(out.Path),
-		Quantity:  out.Quantity,
-		Remaining: out.Remaining,
-	}, nil
+	// 成功只回 request_no（幂等键回显）：扣减成功等于"这笔货已经记账"，
+	// 再给 remaining/path/quantity 只会诱使调用方拿易变值做准入判定。
+	_ = out
+	return &v1.DeductReply{RequestNo: out.RequestNo}, nil
 }
 
 func (s *Service) Confirm(ctx context.Context, in *v1.ConfirmRequest) (*v1.ConfirmReply, error) {
@@ -149,15 +147,4 @@ func (s *Service) Get(ctx context.Context, in *v1.GetRequest) (*v1.GetReply, err
 		return nil, mapError(err)
 	}
 	return toGetReply(out.Inventory), nil
-}
-
-func toProtoPath(p biz.Path) v1.DeductionPath {
-	switch p {
-	case biz.PathRedisBucket:
-		return v1.DeductionPath_DEDUCTION_PATH_REDIS_BUCKET
-	case biz.PathDB:
-		return v1.DeductionPath_DEDUCTION_PATH_DB
-	default:
-		return v1.DeductionPath_DEDUCTION_PATH_UNSPECIFIED
-	}
 }

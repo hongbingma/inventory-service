@@ -193,6 +193,7 @@ func (s *Service) SetInventoryQuantity(ctx context.Context, in *v1.SetInventoryQ
 		ReleasedLockOrders: res.ReleasedLockOrders,
 		SettledQuantity:    res.SettledQuantity,
 		ReleasedQuantity:   res.ReleasedQuantity,
+		Mode:               toProtoEditMode(res.Mode),
 	}, nil
 }
 
@@ -242,4 +243,15 @@ func (s *Service) RecycleInventory(ctx context.Context, in *v1.RecycleInventoryR
 		reply.Outcomes = append(reply.Outcomes, o)
 	}
 	return reply, nil
+}
+
+func toProtoEditMode(m biz.SetQuantityMode) v1.SetQuantityMode {
+	switch m {
+	case biz.SetQuantityDirect:
+		return v1.SetQuantityMode_SET_QUANTITY_MODE_DIRECT
+	case biz.SetQuantitySettleThenSet:
+		return v1.SetQuantityMode_SET_QUANTITY_MODE_SETTLE_THEN_SET
+	default:
+		return v1.SetQuantityMode_SET_QUANTITY_MODE_UNSPECIFIED
+	}
 }

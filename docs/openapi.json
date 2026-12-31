@@ -1864,20 +1864,10 @@
       "properties": {
         "request_no": {
           "type": "string"
-        },
-        "path": {
-          "$ref": "#/definitions/DeductionPath"
-        },
-        "quantity": {
-          "type": "string",
-          "format": "int64"
-        },
-        "remaining": {
-          "type": "string",
-          "format": "int64",
-          "title": "扣减成功后的**全局**剩余可售（桶路径 = 桶余 + DB 可卖，DB 路径 = sq-lq）。\n同一个 request-no 的重放返回与首次完全相同的值与同一套口径，\n调用方可以拿它做展示，但不要拿它做下单准入判定（判断交给 Deduct 自己）。"
         }
-      }
+      },
+      "description": "这里刻意**不返回**任何账目数字：\n  - remaining 曾经返回过，但它是易变值：展示必然和真实值有偏差，做准入判定又会被\n    并发打败（读到 1 件不等于扣得到 1 件）。要剩余请调 Get（唯一对外数量是 sq）。\n  - path（桶/DB）是实现细节，调用方按它分支只会把内部结构焊死在契约里；\n    它在明细与日志里，排查时照样看得到。\n  - quantity 是请求里已经给过的。\n幂等重放同样是 200，回显同一个 request_no：成功的语义是\"这个幂等键已经成立\"。",
+      "title": "扣减成功就是\"这笔订单的货已经记账\"，所以成功只给 200 + request_no 回显。"
     },
     "DeductRequest": {
       "type": "object",
@@ -1902,16 +1892,6 @@
           "type": "string"
         }
       }
-    },
-    "DeductionPath": {
-      "type": "string",
-      "enum": [
-        "DEDUCTION_PATH_UNSPECIFIED",
-        "DEDUCTION_PATH_REDIS_BUCKET",
-        "DEDUCTION_PATH_DB"
-      ],
-      "default": "DEDUCTION_PATH_UNSPECIFIED",
-      "title": "扣减走的哪条路径，用于可观测与降级统计。"
     },
     "Error": {
       "type": "object",
@@ -2394,8 +2374,22 @@
         "released_quantity": {
           "type": "string",
           "format": "int64"
+        },
+        "mode": {
+          "$ref": "#/definitions/SetQuantityMode"
         }
       }
+    },
+    "SetQuantityMode": {
+      "type": "string",
+      "enum": [
+        "SET_QUANTITY_MODE_UNSPECIFIED",
+        "SET_QUANTITY_MODE_DIRECT",
+        "SET_QUANTITY_MODE_SETTLE_THEN_SET"
+      ],
+      "default": "SET_QUANTITY_MODE_UNSPECIFIED",
+      "description": "- SET_QUANTITY_MODE_DIRECT: 直改 sq：商家补货（target_sq > 当前 sq 且版本未变）。不收预锁、不关闸、不 flush，\n一条 UPDATE 完成，代价与普通写一样。\n - SET_QUANTITY_MODE_SETTLE_THEN_SET: 先收预锁再设值：改小 / 改成 0 / 有未终态锁单。关闸 → flush → 结清在途 → 摘额度\n→ 锁单终态 → sq=target、lq=0。",
+      "title": "SetQuantityMode 告诉你\"这次编辑走的是哪条路\"，因为它对线上流量的影响完全不同：\n直改是加货（不动任何人正在卖的额度），收口会把在途明细结清、把锁单打终态。"
     }
   }
 }

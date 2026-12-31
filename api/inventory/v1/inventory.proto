@@ -1388,14 +1388,19 @@ message DeductRequest {
   string order_no = 5;
 }
 
+// 扣减成功就是"这笔订单的货已经记账"，所以成功只给 200 + request_no 回显。
+//
+// 这里刻意**不返回**任何账目数字：
+//   - remaining 曾经返回过，但它是易变值：展示必然和真实值有偏差，做准入判定又会被
+//     并发打败（读到 1 件不等于扣得到 1 件）。要剩余请调 Get（唯一对外数量是 sq）。
+//   - path（桶/DB）是实现细节，调用方按它分支只会把内部结构焊死在契约里；
+//     它在明细与日志里，排查时照样看得到。
+//   - quantity 是请求里已经给过的。
+// 幂等重放同样是 200，回显同一个 request_no：成功的语义是"这个幂等键已经成立"。
 message DeductReply {
   string request_no = 1;
-  DeductionPath path = 2;
-  int64 quantity = 3;
-  // 扣减成功后的**全局**剩余可售（桶路径 = 桶余 + DB 可卖，DB 路径 = sq-lq）。
-  // 同一个 request-no 的重放返回与首次完全相同的值与同一套口径，
-  // 调用方可以拿它做展示，但不要拿它做下单准入判定（判断交给 Deduct 自己）。
-  int64 remaining = 4;
+  reserved 2, 3, 4;
+  reserved "path", "quantity", "remaining";
 }
 
 message ConfirmRequest {
@@ -1683,6 +1688,18 @@ message SetInventoryQuantityRequest {
   string reason = 5;
 }
 
+// SetQuantityMode 告诉你"这次编辑走的是哪条路"，因为它对线上流量的影响完全不同：
+// 直改是加货（不动任何人正在卖的额度），收口会把在途明细结清、把锁单打终态。
+enum SetQuantityMode {
+  SET_QUANTITY_MODE_UNSPECIFIED = 0;
+  // 直改 sq：商家补货（target_sq > 当前 sq 且版本未变）。不收预锁、不关闸、不 flush，
+  // 一条 UPDATE 完成，代价与普通写一样。
+  SET_QUANTITY_MODE_DIRECT = 1;
+  // 先收预锁再设值：改小 / 改成 0 / 有未终态锁单。关闸 → flush → 结清在途 → 摘额度
+  // → 锁单终态 → sq=target、lq=0。
+  SET_QUANTITY_MODE_SETTLE_THEN_SET = 2;
+}
+
 message SetInventoryQuantityReply {
   int64 inventory_id = 1;
   // 编辑后的剩余可售（= target_sq）
@@ -1692,6 +1709,7 @@ message SetInventoryQuantityReply {
   int32 released_lock_orders = 4;
   int64 settled_quantity = 5;
   int64 released_quantity = 6;
+  SetQuantityMode mode = 7;
 }
 
 message MergeInventoryRequest {
