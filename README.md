@@ -1,229 +1,258 @@
-# inventory-kratos —— kratos v3 + sqlc 版库存服务
+# inventory-service
 
-同一套业务语义（v1 的 `inventory-service`）按 kratos v3 的 canonical 布局 + sqlc 重写。
-目的不是"再写一遍"，而是把 v1 里混在一起的**边界**显式拆开：传输层 / 用例层 / 数据层 / 编排事务。
+面向**热点库存**的扣减服务：Redis 分桶承接并发，PostgreSQL 存事实明细，扣减同步、记账异步，
+并且任何时刻都能对账证明"没有超卖、没有扣了不记账"。
 
-> 19 个 RPC，18 个 HTTP 路由，45 个 Go 文件，全部 `go build` 通过，`test/http/smoke.sh` 45 项断言全绿。
+`Go 1.27` · `kratos v3（仅传输层）` · `sqlc` · `PostgreSQL 16` · `Redis 7` · `HTTP(protojson) + gRPC` · `Prometheus / Tempo / Loki`
 
-## 一、目录结构与分层
+---
+
+## 1. 这个服务解决什么问题
+
+秒杀、大促、团购这类场景里，库存扣减有三个绕不开的难点：
+
+| 难点 | 直白地说 | 本服务的做法 |
+| --- | --- | --- |
+| **热点行争抢** | 一个大促 SKU 的 `UPDATE inventory SET ...` 会被上万请求排队，行锁把 DB 打满 | 把一份库存切成 N 个桶放 Redis，请求按桶分散，Lua 脚本内原子扣减，DB 只做最终记账 |
+| **同步链路要快、记账不能丢** | 扣减必须毫秒级返回，但每笔都同步写库又太贵 | **同步扣减 + 异步合并落账**：`wq` 只增不减地记"已扣"，明细攒批写入 |
+| **出问题要能自证清白** | 高峰期说不清"到底扣了多少、有没有多扣" | 拆解 `sq / wq / oq / lq` 四个口径 + 收尾对账，随时可证明"库存 = 总可售 − 已扣" |
+
+一句话总结取向：**把"扣减"做成 Redis 里的一次原子操作，把"记账"推进异步批量，把"对不对"做成随时能查的不变量。**
+
+## 2. 架构
+
+![架构](docs/images/architecture.png)
+
+分层的意义是"每层只关心一件事"：
+
+- **传输层（kratos v3）**：只负责协议、中间件、超时、限流。HTTP 与 gRPC 共用同一份中间件实现（v3 里两个协议都是 `func(Handler) Handler`），所以不会出现"HTTP 有链路追踪、gRPC 没有"这种漂移。
+- **service 层**：参数校验（返回 `FieldError` → proto 错误码）、协议适配，不含业务规则。
+- **biz 层**：用例本身——`Deduct` / `Lock` / `Handoff` / `Recycle` / `Merge` / `Adjust`，以及跨存储的事务脚本。
+- **data 层**：repo 与存储细节（Redis 分桶脚本、sqlc 生成的 SQL），"一条语句一个方法"，不写业务判断。
+
+**为什么是 kratos 而不是自己拼 chi + grpc-go**：这个服务最终由内部系统调用，双协议是为了迁移期兼容；kratos 省掉的是"一份 proto 出两套协议 + 一套中间件"的胶水代码，不是性能。压测对照过：单请求 p50 与裸 grpc-go 版打平（6.72ms vs 6.73ms），代价约每请求 +45µs CPU。
+
+## 3. 核心设计
+
+### 3.1 分桶原子扣减
+
+一份 200 万的库存切成 10 个桶，每桶 20 万额度落在 Redis：
 
 ```
-api/inventory/v1/          proto + 三件生成物（pb / grpc / http）
-internal/conf/             conf.proto + 配置类型（kratos "配置即 proto"）
-internal/app/              **唯一装配入口**：conf → pool → redis → data → biz → service → server → App
-internal/server/           传输层装配：地址、超时、中间件链、registerOps、/docs
-internal/service/          薄 handler：参数校验 + 错误映射，不碰 SQL
-internal/biz/              领域模型 + 仓储接口 + **事务编排** + 后台循环
-internal/data/             sqlc 查询实现 + 手写批量 SQL + Redis 分桶
-internal/data/db/          sqlc 生成物（不要手改）
-internal/pkg/errs/         错误目录渲染（枚举 → HTTP 码 + 文案）
-internal/pkg/requestno/    幂等键中间件
-internal/pkg/middleware/   超时、限流、protojson 编解码
-sqlc/{schema,queries}      建表脚本 + 查询定义（唯一 SQL 真源）
-test/http/smoke.sh         HTTP 契约冒烟（curl，45 断言）
-docs/{openapi.json,swagger.html,errors.md,adr}
-scripts/gen_error_doc.py  从 errors.proto 生成错误文档并注入 openapi
+inventory:{id}:bucket:{i}      → lq（本桶剩余可扣）
+inventory:{id}:closed_buckets  → set（已关闭、不再接收新扣减的桶）
 ```
 
-职责边界（这是本次重写的核心，其它都是配菜）：
+扣减走一段 Lua：判断桶是否关闭 → 判断余额是否够 → 扣减 → 写明细队列，全部在脚本内完成，
+因此"读到的余额"与"扣掉的余额"之间没有任何窗口。DB 侧行锁竞争被彻底绕开。
+
+### 3.2 同步扣减 + 异步记账
+
+扣减成功只做两件事：Redis 减 `lq`、把明细推进队列，毫秒级返回。
+记账由后台 worker 攒批写 PostgreSQL（`batch_size` / `batch_window` 控制）。
+
+关键约束：**扣减只增加 `wq`（已扣总量），不动 `sq`（总可售）**。
+`sq` 是稳定基准、`wq` 单调递增，于是 `sq - wq` 恒等于"账面可售"，
+再与各桶 `lq` 之和互为校验——对账因此是一次减法，而不是一次全表扫描。
+
+### 3.3 锁单：把额度"预约"给一批请求
+
+`Lock` 把总库存的一部分划给某个锁单（`lock_order`）：`sq` 减、`lq` 加，之后这批请求只打桶。
+`Handoff` / `Recycle` 负责把锁单余量交回总池或回收。
+
+关键细节是**静默期（quiet_period）**：桶关闭后要等一段静默期才允许交接，
+否则"已经读到桶余额、还没写 Redis"的飞行请求会打在已交接的桶上，造成超卖。
+
+### 3.4 错误契约写在 proto 里
+
+错误码集中在 `api/inventory/v1/errors.proto` 的 enum，`protoc-gen-go-errors` 生成：
+
+`INSUFFICIENT_STOCK` · `BUCKET_CLOSED` · `DUPLICATE_CONFLICT` · `OUTCOME_UNKNOWN` · `LOCK_NOT_READY` · `LOCK_BUSY` · `REQUEST_NO_MISSING` · `REQUEST_NO_INVALID` · `RATE_LIMITED` · `STATE_CONFLICT` · `NOT_FOUND` · `INVALID_ARGUMENT` · `INTERNAL`
+
+于是三件事同时成立：调用方按 reason 分支处理、文档（`docs/errors.md` + openapi）自动同步、日志与指标共用同一个 reason 维度。
+
+### 3.5 观测：指标、链路、日志各司其职
+
+- **指标**（`/metrics`）：`inventory_server_handled_total{kind,operation,code,reason}`、`inventory_server_handling_seconds`（0.5ms 起 14 档到 4s）、`inventory_server_inflight_requests{kind}`、`inventory_build_info`，另含 Go 运行时与进程指标。
+- **链路**：OTLP 直推 Tempo，服务名与版本进 resource，采样率可配。
+- **日志**：**只记失败与慢请求**（5xx→ERROR、4xx→WARN、成功但 >50ms→WARN），成功请求一行不打。失败日志带请求参数（protojson 渲染、敏感键脱敏、2KB 上限）与白名单元数据，排查时不必再让调用方复现。
+
+## 4. 接口一览
+
+| gRPC | HTTP | 说明 |
+| --- | --- | --- |
+| `Deduct` | `POST /api/v1/inventory/deduct` | 扣减（主链路，需 `x-request-no` 幂等键） |
+| `Confirm` / `Rollback` | `POST /api/v1/inventory/confirm`、`/rollback` | 两阶段确认与回滚 |
+| `Get` | `GET /api/v1/inventory/{inventory_id}` | 单条查询 |
+| `BatchGetInventory` | `POST /api/v1/inventory/batch-get` | 批量查询 |
+| `AddInventory` / `BatchAddInventory` | `POST /api/v1/inventory`、`/inventory/batch` | 建库存 |
+| `Lock` | `POST /api/v1/inventory/lock` | 划拨额度给锁单 |
+| `CloseLockOrder` / `ReclaimLockOrder` / `HandoffLockOrder` | `POST /api/v1/inventory/lock/{lock_order_id}/close`、`/reclaim`、`/handoff` | 锁单生命周期 |
+| `RebuildBuckets` | `POST /api/v1/inventory/lock/{lock_order_id}/buckets/rebuild` | 重建桶 |
+| `ReconcileInventory` / `ReconcileLockOrder` | `POST /api/v1/inventory/{inventory_id}/reconcile`、`/inventory/lock/{lock_order_id}/reconcile` | 对账 |
+| `MergeInventory` / `RecycleInventory` | `POST /api/v1/inventory/{inventory_id}/merge`、`/recycle` | 合并、回收 |
+| `AdjustInventory` | `POST /api/v1/inventory/adjust` | 运营调整 |
+| `CreateAutoLockPlan` / `ListAutoLockPlans` | `POST /api/v1/inventory/plans`、`GET /api/v1/auto-lock-plans` | 自动锁库存计划 |
+
+服务起来后自带可点的 Swagger：`http://127.0.0.1:8000/docs/swagger.html`。
+
+## 5. 性能与容量（实测，非估算）
+
+测试环境：单机 8 vCPU 容器，服务、PostgreSQL、Redis **同机**，压测工具也在同机——
+这是最保守的口径，真实部署三者分开会更好。
+
+### 5.1 容量拐点
+
+![容量曲线](docs/images/concurrency-scaling.png)
+
+| 并发 | QPS | p50 | p99 | 失败率 |
+| --- | --- | --- | --- | --- |
+| 10 | 1394 | 6.85 ms | 9.63 ms | 0% |
+| 50 | 1415 | 34.22 ms | 57.73 ms | 0% |
+| 100 | 1276 | 75.96 ms | 154.40 ms | 0% |
+| 200 | 1274 | 150.67 ms | 309.44 ms | 0% |
+
+结论：**吞吐在 1.3k~1.4k QPS 封顶，延迟随之线性上升**——请求在排队的典型形状，
+与 Little 定律吻合（200 并发 ÷ 0.15s ≈ 1333）。要更高吞吐，瓶颈不在服务代码，
+而在同机 PG 提交与压测机争抢同一块盘。
+
+### 5.2 长跑（并发 100，30s）
+
+![观测总览](docs/images/dashboard-overview.png)
+
+- 完成 **38647 笔扣减，0 失败**，p50 75ms / p99 181ms
+- goroutine 17 → 320 后稳定（每并发一个 worker + 少量后台 loop），**没有持续增长**
+- RSS 稳定在 29~30MB，heap 在 10~20MB 随 GC 波动，**无单调爬升**
+- 服务端 RPS 与客户端完成数基本重合，差值即在途请求——不存在"客户端以为成功、服务端没算"
+- 收尾对账：`wq` 与成功扣减笔数**完全相等**
+
+> 图注：这两张图不是示意图，是压测时每 1s 抓一次服务端 `/metrics`，叠加压测工具 `--csv` 的逐秒序列，
+> 按 Grafana 配色渲染的。要看真看板：`make up` 后打开 `http://127.0.0.1:3000`
+> （看板 `inventory / inventory-service 总览`，含吞吐、分位、在途、goroutine、RSS、GC 共 9 个面板，
+> 指标→日志→链路可互跳）。
+
+### 5.3 复现
+
+```bash
+make up            # 容器：PG 15432 / Redis 16379 / 服务 8000+9000 / 诊断 6060
+make load CONCURRENCY=100 DURATION=30s        # 吞吐与分位
+make load-csv CONCURRENCY=100 DURATION=60s    # 带逐秒时序，便于画图
+make soak CONCURRENCY=100 SOAK_DURATION=30m   # 长稳：自动判定 goroutine/RSS 泄漏
+```
+
+⚠️ 压测务必用压测配置起服务（`make run-bench`，或容器自带的 `config.docker.yaml`，均已是 `rate_limit: 100000` / 超时 1s）。
+默认 `configs/config.yaml` 的 `rate_limit: 200` 与 30ms 超时是**保护阈值**，
+拿它压测只会得到 95% 的 `RATE_LIMITED`——那不是容量，是限流器在工作。
+
+## 6. 数据模型
+
+| 表 | 作用 |
+| --- | --- |
+| `inventory` | 库存主表：`sq`（总可售）、`wq`（已扣）、`oq`（已确认）、`version` |
+| `lock_order` | 锁单：划给某个业务批次的额度与状态 |
+| `inventory_bucket` | 桶元数据：每桶大小、状态（打开 / 关闭 / 已回收） |
+| `inventory_deduction` | 扣减单头（合并批次） |
+| `inventory_deduction_detail` | 扣减明细（按月分区：`_2026_12`、`_2027_01`、`_default`） |
+| `auto_lock_plan` | 自动锁库存计划 |
+| `inventory_adjust` | 运营调整流水 |
+
+不变量（任何时刻成立，对账接口就是在验证它们）：
+
+1. `sq - wq` = 账面可售，且 `wq` 只增不减
+2. `Σ 桶 lq` + 未划拨额度 = `sq - wq`
+3. 同一 `x-request-no` 只能成功一次（重复由 `DUPLICATE_CONFLICT` 兜底）
+
+## 7. 快速开始
+
+### 容器（含完整观测栈）
+
+```bash
+make up         # 等全部 healthy 才返回
+make test-http  # 48 项契约断言，打 127.0.0.1:8000
+make logs       # 只看失败与慢请求
+make down       # 停掉，保留数据卷
+```
+
+| 用途 | 地址 |
+| --- | --- |
+| HTTP / gRPC | 127.0.0.1:8000 / 127.0.0.1:9000 |
+| 诊断 | 127.0.0.1:6060（`/metrics` `/livez` `/debug/pprof/`） |
+| Grafana / Prometheus | 127.0.0.1:3000 / 127.0.0.1:9090 |
+| OTLP（Tempo） | 127.0.0.1:4317 |
+| PostgreSQL / Redis | 127.0.0.1:15432 / 16379（均只绑环回） |
+
+端口冲突不用改文件：`HTTP_PORT=18000 PG_PORT=25432 make up`。
+
+### 本机
+
+```bash
+make build && make run   # 读 configs/config.yaml（本机 PG/Redis）
+make test-http
+```
+
+`-conf` 必须指到**文件**：kratos 的 file source 遇到目录会把目录下所有配置合并，后加载者覆盖前者（这是踩过的坑）。
+启动日志的 `config loaded` 会打印实际路径、库地址、限流与超时口径，一眼确认"连的是谁"。
+
+## 8. 目录结构
+
+```
+api/inventory/v1/          proto（服务定义 + 错误码 enum）与生成物
+cmd/inventory-service/     服务入口
+cmd/loadtest/              压测工具：load / soak 两个 cobra 子命令
+internal/app/              唯一装配入口（显式装配，不用 Wire）
+internal/conf/             配置 proto 与生成物
+internal/server/           HTTP / gRPC server 与中间件装配
+internal/service/          service 层：校验 + 错误映射
+internal/biz/              用例、事务脚本、后台循环
+internal/data/             repo、sqlc 生成代码、Redis 分桶脚本
+internal/pkg/              requestno、reqsnap（日志参数快照）、middleware
+internal/observability/    tracer/meter provider、诊断端口（metrics/livez/pprof）
+deploy/observability/      Prometheus / Tempo / Loki / Promtail / Grafana 配置与看板
+sqlc/{schema,queries}      SQL 唯一真源
+test/http/smoke.sh         48 项契约冒烟
+docs/                      观测、压测、错误码、ADR、图片
+```
+
+职责边界（重写的核心，其它都是配菜）：
 
 | 层 | 有 | 绝不有 |
-|---|---|---|
+| --- | --- | --- |
 | service | 字段校验、proto ↔ 领域类型映射、错误码 | SQL、事务、Redis |
 | biz | 不变量判定、状态机、跨仓储的语句序列（事务边界） | pgx / redis 的 import |
 | data | 一条语句一个方法、分桶 Lua、错误收敛 | "先读再写再更新"的业务判断 |
 
-## 二、事务为什么在 biz，而不是 data
+## 9. 测试
 
-v1 的做法是 `usecase.Ports`（函数集）+ `store.Store`（大接口），事务脚本沉在 store 里，
-结果"业务规则"和"SQL 顺序"焊死，换存储就得重写规则。
-
-v2 明确切开：
-
-```go
-// internal/biz/repo.go
-type Transaction interface {
-    InTx(ctx context.Context, fn func(ctx context.Context) error) error
-}
-```
-
-- data 只提供**原子动作**：`LockInventoryForUpdate`、`SettleInventory`、`AdvanceWatermark`…每一条都是 sqlc 生成查询。
-- 事务边界由 biz 用 `tx.InTx(ctx, fn)` 划定，`fn` 里的每个 repo 调用都会自动从 ctx 取到同一个 `*db.Queries`（`internal/data/tx.go`）。
-- 在事务外调用写方法直接报错（`mustTx()`），杜绝"以为在事务里其实不在"。
-
-这条约束把"kratos 强制 `service→biz→data` 的风险点"变成了显式收益：
-**数据层不承载业务顺序，用例层不 import 具体数据库**，测试可以只替换 repo 接口。
-
-## 三、sqlc 的覆盖范围与唯一例外
-
-读路径 + 所有单语句写，全部由 sqlc 生成（`internal/data/db/*.sql.go`）。
-**唯一例外**：批量落账的 3 条多列 `unnest` 语句（`internal/data/batch.go` 手写）。
-
-原因很具体：sqlc 的 postgres 解析器不支持多参数 `unnest`，写 `unnest($1::bigint[], $2::bigint[])`
-会直接报 `function unnest(unknown, ...) does not exist`。与其把批量拆成 N 次往返（正是 v1 想避免的
-"批量化反而更慢"），不如保留 3 条手写语句，并在 `docs/adr/0002` 里写清边界。
-
-调整查询也踩了个坑：sqlc 对**复用同一参数**的语句会按首个匹配列命名参数
-（`sq = sq - $2 ... where sq - lq >= $2` 会把 `$2` 叫成 `Sq`），所以统一改成
-`sqlc.arg(quantity)` 显式命名，生成的结构体字段才稳定。
-
-## 四、跑起来
-
-前置：Go 1.27、PG、Redis（Redis 可缺省，服务会自动只走 DB 路径）。
-
-```bash
-# 1) 建表（sqlc 只解析不执行，迁移要自己跑）
-make migrate DSN='postgresql://postgres@/inventory_test?host=/tmp/invpg'
-
-# 2) 编译 + 起服务
-make build            # 等价：go build -tags http2legacy ./cmd/inventory-service
-make run
-
-# 3) 契约冒烟
-make test-http        # 45 项断言
-```
-
-### 容器方式（不装 Go / PG / Redis 也能直接跑）
-
-```bash
-make up            # = docker compose up -d --build --wait，最后打印三个入口
-# 或者：docker compose up --build          # 前台，能直接看日志
-```
-
-起来之后（宿主端口全部只绑 127.0.0.1）：
-
-| 入口 | 地址 | 说明 |
+| 层 | 命令 | 覆盖 |
 | --- | --- | --- |
-| HTTP | http://127.0.0.1:8000 | protojson；`/docs/swagger.html` 是自带文档 |
-| gRPC | 127.0.0.1:9000 | 与 HTTP 同一份 service、同一套中间件 |
-| 诊断 | http://127.0.0.1:6060 | `/metrics`、`/livez`、`/debug/pprof/` |
-| **Grafana** | http://127.0.0.1:3000 | 指标 + 日志 + 链路一个面上看；看板 `inventory / inventory-service 总览`（匿名 Admin，仅本地） |
-| Prometheus | http://127.0.0.1:9090 | 抓 `inventory:6060/metrics`，5s 一次 |
-| Tempo | 127.0.0.1:4317（OTLP）/ 3200（查询） | 服务配置里 `trace.endpoint=tempo:4317`、本地采样 1.0 |
-| Loki + Promtail | 127.0.0.1:3100 | Promtail 经 docker socket 抓本项目容器 stdout |
-| PG | 127.0.0.1:15432 | 用户/库都是 `inventory`，密码 `inventory`（避开宿主机 5432 冲突） |
-| Redis | 127.0.0.1:16379 | 无持久化，重启即空 |
+| 单元 | `make test` | 合批、桶脚本参数、错误映射、日志脱敏、压测工具解析与泄漏判定 |
+| 契约 | `make test-http` | 48 项 HTTP 断言：主链路、幂等、锁单生命周期、静默期、错误码、查询 |
+| 容量 | `make load` / `make soak` | 吞吐/分位、reason 分布、收尾对账、泄漏判定（退出码 2/3 可进 CI） |
 
-首次启动时 PG 会自动执行 `sqlc/schema/*.sql`（挂到 `docker-entrypoint-initdb.d`），**不需要再跑 `make migrate`**。
-（已在本机 PG 16.2 上以 `inventory` 用户逐文件验证过 5 个脚本可按序执行、产出 10 张表。）
+## 10. 设计取舍与已知边界
 
-端口被占用时不用改文件，用环境变量覆盖宿主侧即可：
+- **kratos v3 只当传输层**：不深入它的 DI 与分层约定，收益集中在"双协议一致 + 中间件复用"；性能不占优，别为性能选它。
+- **不用 Google Wire**：官方已归档，社区 fork 不押注；改用显式装配函数，依赖关系在编译期就看得见。
+- **不用 protovalidate**：校验规则写在 usecase，返回结构化 `FieldError`，错误文案跟着业务走。
+- **不引入 grpc-gateway**：kratos 自带 protojson HTTP 编解码，少一层转换。
+- **单机验证口径**：服务、PG、Redis、压测工具同机，容量数字偏保守；未做多机、跨 AZ 验证。
+- **观测栈边界**：未含 cAdvisor / node_exporter，宿主与容器资源指标不在看板内；Promtail 可由 Grafana Alloy 接替。
+- **`sq` 不动是刻意的**：扣减只写 `wq`，`sq` 保持稳定基准，让对账退化成一次减法。
 
-```bash
-HTTP_PORT=18000 DIAG_PORT=16060 PG_PORT=25432 make up
-```
+## 11. Roadmap
 
-需要 Docker Compose v2.17+（`up --wait` 与顶层 `name:` 是 v2.17/v2.3 引入的）。
+- [ ] 桶的自动扩容与热点迁移（按 `BUCKET_CLOSED` 频率触发）
+- [ ] 明细分区的自动滚动（当前手工建月表）
+- [ ] 压测工具支持混合读写配比与 `--max-p99` 门槛，直接卡 CI
+- [ ] 观测补齐容器/宿主资源层（cAdvisor + node_exporter）
 
-### 容器起不来怎么查（两个必看的位置）
+## 12. 版本
 
-1. **启动日志里的 `config loaded` 这一行**。它直接告诉你容器读的是哪份配置、连的哪个库：
+- `v0.0.1` — 首个可运行版本：分桶扣减、锁单生命周期、合并落账、双协议、观测栈、压测套件。
 
-   ```bash
-   make logs | grep "config loaded"
-   # {"msg":"config loaded","path":"/app/configs/config.docker.yaml",
-   #  "db":"postgresql://inventory@postgres:5432/inventory","redis":"redis:6379","rate_limit":100000,...}
-   ```
+## 文档
 
-   如果 `path` 不是 `config.docker.yaml`，或 `db` 里出现 `/tmp/invpg`、`127.0.0.1:5432` 这类宿主地址，
-   说明配置指错了文件——容器里连宿主 unix socket 必然 `no such file or directory` 然后 panic 重启。
-
-2. **`-conf` 永远指到文件，别指目录**。kratos 的 file source 遇到目录会把目录下所有文件合并
-   （`config.bench.yaml` → `config.docker.yaml` → `config.yaml`），后加载者覆盖前者。
-   现在两处都做了防御：镜像里只放 `config.docker.yaml`；`-conf <目录>`（且目录里不止一个文件）启动即报错并列出文件名。
-
-需要 Docker Compose v2.17+（`up --wait` 与顶层 `name:` 是 v2.17/v2.3 引入的）。
-
-```bash
-make test-http     # 45 项契约断言，打的就是 127.0.0.1:8000
-make logs          # 跟服务日志（只看失败与慢请求，成功请求不打）
-make down          # 停掉，保留数据卷
-make reset         # 连数据卷删掉，重建干净库（改了 schema 后用这个）
-```
-
-并发压测见 `cmd/loadtest`：`make load CONCURRENCY=200 DURATION=30s`（吞吐/分位）、
-`make soak CONCURRENCY=100 DURATION=30m`（长稳/泄漏），参数与读数说明在 `docs/loadtest.md`。
-
-**压测要用压测配置起服务**：`make run-bench`（= `-conf configs/config.bench.yaml`，限流 100000、超时 1s）。
-默认 `configs/config.yaml` 的 `rate_limit: 200` 与 `timeout: 0.03s` 是保护阈值，拿它压测
-只会得到 95% 的 `RATE_LIMITED`——那不是容量，是限流器在工作。`-conf` 必须指到文件，指目录会把
-同目录的多个配置合并，后加载的把前一个盖掉。
-
-失败/慢请求日志会带**请求参数与白名单元数据**（自动脱敏、2KB 上限、配置可关），
-字段说明见 `docs/observability.md` 第 10 节。
-
-观测栈（Prometheus / Grafana / Tempo / Loki / Promtail）的选型理由、数据流、联动用法、
-PromQL/LogQL/TraceQL 示例与边界，见 `docs/observability.md` 第 9 节。
-
-容器内跑的是 `configs/config.docker.yaml`（`data.database.source` 指向服务名 `postgres`，
-诊断端口监听 `0.0.0.0:6060` 再由 compose 只 publish 到宿主环回）。
-
-**`-tags http2legacy` 不能省**：Go 1.27 下 `golang.org/x/net` 的 http2 实现被
-`//go:build !(go1.27 && !http2legacy)` 排除，不带 tag 时 `http2.TrailerPrefix` 未定义，
-grpc 直接编译失败。Makefile、Dockerfile、CI 三处都已固定。
-
-## 五、接口一览（19 RPC / 18 路由）
-
-| 域 | RPC | HTTP |
-|---|---|---|
-| 扣减闭环 | Deduct / Confirm / Rollback | POST /api/v1/inventory/{deduct,confirm,rollback} |
-| 预锁 | Lock | POST /api/v1/inventory/lock |
-| 查询 | Get / BatchGetInventory | GET /api/v1/inventory/{id}、POST /batch-get |
-| 关桶 | CloseLockOrder / ReclaimLockOrder / HandoffLockOrder | POST /lock/{id}/{close,reclaim,handoff} |
-| 分桶运维 | RebuildBuckets | POST /lock/{id}/buckets/rebuild |
-| 对账 | ReconcileLockOrder / ReconcileInventory | POST /lock/{id}/reconcile、/{id}/reconcile |
-| 排期 | CreateAutoLockPlan / ListAutoLockPlans | POST /plans、GET /auto-lock-plans |
-| 库存维护 | AddInventory / BatchAddInventory / AdjustInventory | POST /inventory、/batch、/adjust |
-| 运营 | MergeInventory / RecycleInventory | POST /{id}/merge、/{id}/recycle |
-
-错误码统一在 `api/inventory/v1/errors.proto` 定义（13 个码），
-文档见 `/docs/errors.md`，openapi 里也能看到每个操作可能返回哪些码：
-412 库存不足 / 409 桶已关 / 400 幂等键重复 / 409 状态冲突 / 409 锁忙 / 409 未就绪 /
-503 结果未知 / 400 参数非法（带字段名）/ 404 不存在 / 429 限流。
-
-## 六、与 v1 的关键差异
-
-| 维度 | v1 | v2（本工程） |
-|---|---|---|
-| 分层 | usecase.Ports 函数集 + store 大接口 | biz 领域接口（6 个）+ data 实现 |
-| 事务 | 沉在 store 方法里 | `Transaction.InTx` 由 biz 编排 |
-| SQL | 手写 SQL 常量 | sqlc 生成，3 条批量语句例外 |
-| 参数校验 | 手写 validate.go | 保留手写，但改为 kratos 中间件挂载点（ADR-0004 待办：protovalidate） |
-| 配置 | 一堆环境变量 + 手写解析 | `conf.proto` + `config.yaml` + env 源 |
-| 装配 | 手写 main 拼装 | 显式装配函数 `internal/app`（无代码生成、无 DI 容器） |
-| 中间件 | 自建 platform 包 | kratos 原生 middleware + `srv.Use` 作用域挂载 |
-
-## 七、已知坑（踩过，别重复踩）
-
-1. **Duration 只能写秒**：protojson 不认 `3ms`，必须 `0.003s`。写错启动即 panic。
-2. **`srv.Use` 对同 selector 是覆盖**：同一 operation 的多个中间件必须一次传入，分两次调用会静默丢前一批，表现为"幂等键校验莫名失效"。
-3. **不再使用 wire**：google/wire 已于 2025-08 归档，且在 Go 1.27 下 `go/types.StdSizes` nil panic。装配改为 `internal/app` 手写，见 ADR-0003。
-4. **env 配置源是平铺 key**：`INVENTORY_DATA_DATABASE_SOURCE` 覆盖不进嵌套字段，容器里换 `config.docker.yaml`。
-5. **桶接口判空必须用 nil 接口**：`bucket.NewStore` 在 rdb 为 nil 时返回 nil 接口，否则 typed-nil 装进接口后 `!= nil` 成立，请求打到 nil 指针 panic。
-
-更多设计取舍见 `docs/adr/`：
-- `0001` 分层与事务归属
-- `0002` sqlc 边界与手写批量 SQL
-- `0003` 装配方式与工具链（为什么从 wire 改为显式装配，含 http2legacy）
-- `0004` 错误码归属：全部定义在 errors.proto，文档由脚本生成
-
-## 八、可观测性（日志 / 指标 / 链路）
-
-三件事统一在 `internal/observability` 初始化一次，通过 `internal/pkg/middleware` 的三个 kratos 中间件
-（`Tracing` / `Metrics` / `AccessLog`）注入 **HTTP 与 gRPC 同一段链**：
-
-```
-recovery → tracing → metrics → accesslog → requestno → timeout → handler
-```
-
-- 指标：`inventory_server_handled_total{kind,operation,code,reason}`、`handling_seconds{kind,operation}`、
-  `inflight_requests{kind}`、`build_info{version}`，独立 registry，从诊断端口 `127.0.0.1:6061/metrics` 暴露。
-  **label 只有这四个有界维度**，sku/tenant/order_no 一律不进指标。
-- 链路：SDK + OTLP/gRPC，`ParentBased(TraceIDRatioBased(ratio))`，span 名用 kratos 的 operation，
-  只有 5xx 标 Error（4xx 是业务分支）；`trace.endpoint` 为空则不导出，但 trace_id 仍进日志。
-- 日志：只记失败与慢请求。5xx→ERROR、4xx→WARN、成功且 >50ms→WARN `slow request`，
-  每条带 `trace_id`（和链路同一个 ID）与 `request_no`。
-- 诊断端口 `observability.DiagServer` 实现 kratos 的 `transport.Server`，直接进 `kratos.Server(hs, gs, diag)`，
-  生命周期复用 `kratos.App`；提供 `/metrics`、`/livez`、`/debug/pprof/*`，只绑内网。
-
-完整口径、验证命令与未做项见 `docs/observability.md`。
+- [观测与排障](docs/observability.md)：选型、数据流、PromQL / LogQL / TraceQL 示例、失败日志字段
+- [压测手册](docs/loadtest.md)：口径、配置对照、读报告、容器排障
+- [错误码目录](docs/errors.md)
+- [ADR](docs/adr/)
