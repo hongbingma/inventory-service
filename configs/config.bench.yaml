@@ -65,7 +65,7 @@ app:
 # 可观测性：诊断端口 + 日志级别 + 链路导出。
 # 诊断端口只给本机/内网（/metrics、/livez、/debug/pprof），永远不要映射到公网。
 observability:
-  metrics_addr: "127.0.0.1:6061"
+  metrics_addr: "127.0.0.1:6060"
   log_level: "info"
   trace:
     # 空 = 不导出，只在本进程内生成 trace_id 供日志关联；填 collector 地址则 OTLP/gRPC 推送。

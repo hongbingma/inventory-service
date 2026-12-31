@@ -6,7 +6,7 @@
 
 ```yaml
 observability:
-  metrics_addr: "127.0.0.1:6061"   # 诊断端口：/metrics /livez /debug/pprof，只给内网
+  metrics_addr: "127.0.0.1:6060"   # 诊断端口：/metrics /livez /debug/pprof，只给内网
   log_level: "info"                # debug/info/warn/error，空 = info（启动时定，不热改）
   trace:
     endpoint: ""                   # OTLP/gRPC collector 的 host:port；空 = 不导出
@@ -14,7 +14,9 @@ observability:
     service_name: "inventory-service"
 ```
 
-都能被 `INVENTORY_` 前缀环境变量覆盖（kratos 的 env source），例如 `INVENTORY_OBSERVABILITY_METRICS_ADDR=0.0.0.0:6061`。
+都能被 `INVENTORY_` 前缀环境变量覆盖（kratos 的 env source），例如 `INVENTORY_OBSERVABILITY_METRICS_ADDR=0.0.0.0:6060`。
+
+诊断端口全工程只有一个值 **6060**，本地与容器一致：本地 `127.0.0.1:6060`（只给本机），容器 `0.0.0.0:6060`（容器内要能被 Prometheus 按服务名刮到），再由 compose 映射到宿主 `127.0.0.1:6060`。之前本地写 6061、容器写 6060，结果文档、压测默认值、`curl` 示例分成两套，容易被 6061 连不上误导——现在只有一套。
 
 ## 2. 指标
 
@@ -118,7 +120,7 @@ recovery → tracing → metrics → accesslog → requestno → timeout → han
 
 ```bash
 # 1) 指标出来了、label 是四维
-curl -s 127.0.0.1:6061/metrics | grep inventory_server_handled_total | head
+curl -s 127.0.0.1:6060/metrics | grep inventory_server_handled_total | head
 # inventory_server_handled_total{code="0",kind="http",operation="/inventory.v1.Inventory/Deduct",reason="OK"} 2
 
 # 2) 失败请求留下一条 WARN，带 trace_id 与 request_no
@@ -128,7 +130,7 @@ grep 'request rejected' <服务日志>
 # 3) 接 collector 后看链路
 #    configs: observability.trace.endpoint = "127.0.0.1:4317"，重启，然后在 Jaeger/Tempo 里按 service.name 查
 # 4) profile
-curl -s -o cpu.prof "127.0.0.1:6061/debug/pprof/profile?seconds=5"
+curl -s -o cpu.prof "127.0.0.1:6060/debug/pprof/profile?seconds=5"
 ```
 
 单测（不需要真 PG/collector，用内存 exporter 与假 transporter）：

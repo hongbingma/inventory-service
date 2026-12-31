@@ -66,12 +66,13 @@ bin/loadtest soak --concurrency 100 --duration 30m --interval 30s --fail-on-leak
 | `--concurrency` | 100 | 并发量 |
 | `--duration` | 30m | 长稳时长（**至少 5×`--interval`**，否则采不到趋势） |
 | `--interval` | 30s | 采样与打印间隔 |
-| `--metrics` | `http://127.0.0.1:6061/metrics` | 服务端诊断端口；空 = 不采服务端指标 |
+| `--metrics` | `http://127.0.0.1:6060/metrics` | 服务端诊断端口；空 = 不采服务端指标 |
 | `--fail-on-leak` | false | 判定疑似泄漏时以退出码 3 结束 |
 | `--max-error-rate` | 0.01 | 错误率阈值，超过退出码 2 |
 
-> `--metrics` 默认端口是本地配置的 `6061`；容器里是 `6060`（`configs/config.docker.yaml` 的
-> `observability.metrics_addr`）。采不到不影响压测，只会打印一次警告，表里显示 `-`。
+> 诊断端口全工程只有 **6060** 一个值：本地 `configs/config.yaml` 绑 `127.0.0.1:6060`，
+> 容器 `configs/config.docker.yaml` 绑 `0.0.0.0:6060` 再由 compose 映射到宿主 `127.0.0.1:6060`。
+> 采不到不影响压测，只会打印一次警告，表里显示 `-`。
 
 输出（每 `--interval` 一行）：
 

@@ -187,7 +187,7 @@ func applyDefaults(bc *conf.Bootstrap) {
 	}
 	// 诊断端口只给本机/内网：默认绑 127.0.0.1，容器里由部署覆盖成 0.0.0.0 并靠网络策略隔离。
 	if bc.Observability.MetricsAddr == "" {
-		bc.Observability.MetricsAddr = "127.0.0.1:6061"
+		bc.Observability.MetricsAddr = "127.0.0.1:6060"
 	}
 	if bc.Observability.LogLevel == "" {
 		bc.Observability.LogLevel = "info"

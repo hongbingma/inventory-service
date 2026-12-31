@@ -42,7 +42,7 @@ func newSoakCmd(cf *commonFlags) *cobra.Command {
 			"这类问题在 30 秒的 load 里根本看不出来，只有长稳压测才暴露。",
 		Example: "  loadtest soak --concurrency 100 --duration 30m\n" +
 			"  loadtest soak --concurrency 50 --duration 2h --interval 60s --fail-on-leak\n" +
-			"  loadtest soak --proto http --metrics http://127.0.0.1:6061/metrics --duration 10m",
+			"  loadtest soak --proto http --metrics http://127.0.0.1:6060/metrics --duration 10m",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if concurrency <= 0 {
 				return withCode(1, "--concurrency 必须 > 0")
@@ -61,7 +61,7 @@ func newSoakCmd(cf *commonFlags) *cobra.Command {
 	cmd.Flags().Float64Var(&qps, "qps", 0, "全局限速（0 = 不限）")
 	cmd.Flags().DurationVar(&warmup, "warmup", 10*time.Second, "预热时长，不计入统计")
 	cmd.Flags().DurationVar(&interval, "interval", 30*time.Second, "采样与打印间隔")
-	cmd.Flags().StringVar(&metricsURL, "metrics", "http://127.0.0.1:6061/metrics", "服务端 /metrics 地址；空 = 不采服务端指标")
+	cmd.Flags().StringVar(&metricsURL, "metrics", "http://127.0.0.1:6060/metrics", "服务端 /metrics 地址；空 = 不采服务端指标")
 	cmd.Flags().BoolVar(&failOnLeak, "fail-on-leak", false, "判定疑似泄漏时以退出码 3 结束（放进 CI 用）")
 	cmd.Flags().Float64Var(&maxErrRate, "max-error-rate", 0.01, "错误率阈值，超过以退出码 2 结束")
 	return cmd
