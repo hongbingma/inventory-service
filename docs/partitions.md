@@ -165,7 +165,7 @@ default 占位（需要人工搬数据），都不该让进程退出。
 | 重复启动 | `created: 0`，幂等 |
 | **压测中重建分区**（50 并发，先手工 detach+drop `_2027_08`，让 janitor 在 1400 QPS 下重建成） | DDL 45ms 完成，35376 请求 **0 失败**，p50 34ms / p99 57ms，与无 DDL 基线一致 |
 | 集成测试 | 9 项：边界解析、接续、幂等、default 告警、DETACH、单实例互斥、边界路由无空洞 |
-| HTTP 契约冒烟 | 48 passed / 0 failed |
+| HTTP 契约冒烟 | 52 passed / 0 failed |
 
 ## 9. 测试怎么跑
 

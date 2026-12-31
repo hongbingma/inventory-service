@@ -1,4 +1,6 @@
-# 错误码归属：都在 proto 里
+# ADR-0004 错误码即契约
+
+状态：已采纳（2026-12 修订：错误码进 proto、metadata 承载机器可读字段、`BUCKET_CLOSED` 改 503）
 
 ## 背景
 
@@ -20,13 +22,20 @@
 5. **文档由脚本生成**：`scripts/gen_error_doc.py` 读注解产出 `docs/errors.md`，
    并把 `ErrorReason` schema（含枚举说明）与每个操作的"可能错误码"段落注入
    `docs/openapi.json`。`make errors` 重新生成，`make errors-check` 校验漂移。
+6. **机器要读的字段放 metadata**：`field`（出错字段名）与 `retry_after`（建议退避秒数）
+   走 kratos 的 `Error.Metadata`，HTTP 下是响应体的 `metadata`，gRPC 下是
+   `google.rpc.ErrorInfo.metadata` —— 两个协议同一份内容。
+   message 只写给人看，随时可改；任何"调用方据此做决定"的信息都不许写进 message。
+7. **可重试的错误用 503/409 表达语义，不用 409 表达"稍后重试"**：`BUCKET_CLOSED` 从 409 改为 503，
+   因为它正确的动作是"拿同一个 `x-request-no` 稍后重试"，而 409 读作"当前资源状态不允许该操作"。
 
 ## 为什么不用 `protoc-gen-go-errors`
 
 实测过：kratos 的官方错误生成器（v2 世代稳定、v3 只有 `@main` pseudo-version）
 会为每个码生成 `ErrorXxx()` / `IsXxx()` 一对函数，但它有两个代价：
 
-- `reason` 直接取枚举名原样，我们的枚举带 `ERROR_REASON_` 前缀（buf lint 要求），
+- `reason` 直接取枚举名原样，而我们的枚举值统一带 `ERROR_REASON_` 前缀
+  （proto 枚举命名规范里"值名以枚举名开头"这条；本工程没引入 buf，规范靠人工与 review 守住），
   对外契约会变成 `ERROR_REASON_INSUFFICIENT_STOCK`，破坏调用方已有的分支；
 - 它只产代码，不产文档、不注入 openapi —— 而"文档上能直接看到码"是这次的核心诉求。
 
@@ -38,10 +47,10 @@ kratos 的 openapi 生成器只描述 message/enum，不描述"接口 → 错误
 protobuf 标准注解里也没有这个概念。这一段只能靠 `errors.proto` 注释里的
 "可能出现在"列 + `inventory.proto` 的 `google.api.http` 注解做 join。
 
-## 对外契约的三条纪律
+## 对外契约的三条纪律（详见 [docs/errors.md](../errors.md)）
 
-1. 按 `reason` 分支，不看 `message`（后者是给人读的，会改）；
-2. `412` 与 `429` 语义完全不同：前者重试无意义，后者退避后可用同一键重试；
+1. 按 `reason` 分支，不看 `message`（后者是给人读的，会改）；需要数值就读 `metadata`；
+2. `412` 与 `429` 语义完全不同：前者重试无意义，后者按 `retry_after` 退避后可用同一键重试；
 3. `503 OUTCOME_UNKNOWN` 必须用同一 `x-request-no` 重试，换键会造成重复扣减。
 
 ## 代价

@@ -4,7 +4,9 @@
 
 ## 决定
 
-- 依赖装配手写，唯一入口是 `internal/app.New(conf.Server, conf.Data, conf.App, *slog.Logger)`。
+- 依赖装配手写，唯一入口是
+  `internal/app.New(*conf.Server, *conf.Data, *conf.App, *conf.Observability, *slog.Logger, *observability.Provider, version string)` ——
+  配置、日志、可观测性、版本号全部显式传入，没有隐式全局，也没有"从容器里要"这一步。
 - 工程内不引入任何 DI 容器或代码生成器（wire / fx / dig / do 都不用）。
 - 构建/测试固定带 `-tags http2legacy`。
 - 配置用 `conf.proto` + `configs/config.yaml`，容器另给 `config.docker.yaml`。

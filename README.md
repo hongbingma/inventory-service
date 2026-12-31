@@ -179,7 +179,7 @@ make soak CONCURRENCY=100 SOAK_DURATION=30m   # 长稳：自动判定 goroutine/
 
 ```bash
 make up         # 等全部 healthy 才返回
-make test-http  # 48 项契约断言，打 127.0.0.1:8000
+make test-http  # 52 项契约断言，打 127.0.0.1:8000
 make logs       # 只看失败与慢请求
 make down       # 停掉，保留数据卷
 ```
@@ -220,8 +220,9 @@ internal/pkg/              requestno、reqsnap（日志参数快照）、middlew
 internal/observability/    tracer/meter provider、诊断端口（metrics/livez/pprof）
 deploy/observability/      Prometheus / Tempo / Loki / Promtail / Grafana 配置与看板
 sqlc/{schema,queries}      SQL 唯一真源
-test/http/smoke.sh         48 项契约冒烟
-docs/                      观测、压测、错误码、ADR、图片
+test/http/smoke.sh         52 项契约冒烟
+docs/                      文档地图、观测、压测、分区、错误码、ADR、图片
+scripts/                   生成/校验脚本（gen_error_doc.py、check_openapi.py）与脚本约定
 ```
 
 职责边界（重写的核心，其它都是配菜）：
@@ -239,7 +240,7 @@ docs/                      观测、压测、错误码、ADR、图片
 | 单元 | `make test` | 合批、桶脚本参数、错误映射、日志脱敏、压测工具解析与泄漏判定、分区边界解析与滚动计划 |
 | 集成 | `make test-integration` | 分区 janitor 连真库：边界接续、幂等、default 告警、DETACH、单实例互斥、无空洞路由；事务 savepoint：坏的一条只回滚自己 |
 | 静态 | `make check` | 文档与 proto 一致性（错误码目录 + openapi 路由/字段）、gofmt、`go vet` |
-| 契约 | `make test-http` | 48 项 HTTP 断言：主链路、幂等、锁单生命周期、静默期、错误码、查询 |
+| 契约 | `make test-http` | 52 项 HTTP 断言：主链路、幂等、锁单生命周期、静默期、错误码、查询 |
 | 容量 | `make load` / `make soak` | 吞吐/分位、reason 分布、收尾对账、泄漏判定（退出码 2/3 可进 CI） |
 
 ## 10. 设计取舍与已知边界
@@ -271,8 +272,11 @@ docs/                      观测、压测、错误码、ADR、图片
 
 ## 文档
 
+**先看 [文档地图](docs/README.md)**：它按"权威等级"排了契约（proto）→ 生成物（openapi / errors.md）→ 手写说明（观测 / 分区 / 压测 / ADR）→ 代码注释，并给出"我要做 X 该读哪篇"的索引。
+
 - [观测与排障](docs/observability.md)：选型、数据流、PromQL / LogQL / TraceQL 示例、失败日志字段
 - [分区运维](docs/partitions.md)：为什么声明式、时区陷阱、归档流程、default 告警处置
 - [压测手册](docs/loadtest.md)：口径、配置对照、读报告、容器排障
-- [错误码目录](docs/errors.md)
-- [ADR](docs/adr/)
+- [错误码目录](docs/errors.md)：reason / HTTP 码 / metadata 约定（生成物）
+- [ADR](docs/adr/)：分层与事务、sqlc 边界、装配与工具链、错误码即契约
+- [脚本说明](scripts/README.md)：两个生成/校验脚本的职责与"别手改生成物"的纪律
