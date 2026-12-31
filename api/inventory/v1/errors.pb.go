@@ -43,6 +43,8 @@ const (
 	// 可售库存不足 | 直接失败，不要重试 | Deduct, Lock
 	ErrorReason_ERROR_REASON_INSUFFICIENT_STOCK ErrorReason = 1001
 	// 分桶已关闭（锁单进入结算） | 用同一 x-request-no 重试，由服务端改走 DB 路径 | Deduct
+	// 503 而不是 409：409 读作"当前资源状态不允许这个操作"，而这里的正确动作是"稍后拿同一个键重试"，
+	// 属于暂时不可用（服务端正在重建桶）；metadata.retry_after 给出建议退避秒数。
 	ErrorReason_ERROR_REASON_BUCKET_CLOSED ErrorReason = 1002
 	// 幂等键重复但请求体不一致 | 换新的 x-request-no，或复用原请求参数 | Deduct, Confirm, Rollback, Lock, AddInventory, BatchAddInventory, AdjustInventory
 	ErrorReason_ERROR_REASON_DUPLICATE_CONFLICT ErrorReason = 1003
@@ -52,9 +54,9 @@ const (
 	ErrorReason_ERROR_REASON_NOT_FOUND ErrorReason = 1005
 	// 单据状态不允许该操作（如已确认的单不能回滚） | 读当前状态后再决定 | Confirm, Rollback, CloseLockOrder, ReclaimLockOrder, HandoffLockOrder
 	ErrorReason_ERROR_REASON_STATE_CONFLICT ErrorReason = 1006
-	// 请求参数不合法（message 里带字段名） | 修正参数后重试 | *
+	// 请求参数不合法（metadata.field 给出字段名） | 修正参数后重试 | *
 	ErrorReason_ERROR_REASON_INVALID_ARGUMENT ErrorReason = 1007
-	// 静默期未过，锁单还不到可回收时刻 | 稍后重试（退避 1s 起） | ReclaimLockOrder, HandoffLockOrder
+	// 静默期未过，锁单还不到可回收时刻 | 按 metadata.retry_after 秒退避后重试 | ReclaimLockOrder, HandoffLockOrder
 	ErrorReason_ERROR_REASON_LOCK_NOT_READY ErrorReason = 1008
 	// 库存行正忙（锁等待超时或死锁被回滚） | 用同一 x-request-no 重试 | Deduct, Lock, AdjustInventory, MergeInventory, RecycleInventory
 	ErrorReason_ERROR_REASON_LOCK_BUSY ErrorReason = 1009
@@ -62,7 +64,7 @@ const (
 	ErrorReason_ERROR_REASON_REQUEST_NO_MISSING ErrorReason = 1010
 	// 幂等键格式非法（仅字母数字与 -_，长度 8..64） | 修正请求头 | 写接口
 	ErrorReason_ERROR_REASON_REQUEST_NO_INVALID ErrorReason = 1011
-	// 触发限流 | 退避后用同一 x-request-no 重试 | *
+	// 触发限流 | 按 metadata.retry_after 秒退避后用同一 x-request-no 重试 | *
 	ErrorReason_ERROR_REASON_RATE_LIMITED ErrorReason = 1012
 	// 内部错误（不可归因） | 上报，附 trace id | *
 	ErrorReason_ERROR_REASON_INTERNAL ErrorReason = 1013
@@ -139,7 +141,7 @@ const file_inventory_v1_errors_proto_rawDesc = "" +
 	"\vErrorReason\x12\x1c\n" +
 	"\x18ERROR_REASON_UNSPECIFIED\x10\x00\x12*\n" +
 	"\x1fERROR_REASON_INSUFFICIENT_STOCK\x10\xe9\a\x1a\x04\xa8E\x9c\x03\x12%\n" +
-	"\x1aERROR_REASON_BUCKET_CLOSED\x10\xea\a\x1a\x04\xa8E\x99\x03\x12*\n" +
+	"\x1aERROR_REASON_BUCKET_CLOSED\x10\xea\a\x1a\x04\xa8E\xf7\x03\x12*\n" +
 	"\x1fERROR_REASON_DUPLICATE_CONFLICT\x10\xeb\a\x1a\x04\xa8E\x90\x03\x12'\n" +
 	"\x1cERROR_REASON_OUTCOME_UNKNOWN\x10\xec\a\x1a\x04\xa8E\xf7\x03\x12!\n" +
 	"\x16ERROR_REASON_NOT_FOUND\x10\xed\a\x1a\x04\xa8E\x94\x03\x12&\n" +

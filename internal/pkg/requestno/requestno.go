@@ -20,9 +20,13 @@ const HeaderRequestNo = "x-request-no"
 const maxRequestNoLen = 64
 
 // ErrRequestNoMissing 属于传输层错误（请求本身不合法），不属于业务错误。
-var ErrRequestNoMissing = errs.New(v1.ErrorReason_ERROR_REASON_REQUEST_NO_MISSING)
+// 幂等键相关的错误也带 field：客户端拿到 400 就知道是自己漏了哪个 header，
+// 不用去正则里猜 message。
+var ErrRequestNoMissing = errs.NewMeta(v1.ErrorReason_ERROR_REASON_REQUEST_NO_MISSING,
+	map[string]string{errs.MetaField: HeaderRequestNo})
 
-var ErrRequestNoInvalid = errs.New(v1.ErrorReason_ERROR_REASON_REQUEST_NO_INVALID)
+var ErrRequestNoInvalid = errs.NewMeta(v1.ErrorReason_ERROR_REASON_REQUEST_NO_INVALID,
+	map[string]string{errs.MetaField: HeaderRequestNo})
 
 type requestNoKey struct{}
 

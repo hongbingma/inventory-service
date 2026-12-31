@@ -69,6 +69,19 @@ func loadCodes() {
 	}
 }
 
+// 错误 metadata 的键名。它是契约的一部分（调用方按 key 取值），
+// 所以字面量只在这里写一次，service / middleware 都引用它。
+//
+// 为什么要有 metadata：message 是"给人看的"，会改；机器不该去 parse 一句话。
+// 字段名、退避秒数这类"调用方要据此做决定"的东西必须是独立字段。
+const (
+	// MetaField：INVALID_ARGUMENT 里出问题的字段名（点号表示嵌套，如 items[2].sq）。
+	MetaField = "field"
+	// MetaRetryAfter：建议退避的秒数（整数、字符串形式）。出现在 LOCK_NOT_READY /
+	// RATE_LIMITED / BUCKET_CLOSED 上——这三个都是"稍后重试能成功"，不给数字调用方只能瞎猜。
+	MetaRetryAfter = "retry_after"
+)
+
 // Reason 返回对外的稳定 reason 串（去掉 proto 前缀）。
 func Reason(r v1.ErrorReason) string {
 	s := r.String()
@@ -102,6 +115,36 @@ func New(r v1.ErrorReason, overrideMessage ...string) error {
 		msg = overrideMessage[0]
 	}
 	return kerrors.New(int(code), Reason(r), msg)
+}
+
+// NewMeta 渲染一个带 metadata 的目录错误。
+//
+// kratos 的 Error.Metadata 会同时出现在：HTTP 响应体的 metadata 字段、
+// gRPC 的 google.rpc.ErrorInfo 详情里。所以调用方两个协议下取法一致。
+func NewMeta(r v1.ErrorReason, meta map[string]string, overrideMessage ...string) error {
+	e, ok := New(r, overrideMessage...).(*kerrors.Error)
+	if !ok || len(meta) == 0 {
+		return e
+	}
+	return e.WithMetadata(meta)
+}
+
+// WithMeta 给已构造好的错误补 metadata（已经是 kratos error 就合并，不是就包一层）。
+func WithMeta(err error, meta map[string]string) error {
+	if err == nil || len(meta) == 0 {
+		return err
+	}
+	if e, ok := err.(*kerrors.Error); ok {
+		merged := make(map[string]string, len(e.Metadata)+len(meta))
+		for k, v := range e.Metadata {
+			merged[k] = v
+		}
+		for k, v := range meta {
+			merged[k] = v
+		}
+		return e.WithMetadata(merged)
+	}
+	return err
 }
 
 // NewCause 渲染并保留原始错误链：errors.Is / 日志里的 cause 都还在，

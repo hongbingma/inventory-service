@@ -1,6 +1,9 @@
 package biz
 
-import "errors"
+import (
+	"errors"
+	"time"
+)
 
 // 哨兵错误：策略（重试/降级/放弃）在 biz 决定，语义到传输码的映射在 service 完成。
 var (
@@ -32,6 +35,19 @@ type FieldError struct {
 func (e *FieldError) Error() string { return e.Field + ": " + e.Why }
 
 func (e *FieldError) Is(target error) bool { return target == ErrInvalidArgument }
+
+// NotReadyError 表示"状态没错，只是还不到时候"，并带上"还差多久"。
+//
+// 和裸哨兵的区别就在这个时长：调用方要把退避秒数写进重试策略，
+// 而 message 里塞一句"稍后重试"机器读不出来。
+type NotReadyError struct{ RetryAfter time.Duration }
+
+func (e *NotReadyError) Error() string {
+	return "lock order not ready, retry after " + e.RetryAfter.Round(time.Millisecond).String()
+}
+
+// Is 让 errors.Is(err, ErrLockNotReady) 仍然成立：老的判定路径不用改。
+func (e *NotReadyError) Is(target error) bool { return target == ErrLockNotReady }
 
 // Invalid 构造一个字段错误。
 func Invalid(field, why string) error { return &FieldError{Field: field, Why: why} }

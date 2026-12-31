@@ -71,6 +71,20 @@ func (u *Usecase) Reclaim(ctx context.Context, lockOrderID int64) (ReclaimResult
 	return res, nil
 }
 
+// notReady 把"还不到时候"翻译成带退避时长的错误。
+//
+// 分两种：还没关桶（退避多久取决于调用方什么时候 close，不给数字），
+// 已关桶但静默期没过（给出精确剩余秒数，调用方直接照着重试）。
+func notReady(lo LockOrder) error {
+	if lo.Status != StatusClosed {
+		return ErrLockNotReady
+	}
+	if !lo.Ready {
+		return &NotReadyError{RetryAfter: lo.ReadyIn}
+	}
+	return nil
+}
+
 func (u *Usecase) reclaimOnce(ctx context.Context, lockOrderID int64) (ReclaimResult, error) {
 	var out ReclaimResult
 	err := u.tx.InTx(ctx, func(ctx context.Context) error {
@@ -91,8 +105,8 @@ func (u *Usecase) reclaimOnce(ctx context.Context, lockOrderID int64) (ReclaimRe
 			out.Replayed = true
 			return nil
 		}
-		if lo.Status != StatusClosed || !lo.Ready {
-			return ErrLockNotReady
+		if err := notReady(lo); err != nil {
+			return err
 		}
 
 		// 最后一轮结算：把静默期里落进来的明细全部搬进 sq/wq
@@ -185,8 +199,8 @@ func (u *Usecase) handoffOnce(ctx context.Context, in HandoffInput, plan bucketP
 			out.ToLockOrderID, out.Carried, out.Replayed = to.ID, to.LockQuantity, true
 			return nil
 		}
-		if lo.Status != StatusClosed || !lo.Ready {
-			return ErrLockNotReady
+		if err := notReady(lo); err != nil {
+			return err
 		}
 
 		// 先把残余明细结算干净，剩下的才是"真没卖出去的"

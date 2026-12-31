@@ -3,6 +3,7 @@ package data
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -140,7 +141,8 @@ func (d *Data) LockLockOrderForClosure(ctx context.Context, lockOrderID, quietMi
 		Status: biz.Status(row.Status), SettledQuantity: row.SettledQuantity,
 		SettledDetailID: row.SettledDetailID, ReleasedQuantity: row.ReleasedQuantity,
 		CarriedQuantity: row.CarriedQuantity, HoldForHandoff: row.HoldForHandoff,
-		Ready: row.Ready.Bool,
+		Ready:   row.Ready.Bool,
+		ReadyIn: time.Duration(row.ReadyInSeconds) * time.Second,
 	}, nil
 }
 

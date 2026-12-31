@@ -38,7 +38,7 @@
           "扣减"
         ],
         "summary": "扣减",
-        "description": "热路径：Redis 分桶准入 + DB 单据记账。bucket 路径不落明细行，db 路径落一行明细。\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（message 里带字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `BUCKET_CLOSED`（409）：分桶已关闭（锁单进入结算）\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `INSUFFICIENT_STOCK`（412）：可售库存不足\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
+        "description": "热路径：Redis 分桶准入 + DB 单据记账。bucket 路径不落明细行，db 路径落一行明细。\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `INSUFFICIENT_STOCK`（412）：可售库存不足\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `BUCKET_CLOSED`（503）：分桶已关闭（锁单进入结算）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
         "parameters": [
           {
             "name": "x-request-no",
@@ -158,7 +158,7 @@
           "扣减"
         ],
         "summary": "确认扣减",
-        "description": "把已扣减的单据置为确认终态。\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（message 里带字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
+        "description": "把已扣减的单据置为确认终态。\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
         "parameters": [
           {
             "name": "x-request-no",
@@ -278,7 +278,7 @@
           "扣减"
         ],
         "summary": "回滚扣减",
-        "description": "把已扣减的量归还到原池（bucket 归还桶，db 归还库存行）。\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（message 里带字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
+        "description": "把已扣减的量归还到原池（bucket 归还桶，db 归还库存行）。\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
         "parameters": [
           {
             "name": "x-request-no",
@@ -398,7 +398,7 @@
           "划拨"
         ],
         "summary": "创建锁单",
-        "description": "把库存的一部分额度划给一次活动：DB 记 lq，Redis 建桶。\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（message 里带字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `INSUFFICIENT_STOCK`（412）：可售库存不足\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
+        "description": "把库存的一部分额度划给一次活动：DB 记 lq，Redis 建桶。\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `INSUFFICIENT_STOCK`（412）：可售库存不足\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
         "parameters": [
           {
             "name": "x-request-no",
@@ -518,7 +518,7 @@
           "库存"
         ],
         "summary": "查询库存",
-        "description": "只读，走 DB 状态读（FOR SHARE）；不要求幂等键，也不单独限流。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（message 里带字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "只读，走 DB 状态读（FOR SHARE）；不要求幂等键，也不单独限流。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
         "parameters": [
           {
             "name": "inventory_id",
@@ -621,7 +621,7 @@
           "运营"
         ],
         "summary": "关桶",
-        "description": "停止往桶里放新额度并进入静默期；静默期内仍允许落账。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（message 里带字段名）\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "停止往桶里放新额度并进入静默期；静默期内仍允许落账。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
         "parameters": [
           {
             "name": "lock_order_id",
@@ -734,7 +734,7 @@
           "运营"
         ],
         "summary": "回收",
-        "description": "静默期后把桶里剩余额度归还库存：只减 lq，sq 不动。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（message 里带字段名）\n- `LOCK_NOT_READY`（409）：静默期未过，锁单还不到可回收时刻\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "静默期后把桶里剩余额度归还库存：只减 lq，sq 不动。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `LOCK_NOT_READY`（409）：静默期未过，锁单还不到可回收时刻\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
         "parameters": [
           {
             "name": "lock_order_id",
@@ -847,7 +847,7 @@
           "运营"
         ],
         "summary": "交接",
-        "description": "把未结算量继承给一个新锁单，旧锁单直接置回收态。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（message 里带字段名）\n- `LOCK_NOT_READY`（409）：静默期未过，锁单还不到可回收时刻\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "把未结算量继承给一个新锁单，旧锁单直接置回收态。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `LOCK_NOT_READY`（409）：静默期未过，锁单还不到可回收时刻\n- `STATE_CONFLICT`（409）：单据状态不允许该操作（如已确认的单不能回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
         "parameters": [
           {
             "name": "lock_order_id",
@@ -960,7 +960,7 @@
           "运营"
         ],
         "summary": "重建桶",
-        "description": "桶丢了（Redis 重启/被驱逐）时按 DB 水位重建，幂等。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（message 里带字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "桶丢了（Redis 重启/被驱逐）时按 DB 水位重建，幂等。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
         "parameters": [
           {
             "name": "lock_order_id",
@@ -1073,7 +1073,7 @@
           "对账"
         ],
         "summary": "对账锁单",
-        "description": "只读只报不修；findings 为空表示一致。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（message 里带字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "只读只报不修；findings 为空表示一致。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
         "parameters": [
           {
             "name": "lock_order_id",
@@ -1186,7 +1186,7 @@
           "对账"
         ],
         "summary": "对账库存",
-        "description": "核对 sq/wq/oq/lq 恒等式与各锁单；只读。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（message 里带字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "核对 sq/wq/oq/lq 恒等式与各锁单；只读。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
         "parameters": [
           {
             "name": "inventory_id",
@@ -1299,7 +1299,7 @@
           "排期"
         ],
         "summary": "建自动锁排期",
-        "description": "按周期自动建锁单。next_run_at 由一条认领语句原子推进（FOR UPDATE SKIP LOCKED），多实例安全。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（message 里带字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "按周期自动建锁单。next_run_at 由一条认领语句原子推进（FOR UPDATE SKIP LOCKED），多实例安全。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
         "parameters": [],
         "responses": {
           "200": {
@@ -1402,7 +1402,7 @@
           "库存"
         ],
         "summary": "新建库存",
-        "description": "业务键 (tenant,sku,warehouse) 冲突时返回既有行并 created=false，不报错。\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（message 里带字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "业务键 (tenant,sku,warehouse) 冲突时返回既有行并 created=false，不报错。\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
         "parameters": [
           {
             "name": "x-request-no",
@@ -1522,7 +1522,7 @@
           "库存"
         ],
         "summary": "批量新建库存",
-        "description": "逐条给结论（outcomes 与 items 等长）；一条脏数据不连坐整批。\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（message 里带字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
+        "description": "逐条给结论（outcomes 与 items 等长）；一条脏数据不连坐整批。\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
         "parameters": [
           {
             "name": "x-request-no",
@@ -1642,7 +1642,7 @@
           "库存"
         ],
         "summary": "批量查询库存",
-        "description": "按 id 批量查；查不到的落 missing_ids，不伪造空行。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（message 里带字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "按 id 批量查；查不到的落 missing_ids，不伪造空行。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
         "parameters": [],
         "responses": {
           "200": {
@@ -1745,7 +1745,7 @@
           "库存"
         ],
         "summary": "人工调整",
-        "description": "唯一允许直接改 sq/wq/oq/lq 的入口：行锁 + 不变量校验 + 审计表留痕，三件事同一事务。\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（message 里带字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
+        "description": "唯一允许直接改 sq/wq/oq/lq 的入口：行锁 + 不变量校验 + 审计表留痕，三件事同一事务。\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n",
         "parameters": [
           {
             "name": "x-request-no",
@@ -1865,7 +1865,7 @@
           "运营"
         ],
         "summary": "合并结算",
-        "description": "把该库存下所有生效锁单的未结算明细现在一次性搬进 DB，不等后台结算周期。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（message 里带字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "把该库存下所有生效锁单的未结算明细现在一次性搬进 DB，不等后台结算周期。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
         "parameters": [
           {
             "name": "inventory_id",
@@ -1978,7 +1978,7 @@
           "运营"
         ],
         "summary": "批量回收",
-        "description": "静默期已过的锁单现在收掉；inventory_id=0 表示全部。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（message 里带字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "静默期已过的锁单现在收掉；inventory_id=0 表示全部。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `NOT_FOUND`（404）：库存/锁单不存在\n- `LOCK_BUSY`（409）：库存行正忙（锁等待超时或死锁被回滚）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
         "parameters": [
           {
             "name": "inventory_id",
@@ -2091,7 +2091,7 @@
           "排期"
         ],
         "summary": "列出排期",
-        "description": "limit 0 取默认，上限 500。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（message 里带字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
+        "description": "limit 0 取默认，上限 500。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `INTERNAL`（500）：内部错误（不可归因）\n",
         "parameters": [
           {
             "name": "limit",
@@ -3047,11 +3047,22 @@
           },
           "message": {
             "type": "string",
-            "description": "人读信息；参数校验失败时带字段名"
+            "description": "人读信息；字段名同时也在 metadata.field 里（机器应读 metadata，不要解析这句话）"
           },
           "metadata": {
-            "type": "string",
-            "format": "int64"
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "机器可读的结构化字段。已知 key：\n- `field`：出错字段名（INVALID_ARGUMENT / REQUEST_NO_MISSING / REQUEST_NO_INVALID）\n- `retry_after`：建议退避秒数，整数 ≥ 1（LOCK_NOT_READY / RATE_LIMITED / BUCKET_CLOSED）"
+          }
+        },
+        "example": {
+          "code": 409,
+          "reason": "LOCK_NOT_READY",
+          "message": "静默期未过，稍后重试",
+          "metadata": {
+            "retry_after": "7"
           }
         }
       },
@@ -3076,12 +3087,12 @@
         ],
         "x-enum-descriptions": [
           "412 · 可售库存不足",
-          "409 · 分桶已关闭（锁单进入结算）",
+          "503 · 分桶已关闭（锁单进入结算）",
           "400 · 幂等键重复但请求体不一致",
           "503 · 结局未知（事务提交结果无法判定）",
           "404 · 库存/锁单不存在",
           "409 · 单据状态不允许该操作（如已确认的单不能回滚）",
-          "400 · 请求参数不合法（message 里带字段名）",
+          "400 · 请求参数不合法（metadata.field 给出字段名）",
           "409 · 静默期未过，锁单还不到可回收时刻",
           "409 · 库存行正忙（锁等待超时或死锁被回滚）",
           "400 · 缺少幂等键 x-request-no",

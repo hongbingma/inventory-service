@@ -2,10 +2,12 @@ package service
 
 import (
 	"testing"
+	"time"
 
 	kerrors "github.com/go-kratos/kratos/v3/errors"
 
 	"github.com/hongbingma/inventory-service/internal/biz"
+	"github.com/hongbingma/inventory-service/internal/pkg/errs"
 )
 
 // 校验是纯函数，不依赖 PG/Redis —— 这类用例必须能脱离环境跑，
@@ -91,5 +93,62 @@ func TestMapError(t *testing.T) {
 	}
 	if mapError(nil) != nil {
 		t.Fatal("nil 必须原样返回 nil，否则 handler 会把成功包成错误")
+	}
+}
+
+// metadata 承载"调用方要据此做决定"的东西，message 只给人看。
+// 这一层是唯一出口，漏在这里等于全部接口都漏。
+func TestMapErrorMetadata(t *testing.T) {
+	t.Run("BUCKET_CLOSED 503 + retry_after", func(t *testing.T) {
+		e := kerrors.FromError(mapError(biz.ErrBucketClosed))
+		if e.Code != 503 {
+			t.Fatalf("应为 503（可重试），实际 %d", e.Code)
+		}
+		if e.Metadata[errs.MetaRetryAfter] == "" {
+			t.Fatalf("缺 retry_after：%v", e.Metadata)
+		}
+	})
+
+	t.Run("LOCK_NOT_READY 带精确退避秒数", func(t *testing.T) {
+		e := kerrors.FromError(mapError(&biz.NotReadyError{RetryAfter: 3200 * time.Millisecond}))
+		if e.Code != 409 {
+			t.Fatalf("应为 409，实际 %d", e.Code)
+		}
+		if got := e.Metadata[errs.MetaRetryAfter]; got != "4" {
+			t.Fatalf("3.2s 应上取整成 4 秒，实际 %q", got)
+		}
+	})
+
+	t.Run("LOCK_NOT_READY 裸哨兵不给假数字", func(t *testing.T) {
+		// 还没关桶时"退避多久"无法预知，宁可只给 reason，也不要编一个 retry_after
+		e := kerrors.FromError(mapError(biz.ErrLockNotReady))
+		if _, ok := e.Metadata[errs.MetaRetryAfter]; ok {
+			t.Fatalf("不该有 retry_after：%v", e.Metadata)
+		}
+	})
+
+	t.Run("INVALID_ARGUMENT 带字段名", func(t *testing.T) {
+		e := kerrors.FromError(mapError(biz.Invalid("items[2].sq", "必须为正")))
+		if e.Metadata[errs.MetaField] != "items[2].sq" {
+			t.Fatalf("field 不对：%v", e.Metadata)
+		}
+		if e.Message == "" {
+			t.Fatal("message 不能空：读日志的人还需要它")
+		}
+	})
+}
+
+// retry_afterSeconds 绝不能返回 0：那等于让调用方立刻重试，重试风暴就是这么来的。
+func TestRetryAfterSecondsFloor(t *testing.T) {
+	cases := map[time.Duration]string{
+		0:                       "1",
+		100 * time.Millisecond:  "1",
+		1200 * time.Millisecond: "2",
+		time.Second:             "1",
+	}
+	for in, want := range cases {
+		if got := retryAfterSeconds(in); got != want {
+			t.Errorf("%v -> %q，期望 %q", in, got, want)
+		}
 	}
 }

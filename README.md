@@ -65,11 +65,22 @@ inventory:{id}:closed_buckets  → set（已关闭、不再接收新扣减的桶
 
 ### 3.4 错误契约写在 proto 里
 
-错误码集中在 `api/inventory/v1/errors.proto` 的 enum，`protoc-gen-go-errors` 生成：
+错误码集中在 `api/inventory/v1/errors.proto` 的 enum，HTTP 语义码用 `(errors.code)` 注解声明，Go 侧运行时从描述符读：
 
 `INSUFFICIENT_STOCK` · `BUCKET_CLOSED` · `DUPLICATE_CONFLICT` · `OUTCOME_UNKNOWN` · `LOCK_NOT_READY` · `LOCK_BUSY` · `REQUEST_NO_MISSING` · `REQUEST_NO_INVALID` · `RATE_LIMITED` · `STATE_CONFLICT` · `NOT_FOUND` · `INVALID_ARGUMENT` · `INTERNAL`
 
 于是三件事同时成立：调用方按 reason 分支处理、文档（`docs/errors.md` + openapi）自动同步、日志与指标共用同一个 reason 维度。
+
+**机器要读的东西放 metadata，不塞进 message**（message 只给人看，随时会改）：
+
+| metadata key | 出现在 | 含义 |
+| --- | --- | --- |
+| `field` | `INVALID_ARGUMENT`、`REQUEST_NO_MISSING/INVALID` | 出问题的字段名（如 `sq`、`items[2].sq`），等价于"调用方该改哪里" |
+| `retry_after` | `LOCK_NOT_READY`、`RATE_LIMITED`、`BUCKET_CLOSED` | 建议退避秒数（整数，至少 1），退避后可安全重试 |
+
+HTTP 下它就是响应体的 `metadata` 字段；gRPC 下是 `google.rpc.ErrorInfo` 的 `metadata`，两个协议取法一致。
+
+`BUCKET_CLOSED` 是 **503** 而不是 409：它的正确动作是"拿同一个 `x-request-no` 稍后重试"（服务端正在重建桶），而 409 读作"当前资源状态不允许这个操作"——语义正好相反。
 
 ### 3.5 观测：指标、链路、日志各司其职
 

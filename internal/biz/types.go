@@ -89,6 +89,9 @@ type LockOrder struct {
 	HoldForHandoff   bool
 	// Ready 表示"已关桶且静默期已过"，由数据库时间算出来（不用 Go 时间，避免时钟偏差）。
 	Ready bool
+	// ReadyIn 是距静默期结束还剩多久（已就绪或还没关单时为 0）。
+	// 它存在的唯一理由：把"稍后重试"变成"退避 3 秒再重试"——后者调用方能自己写进重试策略。
+	ReadyIn time.Duration
 	// ConsumedQuantity 是该锁单全部明细之和（重建桶时的事实依据，不落库）。
 	ConsumedQuantity int64
 }

@@ -29,7 +29,9 @@ enum ErrorReason {
   ERROR_REASON_INSUFFICIENT_STOCK = 1001 [(errors.code) = 412];
 
   // 分桶已关闭（锁单进入结算） | 用同一 x-request-no 重试，由服务端改走 DB 路径 | Deduct
-  ERROR_REASON_BUCKET_CLOSED = 1002 [(errors.code) = 409];
+  // 503 而不是 409：409 读作"当前资源状态不允许这个操作"，而这里的正确动作是"稍后拿同一个键重试"，
+  // 属于暂时不可用（服务端正在重建桶）；metadata.retry_after 给出建议退避秒数。
+  ERROR_REASON_BUCKET_CLOSED = 1002 [(errors.code) = 503];
 
   // 幂等键重复但请求体不一致 | 换新的 x-request-no，或复用原请求参数 | Deduct, Confirm, Rollback, Lock, AddInventory, BatchAddInventory, AdjustInventory
   ERROR_REASON_DUPLICATE_CONFLICT = 1003 [(errors.code) = 400];
@@ -43,10 +45,10 @@ enum ErrorReason {
   // 单据状态不允许该操作（如已确认的单不能回滚） | 读当前状态后再决定 | Confirm, Rollback, CloseLockOrder, ReclaimLockOrder, HandoffLockOrder
   ERROR_REASON_STATE_CONFLICT = 1006 [(errors.code) = 409];
 
-  // 请求参数不合法（message 里带字段名） | 修正参数后重试 | *
+  // 请求参数不合法（metadata.field 给出字段名） | 修正参数后重试 | *
   ERROR_REASON_INVALID_ARGUMENT = 1007 [(errors.code) = 400];
 
-  // 静默期未过，锁单还不到可回收时刻 | 稍后重试（退避 1s 起） | ReclaimLockOrder, HandoffLockOrder
+  // 静默期未过，锁单还不到可回收时刻 | 按 metadata.retry_after 秒退避后重试 | ReclaimLockOrder, HandoffLockOrder
   ERROR_REASON_LOCK_NOT_READY = 1008 [(errors.code) = 409];
 
   // 库存行正忙（锁等待超时或死锁被回滚） | 用同一 x-request-no 重试 | Deduct, Lock, AdjustInventory, MergeInventory, RecycleInventory
@@ -58,7 +60,7 @@ enum ErrorReason {
   // 幂等键格式非法（仅字母数字与 -_，长度 8..64） | 修正请求头 | 写接口
   ERROR_REASON_REQUEST_NO_INVALID = 1011 [(errors.code) = 400];
 
-  // 触发限流 | 退避后用同一 x-request-no 重试 | *
+  // 触发限流 | 按 metadata.retry_after 秒退避后用同一 x-request-no 重试 | *
   ERROR_REASON_RATE_LIMITED = 1012 [(errors.code) = 429];
 
   // 内部错误（不可归因） | 上报，附 trace id | *

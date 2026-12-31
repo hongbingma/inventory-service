@@ -47,11 +47,14 @@ echo "== 1. 缺幂等键必须被拒（写接口）"
 r=$(http POST /api/v1/inventory "{\"tenantId\":$TID,\"skuId\":$SKU,\"warehouseId\":1,\"sq\":100}")
 eq "无 x-request-no -> 400" "$(status_of "$r")" 400
 has "错误码 REQUEST_NO_MISSING" "$(body_of "$r")" REQUEST_NO_MISSING
+# 字段名在 metadata 里：机器读这里，不要去解析 message
+has "metadata.field=x-request-no" "$(body_of "$r")" '"field":"x-request-no"' 
 
 echo "== 2. 参数校验（字段级）"
 r=$(http POST /api/v1/inventory '{"tenantId":1,"skuId":1,"warehouseId":1,"sq":-5}' -H "x-request-no: bad-$RUN-1")
 eq "sq<0 -> 400" "$(status_of "$r")" 400
 has "带字段名 sq" "$(body_of "$r")" sq
+has "metadata.field=sq" "$(body_of "$r")" '"metadata":{"field":"sq"' 
 
 echo "== 3. 添加库存 / 幂等重放"
 r=$(http POST /api/v1/inventory "{\"tenantId\":$TID,\"skuId\":$SKU,\"warehouseId\":1,\"sq\":100}" -H "x-request-no: add-$RUN")
@@ -115,11 +118,14 @@ r=$(http POST "/api/v1/inventory/lock/$LID/close" '{"holdForHandoff":true}'); eq
 r=$(http POST "/api/v1/inventory/lock/$LID/reclaim" '{}')
 eq "静默期内 reclaim -> 409" "$(status_of "$r")" 409
 has "LOCK_NOT_READY" "$(body_of "$r")" LOCK_NOT_READY
+# 退避秒数是"可重试"这件事的关键：没有它调用方只能瞎试
+has "带 metadata.retry_after" "$(body_of "$r")" '"retry_after"' 
 # 交接的前置条件和回收完全一样：已关桶 + 静默期已过。
 # 刚 close 就来 handoff 必然是 409 LOCK_NOT_READY —— 这是护栏，不是缺陷，所以要断言得明确。
 r=$(http POST "/api/v1/inventory/lock/$LID/handoff" '{}')
 eq "静默期内 handoff -> 409" "$(status_of "$r")" 409
 has "LOCK_NOT_READY" "$(body_of "$r")" LOCK_NOT_READY
+has "带 metadata.retry_after" "$(body_of "$r")" '"retry_after"' 
 # 想看"真的交接成功"：把 quiet_period 调小（例如 1s）后以 QUIET_WAIT=1.5 跑本脚本。
 if [ -n "${QUIET_WAIT:-}" ]; then
   sleep "$QUIET_WAIT"

@@ -373,7 +373,10 @@ const lockLockOrderForClosure = `-- name: LockLockOrderForClosure :one
 select lock_order_id, inventory_id, request_no, lock_quantity, bucket_count, bucket_size,
        status, settled_quantity, settled_detail_id,
        released_quantity, carried_quantity, hold_for_handoff,
-       (closed_at is not null and now() - closed_at >= ($2::bigint * interval '1 millisecond')) as ready
+       (closed_at is not null and now() - closed_at >= ($2::bigint * interval '1 millisecond')) as ready,
+       -- 距"静默期结束"还有几秒（向上取整）：调用方要根据它决定退避多久，比一句"稍后重试"有用。
+       -- 全部用数据库时间算，跨机房时钟偏差不影响结论；closed_at 为空（还没关单）时为 0。
+       coalesce(ceil(extract(epoch from (closed_at + $2::bigint * interval '1 millisecond' - now()))), 0)::bigint as ready_in_seconds
   from lock_order
  where lock_order_id = $1
    for update
@@ -398,6 +401,7 @@ type LockLockOrderForClosureRow struct {
 	CarriedQuantity  int64
 	HoldForHandoff   bool
 	Ready            pgtype.Bool
+	ReadyInSeconds   int64
 }
 
 func (q *Queries) LockLockOrderForClosure(ctx context.Context, arg LockLockOrderForClosureParams) (LockLockOrderForClosureRow, error) {
@@ -417,6 +421,7 @@ func (q *Queries) LockLockOrderForClosure(ctx context.Context, arg LockLockOrder
 		&i.CarriedQuantity,
 		&i.HoldForHandoff,
 		&i.Ready,
+		&i.ReadyInSeconds,
 	)
 	return i, err
 }
