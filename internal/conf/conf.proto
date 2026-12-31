@@ -85,4 +85,22 @@ message App {
   google.protobuf.Duration request_timeout = 9;
   // 每秒请求上限（DB 降级流量保护），0 取默认 200。
   int32 rate_limit = 10;
+  // 明细表分区的滚动（控制面任务，不参与请求路径）。
+  Partition partition = 11;
+}
+
+// Partition 是"明细表月分区自动滚动"的配置。
+// 之所以放在 app 下而不是 data 下：它是一段后台 loop（控制面），不是存储配置。
+message Partition {
+  // 关闭时进程不跑 janitor（端到端测试里需要"只在我显式调用时才建分区"）。
+  bool enabled = 1;
+  // 永远保证"从当前月起到未来 N 个月"都有分区。提前建，避免在写入尖峰做 DDL。
+  int32 ahead_months = 2;
+  // 超过 N 个月的分区进入归档：只 DETACH（可回滚），DROP 交给运维确认。
+  int32 retain_months = 3;
+  // 巡检间隔。
+  google.protobuf.Duration interval = 4;
+  // 父表与 schema，默认 public.inventory_deduction_detail。
+  string table = 5;
+  string schema = 6;
 }

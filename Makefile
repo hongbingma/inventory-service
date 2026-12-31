@@ -5,7 +5,7 @@ TAGS ?= http2legacy
 BIN := bin/inventory-service
 PKG := ./...
 
-.PHONY: help build run run-bench test test-http load load-http load-csv soak sqlc proto errors errors-check fmt vet tidy migrate up down reset ps logs clean zip
+.PHONY: help build run run-bench test test-integration test-http load load-http load-csv soak sqlc proto errors errors-check fmt vet tidy migrate up down reset ps logs clean zip
 
 help:
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed 's/:.*##/\t/' | column -t -s "$$(printf '\t')"
@@ -24,6 +24,11 @@ run-bench: ## 用压测配置起服务（rate_limit 100000、超时 1s）
 
 test: ## 单元测试（无需外部依赖的部分）
 	$(GO) test -tags $(TAGS) -count=1 ./internal/...
+
+# 分区 janitor 需要真库（它做 DDL）。缺 DSN 时集成用例自动 skip，所以 CI 的单元层不受影响。
+DSN ?=
+test-integration: ## 分区 janitor 集成测试：make test-integration DSN=postgresql://postgres@/inventory_test?host=/tmp/invpg
+	INVENTORY_TEST_DSN="$(DSN)" $(GO) test -tags $(TAGS) -count=1 -v ./internal/maintenance/
 
 test-http: ## HTTP 契约冒烟（需要 PG + Redis + 已启动的服务）
 	./test/http/smoke.sh

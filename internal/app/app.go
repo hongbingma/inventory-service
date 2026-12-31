@@ -16,6 +16,7 @@ package app
 import (
 	"context"
 	"log/slog"
+	"time"
 
 	"github.com/go-kratos/kratos/v3"
 	kgrpc "github.com/go-kratos/kratos/v3/transport/grpc"
@@ -25,6 +26,7 @@ import (
 	"github.com/hongbingma/inventory-service/internal/conf"
 	"github.com/hongbingma/inventory-service/internal/data"
 	"github.com/hongbingma/inventory-service/internal/data/bucket"
+	"github.com/hongbingma/inventory-service/internal/maintenance"
 	"github.com/hongbingma/inventory-service/internal/observability"
 	"github.com/hongbingma/inventory-service/internal/server"
 	"github.com/hongbingma/inventory-service/internal/service"
@@ -64,6 +66,26 @@ func New(cServer *conf.Server, cData *conf.Data, cApp *conf.App, cObs *conf.Obse
 
 	// *Data 一个实例同时充当 Transaction 与四个仓储（见 internal/data 的接口断言）。
 	uc := biz.NewUsecase(d, d, d, d, d, store, cApp)
+
+	// 分区滚动是控制面任务：与请求路径无关，放在最终装配处，和后台 loop 一起管生命周期。
+	// 用独立的 *Janitor 而不是塞进 Usecase：它的依赖只有连接池，塞进 biz 会把
+	// "DDL 权限" 混进业务对象里（biz 应当连 pgx 都不认识）。
+	var stopJanitor func()
+	if cApp.GetPartition().GetEnabled() {
+		pc := cApp.GetPartition()
+		var interval time.Duration
+		if d := pc.GetInterval(); d != nil {
+			interval = time.Duration(d.GetSeconds())*time.Second + time.Duration(d.GetNanos())
+		}
+		jan := maintenance.New(pool, maintenance.Config{
+			Schema:   pc.GetSchema(),
+			Table:    pc.GetTable(),
+			Ahead:    int(pc.GetAheadMonths()),
+			Retain:   int(pc.GetRetainMonths()),
+			Interval: interval,
+		}, logger, obs.Registry)
+		stopJanitor = jan.Start(context.Background())
+	}
 	svc := service.New(uc)
 	mws := server.NewMiddlewareSet(cApp, cObs, obs, logger)
 
@@ -81,6 +103,9 @@ func New(cServer *conf.Server, cData *conf.Data, cApp *conf.App, cObs *conf.Obse
 
 	cleanup := func() {
 		stopLoops()
+		if stopJanitor != nil {
+			stopJanitor()
+		}
 		cleanupData() // 内部会 pool.Close()
 		cleanupRedis()
 	}

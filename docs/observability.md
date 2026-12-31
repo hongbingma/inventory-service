@@ -26,6 +26,12 @@ observability:
 | `inventory_server_handling_seconds` | histogram | `kind`、`operation` |
 | `inventory_server_inflight_requests` | gauge | `kind` |
 | `inventory_build_info` | gauge=1 | `version` |
+| `inventory_partition_month_count` | gauge | — |
+| `inventory_partition_default_rows` | gauge 0/1 | — |
+| `inventory_partition_ddl_total` | counter | `action`（create/detach）、`result`（ok/error） |
+
+后三条来自后台的分区 janitor（见 [分区运维](partitions.md)）：它们回答的是"数据面结构是否还在自动维护"，
+与请求量无关，所以放在第二个 `## 数据面维护` 看板分区里。
 
 **基数纪律**（写进代码注释，也写在这里）：label 只允许这四个维度，它们都是有界的（路由数=代码量、reason 是枚举）。
 `sku_id` / `tenant_id` / `order_no` / `request_no` **一律不进指标** —— 一上就是几百万条时间序列，先把 Prometheus 杀了。

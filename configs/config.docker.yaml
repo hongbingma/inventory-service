@@ -43,6 +43,19 @@ app:
   # 生产按真实容量配，别抄这个值。
   rate_limit: 100000
 
+  # 明细表月分区滚动（控制面任务，不参与请求路径）。
+  # 每轮把"应该存在的分区"和"实际存在的"对一遍，只补差额；
+  # 具体到哪天补、补几次都与结果无关，所以天然幂等。
+  partition:
+    enabled: true
+    # 当前月起，保证未来 N 个月的分区已就绪。提前建的意义是避开月界那一刻的 DDL。
+    ahead_months: 3
+    # 上界早于 now-retain_months 的分区会被 DETACH 归档（只摘除，不删除）。
+    # 0 = 关闭归档。
+    retain_months: 13
+    # 注意：protojson 的 Duration 只接受 "s" 结尾的秒数（"1h" 会解析失败），1 小时写 3600s。
+    interval: "3600s"
+
 # 可观测性：诊断端口在容器内监听 0.0.0.0，由 compose 只 publish 到宿主 127.0.0.1。
 observability:
   metrics_addr: "0.0.0.0:6060"

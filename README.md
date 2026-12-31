@@ -152,7 +152,7 @@ make soak CONCURRENCY=100 SOAK_DURATION=30m   # 长稳：自动判定 goroutine/
 | `lock_order` | 锁单：划给某个业务批次的额度与状态 |
 | `inventory_bucket` | 桶元数据：每桶大小、状态（打开 / 关闭 / 已回收） |
 | `inventory_deduction` | 扣减单头（合并批次） |
-| `inventory_deduction_detail` | 扣减明细（按月分区：`_2026_12`、`_2027_01`、`_default`） |
+| `inventory_deduction_detail` | 扣减明细（按月分区，`_default` 只作安全阀；分区由 janitor 自动滚动） |
 | `auto_lock_plan` | 自动锁库存计划 |
 | `inventory_adjust` | 运营调整流水 |
 
@@ -225,7 +225,8 @@ docs/                      观测、压测、错误码、ADR、图片
 
 | 层 | 命令 | 覆盖 |
 | --- | --- | --- |
-| 单元 | `make test` | 合批、桶脚本参数、错误映射、日志脱敏、压测工具解析与泄漏判定 |
+| 单元 | `make test` | 合批、桶脚本参数、错误映射、日志脱敏、压测工具解析与泄漏判定、分区边界解析与滚动计划 |
+| 集成 | `make test-integration` | 分区 janitor 连真库：边界接续、幂等、default 告警、DETACH、单实例互斥、无空洞路由 |
 | 契约 | `make test-http` | 48 项 HTTP 断言：主链路、幂等、锁单生命周期、静默期、错误码、查询 |
 | 容量 | `make load` / `make soak` | 吞吐/分位、reason 分布、收尾对账、泄漏判定（退出码 2/3 可进 CI） |
 
@@ -242,17 +243,20 @@ docs/                      观测、压测、错误码、ADR、图片
 ## 11. Roadmap
 
 - [ ] 桶的自动扩容与热点迁移（按 `BUCKET_CLOSED` 频率触发）
-- [ ] 明细分区的自动滚动（当前手工建月表）
+- [x] 明细分区的自动滚动（声明式 janitor：提前 3 个月预建、default 告警、超期 DETACH，见 [分区运维](docs/partitions.md)）
 - [ ] 压测工具支持混合读写配比与 `--max-p99` 门槛，直接卡 CI
 - [ ] 观测补齐容器/宿主资源层（cAdvisor + node_exporter）
 
 ## 12. 版本
 
 - `v0.0.1` — 首个可运行版本：分桶扣减、锁单生命周期、合并落账、双协议、观测栈、压测套件。
+- `v0.0.2` — 文档版：README 全量重写，补架构图、容量曲线、观测总览。
+- `v0.0.3` — 明细表月分区自动滚动（janitor），带 9 项集成测试与压测期间的 DDL 验证。
 
 ## 文档
 
 - [观测与排障](docs/observability.md)：选型、数据流、PromQL / LogQL / TraceQL 示例、失败日志字段
+- [分区运维](docs/partitions.md)：为什么声明式、时区陷阱、归档流程、default 告警处置
 - [压测手册](docs/loadtest.md)：口径、配置对照、读报告、容器排障
 - [错误码目录](docs/errors.md)
 - [ADR](docs/adr/)
