@@ -355,6 +355,43 @@ echo "== 11. 404 / 非法路径参数"
 r=$(http GET /api/v1/inventory/999999999); eq "不存在 -> 404" "$(status_of "$r")" 404
 has "NOT_FOUND" "$(body_of "$r")" NOT_FOUND
 
+echo "== 12. 参数校验（VALIDATOR 独立成一项 reason）"
+# 形状不对 -> VALIDATOR(400)，字段与"错在哪类"放 metadata；与 INVALID_ARGUMENT 分开，
+# 这样调用方违约可以单独计数（不计进我方可用性 SLI）。
+r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$SKU,\"warehouseId\":1,\"quantity\":1000001,\"orderNo\":\"V-1\"}" -H "x-request-no: v-qty-$RUN")
+eq "quantity 超单次上限 -> 400" "$(status_of "$r")" 400
+has "reason=VALIDATOR" "$(body_of "$r")" VALIDATOR
+has "metadata.field=quantity" "$(body_of "$r")" '"field":"quantity"'
+has "metadata.hint=int64.gte_lte" "$(body_of "$r")" '"hint":"int64.gte_lte"'
+
+LONG=$(printf 'A%.0s' $(seq 1 65))
+r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$SKU,\"warehouseId\":1,\"quantity\":1,\"orderNo\":\"$LONG\"}" -H "x-request-no: v-long-$RUN")
+eq "order_no 65 字符 -> 400" "$(status_of "$r")" 400
+has "metadata.field=order_no" "$(body_of "$r")" '"field":"order_no"'
+has "metadata.hint=string.max_len" "$(body_of "$r")" '"hint":"string.max_len"'
+
+# 嵌套路径必须指到具体下标：repeated.items 的规则
+r=$(http POST /api/v1/inventory/batch-get '{"inventoryIds":[1,0,3]}')
+eq "批量查询含非法 id -> 400" "$(status_of "$r")" 400
+has "嵌套 field=inventory_ids[1]" "$(body_of "$r")" '"field":"inventory_ids[1]"'
+has "metadata.hint=int64.gt" "$(body_of "$r")" '"hint":"int64.gt"'
+
+BIG=$(python3 -c 'print("{\"items\":[" + ",".join(["{\"tenantId\":1,\"skuId\":1,\"warehouseId\":1,\"sq\":1}"]*201) + "]}")')
+r=$(http POST /api/v1/inventory/batch "$BIG" -H "x-request-no: v-batch-$RUN")
+eq "批量 201 条 -> 400" "$(status_of "$r")" 400
+has "metadata.field=items" "$(body_of "$r")" '"field":"items"'
+has "metadata.hint=repeated.max_items" "$(body_of "$r")" '"hint":"repeated.max_items"'
+
+r=$(http POST "/api/v1/inventory/-1/recycle" '{"inventoryId":-1}' -H "x-request-no: v-recycle-$RUN")
+eq "recycle inventory_id<0 -> 400" "$(status_of "$r")" 400
+has "metadata.field=inventory_id" "$(body_of "$r")" '"field":"inventory_id"'
+has "metadata.hint=int64.gte" "$(body_of "$r")" '"hint":"int64.gte"'
+
+# 不能错杀：边界内的合法请求照旧放行（这一条比上面几条更重要）
+r=$(http POST /api/v1/inventory "{\"tenantId\":$TID,\"skuId\":$((SKU+1)),\"warehouseId\":1,\"sq\":0}" -H "x-request-no: v-ok-$RUN")
+eq "sq=0 是合法值（下架）-> 200" "$(status_of "$r")" 200
+
+
 echo
 printf '合计：\033[32m%d passed\033[0m, \033[31m%d failed\033[0m\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ] || exit 1

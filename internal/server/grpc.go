@@ -12,6 +12,7 @@ import (
 	"github.com/hongbingma/inventory-service/internal/conf"
 	middlewarex "github.com/hongbingma/inventory-service/internal/pkg/middleware"
 	"github.com/hongbingma/inventory-service/internal/pkg/requestno"
+	"github.com/hongbingma/inventory-service/internal/pkg/validate"
 	"github.com/hongbingma/inventory-service/internal/service"
 )
 
@@ -29,7 +30,10 @@ func NewGRPCServer(c *conf.Server, app *conf.App, svc *service.Service, mws *Mid
 			append([]middleware.Middleware{recovery.Recovery()},
 				append(mws.Observability(),
 					append(append([]middleware.Middleware{requestno.RequestNo()}, mws.AccessLog()...),
-						middlewarex.Timeout(dur(app.GetRequestTimeout(), 30*time.Millisecond)))...,
+						middlewarex.Timeout(dur(app.GetRequestTimeout(), 30*time.Millisecond)),
+						// 校验放最里层（timeout 之后、handler 之前）：这样 metrics/accesslog
+						// 仍记录得到"被校验拒掉"的请求，否则统计里等于没发生过。
+						validate.Middleware(validate.Validate))...,
 				)...,
 			)...,
 		),

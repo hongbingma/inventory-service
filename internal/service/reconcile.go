@@ -26,9 +26,6 @@ func toProtoFindings(fs []biz.Finding) []*v1.ReconcileFinding {
 }
 
 func (s *Service) ReconcileLockOrder(ctx context.Context, in *v1.ReconcileLockOrderRequest) (*v1.ReconcileLockOrderReply, error) {
-	if err := requireID(in.LockOrderId, "lock_order_id"); err != nil {
-		return nil, mapError(err)
-	}
 	rep, err := s.uc.ReconcileLockOrder(ctx, in.LockOrderId)
 	if err != nil {
 		return nil, mapError(err)
@@ -46,9 +43,6 @@ func (s *Service) ReconcileLockOrder(ctx context.Context, in *v1.ReconcileLockOr
 }
 
 func (s *Service) ReconcileInventory(ctx context.Context, in *v1.ReconcileInventoryRequest) (*v1.ReconcileInventoryReply, error) {
-	if err := requireID(in.InventoryId, "inventory_id"); err != nil {
-		return nil, mapError(err)
-	}
 	rep, err := s.uc.ReconcileInventory(ctx, in.InventoryId)
 	if err != nil {
 		return nil, mapError(err)
@@ -87,19 +81,8 @@ func toProtoPlan(p biz.LockPlan) *v1.AutoLockPlan {
 }
 
 func (s *Service) CreateAutoLockPlan(ctx context.Context, in *v1.CreateAutoLockPlanRequest) (*v1.CreateAutoLockPlanReply, error) {
-	if err := requireID(in.InventoryId, "inventory_id"); err != nil {
-		return nil, mapError(err)
-	}
-	if err := requirePositive(in.LockQuantity, "lock_quantity"); err != nil {
-		return nil, mapError(err)
-	}
-	if err := requireNonNegative(in.BucketSize, "bucket_size"); err != nil {
-		return nil, mapError(err)
-	}
-	// 周期下限与 DDL 的 ck_plan_interval 一致；上限挡住"一年跑一次"的误配
-	if err := requireRange(int64(in.IntervalSeconds), 60, 30*24*3600, "interval_seconds"); err != nil {
-		return nil, mapError(err)
-	}
+	// 周期下限与 DDL 的 ck_plan_interval 一致、上限挡住"一年跑一次"的误配 —— 都在 proto 注解里。
+	// 桶数上限是容量判断，留在下面。
 	if in.BucketSize > 0 && in.LockQuantity/in.BucketSize > maxBucketsPerLock {
 		return nil, mapError(biz.Invalid("bucket_size", "按此桶大小会派生出超过上限的桶数"))
 	}
@@ -116,9 +99,7 @@ func (s *Service) CreateAutoLockPlan(ctx context.Context, in *v1.CreateAutoLockP
 }
 
 func (s *Service) ListAutoLockPlans(ctx context.Context, in *v1.ListAutoLockPlansRequest) (*v1.ListAutoLockPlansReply, error) {
-	if in.Limit < 0 || in.Limit > 500 {
-		return nil, mapError(biz.Invalid("limit", "取值范围 0..500（0 取默认）"))
-	}
+	// limit 0..500 由 proto 注解保证（0 取默认）。
 	ps, err := s.uc.ListPlans(ctx, in.Limit)
 	if err != nil {
 		return nil, mapError(err)

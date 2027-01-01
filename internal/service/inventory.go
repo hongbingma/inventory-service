@@ -18,9 +18,7 @@ func New(uc *biz.Usecase) *Service { return &Service{uc: uc} }
 
 func (s *Service) Deduct(ctx context.Context, in *v1.DeductRequest) (*v1.DeductReply, error) {
 	reqNo, _ := requestno.RequestNoFromContext(ctx) // 已由 middleware 校验
-	if err := validateDeduct(in); err != nil {
-		return nil, mapError(err)
-	}
+	// 形状（id/数量/上限/文本长度）由 proto 注解在中间件里挡住，这里不再重复判。
 	out, err := s.uc.Deduct(ctx, biz.DeductInput{
 		RequestNo:   reqNo,
 		TenantID:    in.TenantId,
@@ -40,12 +38,6 @@ func (s *Service) Deduct(ctx context.Context, in *v1.DeductRequest) (*v1.DeductR
 
 func (s *Service) Confirm(ctx context.Context, in *v1.ConfirmRequest) (*v1.ConfirmReply, error) {
 	reqNo, _ := requestno.RequestNoFromContext(ctx)
-	if err := requireText(in.DeductionRequestNo, "deduction_request_no", 64); err != nil {
-		return nil, mapError(err)
-	}
-	if err := optionalText(in.OrderNo, "order_no", maxOrderNoLen); err != nil {
-		return nil, mapError(err)
-	}
 	out, err := s.uc.Confirm(ctx, biz.ConfirmInput{
 		RequestNo:          reqNo,
 		OrderNo:            in.OrderNo,
@@ -59,12 +51,6 @@ func (s *Service) Confirm(ctx context.Context, in *v1.ConfirmRequest) (*v1.Confi
 
 func (s *Service) Rollback(ctx context.Context, in *v1.RollbackRequest) (*v1.RollbackReply, error) {
 	reqNo, _ := requestno.RequestNoFromContext(ctx)
-	if err := requireText(in.DeductionRequestNo, "deduction_request_no", 64); err != nil {
-		return nil, mapError(err)
-	}
-	if err := optionalText(in.OrderNo, "order_no", maxOrderNoLen); err != nil {
-		return nil, mapError(err)
-	}
 	out, err := s.uc.Rollback(ctx, biz.RollbackInput{
 		RequestNo:          reqNo,
 		OrderNo:            in.OrderNo,
@@ -78,15 +64,6 @@ func (s *Service) Rollback(ctx context.Context, in *v1.RollbackRequest) (*v1.Rol
 
 func (s *Service) Lock(ctx context.Context, in *v1.LockRequest) (*v1.LockReply, error) {
 	reqNo, _ := requestno.RequestNoFromContext(ctx)
-	if err := requireID(in.InventoryId, "inventory_id"); err != nil {
-		return nil, mapError(err)
-	}
-	if err := requirePositive(in.LockQuantity, "lock_quantity"); err != nil {
-		return nil, mapError(err)
-	}
-	if err := requireNonNegative(in.BucketSize, "bucket_size"); err != nil {
-		return nil, mapError(err)
-	}
 	// 桶数是"派生"的：lock_quantity / bucket_size 会决定要建多少个 key。
 	// 这里挡的不是"参数不合法"，是"参数合法但会把 Redis 打死"（1 亿/100 = 100 万个桶）。
 	if in.BucketSize > 0 && in.LockQuantity/in.BucketSize > maxBucketsPerLock {
@@ -106,27 +83,10 @@ func (s *Service) Lock(ctx context.Context, in *v1.LockRequest) (*v1.LockReply, 
 }
 
 // toGetReply 把领域库存转成查询回复（Get 与批量查询共用）。
-const (
-	maxBucketsPerLock = 4096
-	// 单次扣减上限：再大就不是"下单"而是"批发"，属于 adjust 的范围
-	maxDeductQuantity = 1_000_000
-)
-
-func validateDeduct(in *v1.DeductRequest) error {
-	if err := requireID(in.TenantId, "tenant_id"); err != nil {
-		return err
-	}
-	if err := requireID(in.SkuId, "sku_id"); err != nil {
-		return err
-	}
-	if err := requireID(in.WarehouseId, "warehouse_id"); err != nil {
-		return err
-	}
-	if err := requireRange(in.Quantity, 1, maxDeductQuantity, "quantity"); err != nil {
-		return err
-	}
-	return requireText(in.OrderNo, "order_no", maxOrderNoLen)
-}
+// maxBucketsPerLock 是**容量**约束（不是"参数合法性"）：参数都合法，但 1 亿/100
+// 会派生 100 万个桶，把 Redis 打死。它读不到库，却是"我们扛不扛得住"的判断，
+// 留在 handler 里（reason=INVALID_ARGUMENT，不是 VALIDATOR）。
+const maxBucketsPerLock = 4096
 
 // toGetReply 只吐一个数：剩余可售。wq/oq/lq 是内部记账量，不进商户契约 ——
 // 让调用方去拼四个数，等于把记账结构变成对外契约。
@@ -139,9 +99,6 @@ func toGetReply(inv biz.Inventory) *v1.GetReply {
 }
 
 func (s *Service) Get(ctx context.Context, in *v1.GetRequest) (*v1.GetReply, error) {
-	if err := requireID(in.InventoryId, "inventory_id"); err != nil {
-		return nil, mapError(err)
-	}
 	out, err := s.uc.Get(ctx, in.InventoryId)
 	if err != nil {
 		return nil, mapError(err)

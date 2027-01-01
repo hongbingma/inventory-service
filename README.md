@@ -127,7 +127,7 @@ lq  ── 已划拨给锁单、还没结账的额度（lq ⊂ sq）
 
 错误码集中在 `api/inventory/v1/errors.proto` 的 enum，HTTP 语义码用 `(errors.code)` 注解声明，Go 侧运行时从描述符读：
 
-`INSUFFICIENT_STOCK` · `SOLD_OUT` · `BUCKET_CLOSED` · `DUPLICATE_CONFLICT` · `OUTCOME_UNKNOWN` · `LOCK_NOT_READY` · `LOCK_BUSY` · `REQUEST_NO_MISSING` · `REQUEST_NO_INVALID` · `RATE_LIMITED` · `STATE_CONFLICT` · `STALE_VERSION` · `NOT_FOUND` · `INVALID_ARGUMENT` · `INTERNAL` · `CLIENT_CLOSED` · `TIMEOUT`
+`INSUFFICIENT_STOCK` · `SOLD_OUT` · `BUCKET_CLOSED` · `DUPLICATE_CONFLICT` · `OUTCOME_UNKNOWN` · `LOCK_NOT_READY` · `LOCK_BUSY` · `REQUEST_NO_MISSING` · `REQUEST_NO_INVALID` · `RATE_LIMITED` · `STATE_CONFLICT` · `STALE_VERSION` · `NOT_FOUND` · `INVALID_ARGUMENT` · `VALIDATOR` · `INTERNAL` · `CLIENT_CLOSED` · `TIMEOUT`
 
 于是三件事同时成立：调用方按 reason 分支处理、文档（`docs/errors.md` + openapi）自动同步、日志与指标共用同一个 reason 维度。
 
@@ -137,12 +137,31 @@ lq  ── 已划拨给锁单、还没结账的额度（lq ⊂ sq）
 
 | metadata key | 出现在 | 含义 |
 | --- | --- | --- |
-| `field` | `INVALID_ARGUMENT`、`REQUEST_NO_MISSING/INVALID` | 出问题的字段名（如 `sq`、`items[2].sq`），等价于"调用方该改哪里" |
+| `field` | `VALIDATOR`、`INVALID_ARGUMENT`、`REQUEST_NO_MISSING/INVALID` | 出问题的字段名（点号路径，如 `sq`、`inventory_ids[1]`、`items[2].sq`），等价于"调用方该改哪里" |
+| `hint` | `VALIDATOR` | 错在哪一类规则的**机器码**（`int64.gt`、`string.max_len`、`repeated.max_items`），由 proto 注解直接产出，不做中英映射 |
 | `retry_after` | `LOCK_NOT_READY`、`RATE_LIMITED`、`BUCKET_CLOSED` | 建议退避秒数（整数，至少 1），退避后可安全重试 |
 
 HTTP 下它就是响应体的 `metadata` 字段；gRPC 下是 `google.rpc.ErrorInfo` 的 `metadata`，两个协议取法一致。
 
 `BUCKET_CLOSED` 是 **503** 而不是 409：它的正确动作是"拿同一个 `x-request-no` 稍后重试"（服务端正在重建桶），而 409 读作"当前资源状态不允许这个操作"——语义正好相反。
+
+### 3.4.1 形状校验写在 proto，`VALIDATOR` 独立成一维
+
+请求的形状（`id > 0`、数量上限、文本长度、批量条数）不写在 Go 里，而是写在对字段的注解上：
+
+```proto
+int64 quantity = 4 [(buf.validate.field).int64 = {gte: 1, lte: 1000000}];
+repeated int64 inventory_ids = 1
+    [(buf.validate.field).repeated = {min_items: 1, max_items: 200, items: {int64: {gt: 0}}}];
+```
+
+`internal/pkg/validate` 的中间件在 handler 之前按注解校验，把违反项翻成
+`400 VALIDATOR` + `metadata{field, hint}`：`field` 是点号路径（嵌套带下标，如 `inventory_ids[1]`），
+`hint` 是规则 id（`int64.gt`、`string.max_len`）。
+
+两类错误从此分开：`VALIDATOR` 是**调用方违约**（不读库就能判，正常调用不该出现，可单独计数、不计入我方可用性），
+`INVALID_ARGUMENT` 是**读到业务状态/容量后才不允许**（库存不足的邻域、桶数会把 Redis 打死）。
+详见 [ADR-0010](docs/adr/0010-validation-in-proto.md)。
 
 ### 3.5 观测：指标、链路、日志各司其职
 
@@ -303,17 +322,20 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
 
 | 层 | 命令 | 覆盖 |
 | --- | --- | --- |
-| 单元 | `make test` | 合批、桶脚本参数、错误映射、日志脱敏、压测工具解析与泄漏判定、分区边界解析与滚动计划 |
+| 单元 | `make test` | 合批、桶脚本参数、错误映射、日志脱敏、参数校验（注解生效 + 20 个 RPC 零值必拒 + 嵌套路径）、压测工具解析与泄漏判定、分区边界解析与滚动计划 |
 | 集成 | `make test-integration` | 分区 janitor 连真库：边界接续、幂等、default 告警、DETACH、单实例互斥、无空洞路由；事务 savepoint：坏的一条只回滚自己 |
 | 静态 | `make check` | 文档与 proto 一致性（错误码目录 + openapi 生成物未漂）、gofmt、`go vet` |
-| 契约 | `make test-http` | 52 项 HTTP 断言：主链路、幂等、锁单生命周期、静默期、错误码、查询 |
+| 契约 | `make test-http` | 159 项 HTTP 断言：主链路、幂等、锁单生命周期、静默期、错误码、查询、参数校验（`VALIDATOR` 的 `field`/`hint`） |
 | 容量 | `make load` / `make soak` | 吞吐/分位、reason 分布、收尾对账、泄漏判定（退出码 2/3 可进 CI） |
 
 ## 10. 设计取舍与已知边界
 
 - **kratos v3 只当传输层**：不深入它的 DI 与分层约定，收益集中在"双协议一致 + 中间件复用"；性能不占优，别为性能选它。
 - **不用 Google Wire**：官方已归档，社区 fork 不押注；改用显式装配函数，依赖关系在编译期就看得见。
-- **不用 protovalidate**：校验规则写在 usecase，返回结构化 `FieldError`，错误文案跟着业务走。
+- **用 protovalidate，规则写进 proto**（v0.0.7 起）：形状校验是"消息的性质"，写在消息旁边最不容易漏；
+  配一条反射遍历 20 个 RPC 的测试守"没有 RPC 漏注解"。代价是多两个 BSR 依赖、`hint` 词汇表换成规则 id。
+  不选社区 AOT 生成器（`protoc-gen-easyvalidate`）的理由不是性能，而是"生成器进构建链"的耦合风险与 v0.2.x 的成熟度；
+  注解是两家共同资产，将来要换只改适配器一个函数。见 [ADR-0010](docs/adr/0010-validation-in-proto.md)。
 - **不引入 grpc-gateway**：kratos 自带 protojson HTTP 编解码，少一层转换。
 - **单机验证口径**：服务、PG、Redis、压测工具同机，容量数字偏保守；未做多机、跨 AZ 验证。
 - **观测栈边界**：未含 cAdvisor / node_exporter，宿主与容器资源指标不在看板内；Promtail 可由 Grafana Alloy 接替。
@@ -339,6 +361,7 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
 - `v0.0.3` — 明细表月分区自动滚动（janitor），带 9 项集成测试与压测期间的 DDL 验证。
 - `v0.0.4` — 可运维性补丁：accesslog 在 panic 时也留日志、批量建库存逐条 SAVEPOINT、`make check`（openapi 漂移 + gofmt + vet）、`kratos.StopTimeout(15s)`、版本号改为 ldflags 注入。
 - `v0.0.5` — OpenAPI 改由 proto 注解 + `protoc-gen-openapiv2` 生成（ADR-0005），`make openapi-check` 用重生成 + diff 守漂移。
+- `v0.0.7` — 请求形状校验迁进 proto：`(buf.validate.field)` 注解 + protovalidate 适配器，新增 `400 VALIDATOR` 与 `metadata.hint`，删掉 service 层 42 处 `requireX`，补 20 个 RPC 的零值必拒测试与 17 项冒烟断言（ADR-0010）。
 - `v0.0.6` — 契约与语义收敛：对外只暴露 `sq`、`AdjustInventory` 收绝对值 + 版本 CAS、商家编辑库存 `SetInventoryQuantity`（关闸 → 屏障 → 结清 → 写绝对值，加货走直改）、桶卖空后的收拢回落与 `SOLD_OUT` 短路、扣减成功只回 `200 + request_no`、补两个临界用例（1+1 扣 2、10+10 扣 15）。
 
 ## 文档

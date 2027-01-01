@@ -12,6 +12,8 @@ LDFLAGS := -X main.version=$(VERSION)
 # （protoc-gen-openapiv2 的 options）。用 go list -m 现取，避免把机器路径写死。
 KRATOS ?= $(shell $(GO) list -m -f '{{.Dir}}' github.com/go-kratos/kratos/v3 2>/dev/null)
 GATEWAY ?= $(shell $(GO) list -m -f '{{.Dir}}' github.com/grpc-ecosystem/grpc-gateway/v2 2>/dev/null)
+# third_party/buf/validate：protovalidate(v1.3.0) 的注解定义，随仓库走。
+# 只为生成期需要；运行期读注解的是 buf.build/go/protovalidate + BSR 生成的 Go 包。
 # json_names_for_fields=false：文档里的字段与 path 参数都用 proto 原名。
 # 若改成 true，path 参数会被写成 {inventoryId}，与真实路由 {inventory_id} 对不上。
 OPENAPI_OPTS := json_names_for_fields=false,allow_merge=true,merge_file_name=openapi,openapi_naming_strategy=simple,disable_default_errors=true
@@ -76,17 +78,17 @@ proto: ## 重生成 api（pb / grpc / http）与 docs/openapi.json
 	@test -n "$(GATEWAY)" || (echo "需要 GATEWAY=<grpc-gateway v2 module dir>" && exit 1)
 	@command -v protoc-gen-openapiv2 >/dev/null || \
 		(echo "缺 protoc-gen-openapiv2：go install github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2@v2.28.0" && exit 1)
-	protoc -I api -I "$(KRATOS)/third_party" -I "$(GATEWAY)" \
+	protoc -I api -I third_party -I "$(KRATOS)/third_party" -I "$(GATEWAY)" \
 		--go_out=paths=source_relative:api \
 		--go-grpc_out=paths=source_relative:api \
 		--go-grpc_opt=require_unimplemented_servers=false \
 		--go-http_out=paths=source_relative:api \
 		api/inventory/v1/inventory.proto
 	# 错误目录单独生成（它没有 RPC，不需要 grpc/http 产物）
-	protoc -I api -I "$(KRATOS)/third_party" --go_out=paths=source_relative:api api/inventory/v1/errors.proto
+	protoc -I api -I third_party -I "$(KRATOS)/third_party" --go_out=paths=source_relative:api api/inventory/v1/errors.proto
 	# OpenAPI 也是生成物：接口语义、header 契约、错误响应 schema 全在 proto 注解里。
 	# 两个 proto 一起喂进去（allow_merge），Error / ErrorReason 才会落进 definitions。
-	protoc -I api -I "$(KRATOS)/third_party" -I "$(GATEWAY)" \
+	protoc -I api -I third_party -I "$(KRATOS)/third_party" -I "$(GATEWAY)" \
 		--openapiv2_out=docs --openapiv2_opt=$(OPENAPI_OPTS) \
 		api/inventory/v1/inventory.proto api/inventory/v1/errors.proto
 	@mv docs/openapi.swagger.json docs/openapi.json

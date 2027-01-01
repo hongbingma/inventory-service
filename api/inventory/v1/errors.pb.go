@@ -84,6 +84,13 @@ const (
 	// 与 INSUFFICIENT_STOCK(412) 分开：412 是"这一单要得太多"，换小单可能成；
 	// 售完是"这个 SKU 一件都没了"，让调用方据此把商品置灰，而不是继续重试。
 	ErrorReason_ERROR_REASON_SOLD_OUT ErrorReason = 1017
+	// 请求形状违反契约（必填缺失、越界、超长、批量过大） | 按 metadata.field 改参数后重发 | 所有 RPC
+	// 理想值为 0：落了就是调用方没按约定传参，所以它单独一个 reason 维度，便于计数与告警。
+	// 与 INVALID_ARGUMENT(1007) 分开：1007 是"读到业务状态后才发现不允许"（需要看库/权限/版本），
+	// 这条是"不读库就能判"的纯形状问题。两者混在一个 reason 里，统计口径就糊了。
+	// metadata: field（点号路径，如 items[2].sq）、hint（机器可读短码，如 must_be_positive）。
+	// message 保持一句通用话术，不进契约。
+	ErrorReason_ERROR_REASON_VALIDATOR ErrorReason = 1018
 )
 
 // Enum value maps for ErrorReason.
@@ -107,6 +114,7 @@ var (
 		1015: "ERROR_REASON_TIMEOUT",
 		1016: "ERROR_REASON_STALE_VERSION",
 		1017: "ERROR_REASON_SOLD_OUT",
+		1018: "ERROR_REASON_VALIDATOR",
 	}
 	ErrorReason_value = map[string]int32{
 		"ERROR_REASON_UNSPECIFIED":        0,
@@ -127,6 +135,7 @@ var (
 		"ERROR_REASON_TIMEOUT":            1015,
 		"ERROR_REASON_STALE_VERSION":      1016,
 		"ERROR_REASON_SOLD_OUT":           1017,
+		"ERROR_REASON_VALIDATOR":          1018,
 	}
 )
 
@@ -245,7 +254,7 @@ const file_inventory_v1_errors_proto_rawDesc = "" +
 	"\bmetadata\x18\x04 \x03(\v2!.inventory.v1.Error.MetadataEntryR\bmetadata\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*\xca\x05\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*\xed\x05\n" +
 	"\vErrorReason\x12\x1c\n" +
 	"\x18ERROR_REASON_UNSPECIFIED\x10\x00\x12*\n" +
 	"\x1fERROR_REASON_INSUFFICIENT_STOCK\x10\xe9\a\x1a\x04\xa8E\x9c\x03\x12%\n" +
@@ -264,7 +273,8 @@ const file_inventory_v1_errors_proto_rawDesc = "" +
 	"\x1aERROR_REASON_CLIENT_CLOSED\x10\xf6\a\x1a\x04\xa8E\xf3\x03\x12\x1f\n" +
 	"\x14ERROR_REASON_TIMEOUT\x10\xf7\a\x1a\x04\xa8E\xf8\x03\x12%\n" +
 	"\x1aERROR_REASON_STALE_VERSION\x10\xf8\a\x1a\x04\xa8E\x99\x03\x12 \n" +
-	"\x15ERROR_REASON_SOLD_OUT\x10\xf9\a\x1a\x04\xa8E\x99\x03\x1a\x04\xa0E\xf4\x03B=Z;github.com/hongbingma/inventory-service/api/inventory/v1;v1b\x06proto3"
+	"\x15ERROR_REASON_SOLD_OUT\x10\xf9\a\x1a\x04\xa8E\x99\x03\x12!\n" +
+	"\x16ERROR_REASON_VALIDATOR\x10\xfa\a\x1a\x04\xa8E\x90\x03\x1a\x04\xa0E\xf4\x03B=Z;github.com/hongbingma/inventory-service/api/inventory/v1;v1b\x06proto3"
 
 var (
 	file_inventory_v1_errors_proto_rawDescOnce sync.Once

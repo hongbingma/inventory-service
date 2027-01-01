@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package inventory.v1;
 
+import "buf/validate/validate.proto";
 import "google/api/annotations.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
 
@@ -1381,11 +1382,11 @@ enum DeductionPath {
 }
 
 message DeductRequest {
-  int64 tenant_id = 1;
-  int64 sku_id = 2;
-  int64 warehouse_id = 3;
-  int64 quantity = 4;
-  string order_no = 5;
+  int64 tenant_id = 1 [(buf.validate.field).int64.gt = 0];
+  int64 sku_id = 2 [(buf.validate.field).int64.gt = 0];
+  int64 warehouse_id = 3 [(buf.validate.field).int64.gt = 0];
+  int64 quantity = 4 [(buf.validate.field).int64 = {gte: 1, lte: 1000000}];
+  string order_no = 5 [(buf.validate.field).string = {min_len: 1, max_len: 64}];
 }
 
 // 扣减成功就是"这笔订单的货已经记账"，所以成功只给 200 + request_no 回显。
@@ -1404,8 +1405,8 @@ message DeductReply {
 }
 
 message ConfirmRequest {
-  string order_no = 1;
-  string deduction_request_no = 2;
+  string order_no = 1 [(buf.validate.field).string.max_len = 64];
+  string deduction_request_no = 2 [(buf.validate.field).string = {min_len: 1, max_len: 64}];
 }
 
 message ConfirmReply {
@@ -1414,8 +1415,8 @@ message ConfirmReply {
 }
 
 message RollbackRequest {
-  string order_no = 1;
-  string deduction_request_no = 2;
+  string order_no = 1 [(buf.validate.field).string.max_len = 64];
+  string deduction_request_no = 2 [(buf.validate.field).string = {min_len: 1, max_len: 64}];
 }
 
 message RollbackReply {
@@ -1424,9 +1425,9 @@ message RollbackReply {
 }
 
 message LockRequest {
-  int64 inventory_id = 1;
-  int64 lock_quantity = 2;
-  int64 bucket_size = 3;
+  int64 inventory_id = 1 [(buf.validate.field).int64.gt = 0];
+  int64 lock_quantity = 2 [(buf.validate.field).int64.gt = 0];
+  int64 bucket_size = 3 [(buf.validate.field).int64.gte = 0];
 }
 
 message LockReply {
@@ -1435,7 +1436,7 @@ message LockReply {
 }
 
 message GetRequest {
-  int64 inventory_id = 1;
+  int64 inventory_id = 1 [(buf.validate.field).int64.gt = 0];
 }
 
 // 1 active / 0 closed / 2 reclaimed
@@ -1447,7 +1448,7 @@ enum LockOrderStatus {
 }
 
 message CloseLockOrderRequest {
-  int64 lock_order_id = 1;
+  int64 lock_order_id = 1 [(buf.validate.field).int64.gt = 0];
   // true = 声明这单要交接：自动回收跳过它，等人工 handoff
   bool hold_for_handoff = 2;
 }
@@ -1461,7 +1462,7 @@ message CloseLockOrderReply {
 }
 
 message ReclaimLockOrderRequest {
-  int64 lock_order_id = 1;
+  int64 lock_order_id = 1 [(buf.validate.field).int64.gt = 0];
 }
 
 message ReclaimLockOrderReply {
@@ -1472,8 +1473,8 @@ message ReclaimLockOrderReply {
 }
 
 message HandoffLockOrderRequest {
-  int64 lock_order_id = 1;
-  int64 bucket_size = 2;
+  int64 lock_order_id = 1 [(buf.validate.field).int64.gt = 0];
+  int64 bucket_size = 2 [(buf.validate.field).int64.gte = 0];
 }
 
 message HandoffLockOrderReply {
@@ -1483,7 +1484,7 @@ message HandoffLockOrderReply {
 }
 
 message RebuildBucketsRequest {
-  int64 lock_order_id = 1;
+  int64 lock_order_id = 1 [(buf.validate.field).int64.gt = 0];
 }
 
 message RebuildBucketsReply {
@@ -1520,7 +1521,7 @@ message ReconcileFinding {
 }
 
 message ReconcileLockOrderRequest {
-  int64 lock_order_id = 1;
+  int64 lock_order_id = 1 [(buf.validate.field).int64.gt = 0];
 }
 
 message ReconcileLockOrderReply {
@@ -1535,7 +1536,7 @@ message ReconcileLockOrderReply {
 }
 
 message ReconcileInventoryRequest {
-  int64 inventory_id = 1;
+  int64 inventory_id = 1 [(buf.validate.field).int64.gt = 0];
 }
 
 // ReconcileInventoryReply 是**运维面**回执：这里才允许出现四个记账量。
@@ -1567,11 +1568,11 @@ message AutoLockPlan {
 }
 
 message CreateAutoLockPlanRequest {
-  int64 inventory_id = 1;
-  int64 lock_quantity = 2;
-  int64 bucket_size = 3;
+  int64 inventory_id = 1 [(buf.validate.field).int64.gt = 0];
+  int64 lock_quantity = 2 [(buf.validate.field).int64.gt = 0];
+  int64 bucket_size = 3 [(buf.validate.field).int64.gte = 0];
   // 执行周期，下限 60s（排期锁是给"每天/每小时划拨"用的）
-  int32 interval_seconds = 4;
+  int32 interval_seconds = 4 [(buf.validate.field).int32 = {gte: 60, lte: 2592000}];
   bool enabled = 5;
 }
 
@@ -1580,7 +1581,7 @@ message CreateAutoLockPlanReply {
 }
 
 message ListAutoLockPlansRequest {
-  int32 limit = 1;
+  int32 limit = 1 [(buf.validate.field).int32 = {gte: 0, lte: 500}];
 }
 
 message ListAutoLockPlansReply {
@@ -1598,10 +1599,10 @@ message AddInventoryItem {
 }
 
 message AddInventoryRequest {
-  int64 tenant_id = 1;
-  int64 sku_id = 2;
-  int64 warehouse_id = 3;
-  int64 sq = 4;
+  int64 tenant_id = 1 [(buf.validate.field).int64.gt = 0];
+  int64 sku_id = 2 [(buf.validate.field).int64.gt = 0];
+  int64 warehouse_id = 3 [(buf.validate.field).int64.gt = 0];
+  int64 sq = 4 [(buf.validate.field).int64.gte = 0];
   reserved 5;
   reserved "wq";
 }
@@ -1616,7 +1617,7 @@ message AddInventoryReply {
 }
 
 message BatchAddInventoryRequest {
-  repeated AddInventoryItem items = 1;
+  repeated AddInventoryItem items = 1 [(buf.validate.field).repeated = {min_items: 1, max_items: 200}];
 }
 
 message BatchAddOutcome {
@@ -1633,7 +1634,7 @@ message BatchAddInventoryReply {
 }
 
 message BatchGetInventoryRequest {
-  repeated int64 inventory_ids = 1;
+  repeated int64 inventory_ids = 1 [(buf.validate.field).repeated = {min_items: 1, max_items: 200, items: {int64: {gt: 0}}}];
 }
 
 message BatchGetInventoryReply {
@@ -1651,17 +1652,17 @@ message BatchGetInventoryReply {
 // 只允许改 sq 一个量：wq/oq/lq 是记账量，改它们等于伪造"已扣未确认"与"已预锁"，
 // 会直接破坏 sq+wq+oq=T 的守恒。需要修正记账量请走对账（Reconcile）与回收。
 message AdjustInventoryRequest {
-  int64 inventory_id = 1;
+  int64 inventory_id = 1 [(buf.validate.field).int64.gt = 0];
   // 操作人（工号/邮箱），审计必填
-  string operator = 2;
+  string operator = 2 [(buf.validate.field).string = {min_len: 1, max_len: 64}];
   // 调整原因，审计必填；对账发现差异时靠它追责
-  string reason = 3;
+  string reason = 3 [(buf.validate.field).string = {min_len: 1, max_len: 200}];
   reserved 4, 5, 6, 7;
   reserved "sq_delta", "wq_delta", "oq_delta", "lq_delta";
   // 调整后的可售量（绝对值，必须 >= 0）
-  int64 target_sq = 8;
+  int64 target_sq = 8 [(buf.validate.field).int64 = {gte: 0, lte: 1000000000}];
   // 期望的库存版本号。0 = 不带 CAS（仅限人工应急），非 0 时与当前版本不一致返回 409。
-  int64 expected_version = 9;
+  int64 expected_version = 9 [(buf.validate.field).int64 = {gte: 0, lte: 1099511627776}];
 }
 
 message AdjustInventoryReply {
@@ -1679,13 +1680,13 @@ message AdjustInventoryReply {
 
 // SetInventoryQuantityRequest 是"商家编辑库存"：只收目标可售量 + 版本号。
 message SetInventoryQuantityRequest {
-  int64 inventory_id = 1;
+  int64 inventory_id = 1 [(buf.validate.field).int64.gt = 0];
   // 只允许改这一个量。预锁、在途明细由服务端自己清，调用方不用（也不该）知道。
-  int64 target_sq = 2;
+  int64 target_sq = 2 [(buf.validate.field).int64 = {gte: 0, lte: 1000000000}];
   // 读到的 version；0 = 不做 CAS（人工应急）。非 0 且对不上 -> 409 STALE_VERSION。
-  int64 expected_version = 3;
-  string operator = 4;
-  string reason = 5;
+  int64 expected_version = 3 [(buf.validate.field).int64 = {gte: 0, lte: 1099511627776}];
+  string operator = 4 [(buf.validate.field).string = {min_len: 1, max_len: 64}];
+  string reason = 5 [(buf.validate.field).string = {min_len: 1, max_len: 200}];
 }
 
 // SetQuantityMode 告诉你"这次编辑走的是哪条路"，因为它对线上流量的影响完全不同：
@@ -1713,7 +1714,7 @@ message SetInventoryQuantityReply {
 }
 
 message MergeInventoryRequest {
-  int64 inventory_id = 1;
+  int64 inventory_id = 1 [(buf.validate.field).int64.gt = 0];
 }
 
 message MergeOutcome {
@@ -1731,7 +1732,7 @@ message MergeInventoryReply {
 
 message RecycleInventoryRequest {
   // 0 表示"所有库存"；非 0 只收该库存下的锁单
-  int64 inventory_id = 1;
+  int64 inventory_id = 1 [(buf.validate.field).int64.gte = 0];
   int64 released = 2;
 }
 

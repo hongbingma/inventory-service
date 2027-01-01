@@ -7,6 +7,7 @@
 package v1
 
 import (
+	_ "buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
 	_ "github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2/options"
 	_ "google.golang.org/genproto/googleapis/api/annotations"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
@@ -3058,67 +3059,67 @@ var File_inventory_v1_inventory_proto protoreflect.FileDescriptor
 
 const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\n" +
-	"\x1cinventory/v1/inventory.proto\x12\finventory.v1\x1a\x1cgoogle/api/annotations.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\x9d\x01\n" +
-	"\rDeductRequest\x12\x1b\n" +
-	"\ttenant_id\x18\x01 \x01(\x03R\btenantId\x12\x15\n" +
-	"\x06sku_id\x18\x02 \x01(\x03R\x05skuId\x12!\n" +
-	"\fwarehouse_id\x18\x03 \x01(\x03R\vwarehouseId\x12\x1a\n" +
-	"\bquantity\x18\x04 \x01(\x03R\bquantity\x12\x19\n" +
-	"\border_no\x18\x05 \x01(\tR\aorderNo\"Y\n" +
+	"\x1cinventory/v1/inventory.proto\x12\finventory.v1\x1a\x1bbuf/validate/validate.proto\x1a\x1cgoogle/api/annotations.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\xd0\x01\n" +
+	"\rDeductRequest\x12$\n" +
+	"\ttenant_id\x18\x01 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\btenantId\x12\x1e\n" +
+	"\x06sku_id\x18\x02 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\x05skuId\x12*\n" +
+	"\fwarehouse_id\x18\x03 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\vwarehouseId\x12'\n" +
+	"\bquantity\x18\x04 \x01(\x03B\v\xbaH\b\"\x06\x18\xc0\x84=(\x01R\bquantity\x12$\n" +
+	"\border_no\x18\x05 \x01(\tB\t\xbaH\x06r\x04\x10\x01\x18@R\aorderNo\"Y\n" +
 	"\vDeductReply\x12\x1d\n" +
 	"\n" +
-	"request_no\x18\x01 \x01(\tR\trequestNoJ\x04\b\x02\x10\x03J\x04\b\x03\x10\x04J\x04\b\x04\x10\x05R\x04pathR\bquantityR\tremaining\"]\n" +
-	"\x0eConfirmRequest\x12\x19\n" +
-	"\border_no\x18\x01 \x01(\tR\aorderNo\x120\n" +
-	"\x14deduction_request_no\x18\x02 \x01(\tR\x12deductionRequestNo\"I\n" +
+	"request_no\x18\x01 \x01(\tR\trequestNoJ\x04\b\x02\x10\x03J\x04\b\x03\x10\x04J\x04\b\x04\x10\x05R\x04pathR\bquantityR\tremaining\"q\n" +
+	"\x0eConfirmRequest\x12\"\n" +
+	"\border_no\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18@R\aorderNo\x12;\n" +
+	"\x14deduction_request_no\x18\x02 \x01(\tB\t\xbaH\x06r\x04\x10\x01\x18@R\x12deductionRequestNo\"I\n" +
 	"\fConfirmReply\x12\x1d\n" +
 	"\n" +
 	"request_no\x18\x01 \x01(\tR\trequestNo\x12\x1a\n" +
-	"\bquantity\x18\x02 \x01(\x03R\bquantity\"^\n" +
-	"\x0fRollbackRequest\x12\x19\n" +
-	"\border_no\x18\x01 \x01(\tR\aorderNo\x120\n" +
-	"\x14deduction_request_no\x18\x02 \x01(\tR\x12deductionRequestNo\"J\n" +
+	"\bquantity\x18\x02 \x01(\x03R\bquantity\"r\n" +
+	"\x0fRollbackRequest\x12\"\n" +
+	"\border_no\x18\x01 \x01(\tB\a\xbaH\x04r\x02\x18@R\aorderNo\x12;\n" +
+	"\x14deduction_request_no\x18\x02 \x01(\tB\t\xbaH\x06r\x04\x10\x01\x18@R\x12deductionRequestNo\"J\n" +
 	"\rRollbackReply\x12\x1d\n" +
 	"\n" +
 	"request_no\x18\x01 \x01(\tR\trequestNo\x12\x1a\n" +
-	"\bquantity\x18\x02 \x01(\x03R\bquantity\"v\n" +
-	"\vLockRequest\x12!\n" +
-	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\x12#\n" +
-	"\rlock_quantity\x18\x02 \x01(\x03R\flockQuantity\x12\x1f\n" +
-	"\vbucket_size\x18\x03 \x01(\x03R\n" +
+	"\bquantity\x18\x02 \x01(\x03R\bquantity\"\x91\x01\n" +
+	"\vLockRequest\x12*\n" +
+	"\finventory_id\x18\x01 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\vinventoryId\x12,\n" +
+	"\rlock_quantity\x18\x02 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\flockQuantity\x12(\n" +
+	"\vbucket_size\x18\x03 \x01(\x03B\a\xbaH\x04\"\x02(\x00R\n" +
 	"bucketSize\"T\n" +
 	"\tLockReply\x12\"\n" +
 	"\rlock_order_id\x18\x01 \x01(\x03R\vlockOrderId\x12#\n" +
-	"\rlock_quantity\x18\x02 \x01(\x03R\flockQuantity\"/\n" +
+	"\rlock_quantity\x18\x02 \x01(\x03R\flockQuantity\"8\n" +
 	"\n" +
-	"GetRequest\x12!\n" +
-	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\"e\n" +
-	"\x15CloseLockOrderRequest\x12\"\n" +
-	"\rlock_order_id\x18\x01 \x01(\x03R\vlockOrderId\x12(\n" +
+	"GetRequest\x12*\n" +
+	"\finventory_id\x18\x01 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\vinventoryId\"n\n" +
+	"\x15CloseLockOrderRequest\x12+\n" +
+	"\rlock_order_id\x18\x01 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\vlockOrderId\x12(\n" +
 	"\x10hold_for_handoff\x18\x02 \x01(\bR\x0eholdForHandoff\"\xea\x01\n" +
 	"\x13CloseLockOrderReply\x12\"\n" +
 	"\rlock_order_id\x18\x01 \x01(\x03R\vlockOrderId\x125\n" +
 	"\x06status\x18\x02 \x01(\x0e2\x1d.inventory.v1.LockOrderStatusR\x06status\x12#\n" +
 	"\rlock_quantity\x18\x03 \x01(\x03R\flockQuantity\x12)\n" +
 	"\x10settled_quantity\x18\x04 \x01(\x03R\x0fsettledQuantity\x12(\n" +
-	"\x10hold_for_handoff\x18\x05 \x01(\bR\x0eholdForHandoff\"=\n" +
-	"\x17ReclaimLockOrderRequest\x12\"\n" +
-	"\rlock_order_id\x18\x01 \x01(\x03R\vlockOrderId\"\xb6\x01\n" +
+	"\x10hold_for_handoff\x18\x05 \x01(\bR\x0eholdForHandoff\"F\n" +
+	"\x17ReclaimLockOrderRequest\x12+\n" +
+	"\rlock_order_id\x18\x01 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\vlockOrderId\"\xb6\x01\n" +
 	"\x15ReclaimLockOrderReply\x12\"\n" +
 	"\rlock_order_id\x18\x01 \x01(\x03R\vlockOrderId\x12)\n" +
 	"\x10settled_quantity\x18\x02 \x01(\x03R\x0fsettledQuantity\x12+\n" +
 	"\x11released_quantity\x18\x03 \x01(\x03R\x10releasedQuantity\x12!\n" +
-	"\fremaining_lq\x18\x04 \x01(\x03R\vremainingLq\"^\n" +
-	"\x17HandoffLockOrderRequest\x12\"\n" +
-	"\rlock_order_id\x18\x01 \x01(\x03R\vlockOrderId\x12\x1f\n" +
-	"\vbucket_size\x18\x02 \x01(\x03R\n" +
+	"\fremaining_lq\x18\x04 \x01(\x03R\vremainingLq\"p\n" +
+	"\x17HandoffLockOrderRequest\x12+\n" +
+	"\rlock_order_id\x18\x01 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\vlockOrderId\x12(\n" +
+	"\vbucket_size\x18\x02 \x01(\x03B\a\xbaH\x04\"\x02(\x00R\n" +
 	"bucketSize\"\x98\x01\n" +
 	"\x15HandoffLockOrderReply\x12+\n" +
 	"\x12from_lock_order_id\x18\x01 \x01(\x03R\x0ffromLockOrderId\x12'\n" +
 	"\x10to_lock_order_id\x18\x02 \x01(\x03R\rtoLockOrderId\x12)\n" +
-	"\x10carried_quantity\x18\x03 \x01(\x03R\x0fcarriedQuantity\";\n" +
-	"\x15RebuildBucketsRequest\x12\"\n" +
-	"\rlock_order_id\x18\x01 \x01(\x03R\vlockOrderId\"z\n" +
+	"\x10carried_quantity\x18\x03 \x01(\x03R\x0fcarriedQuantity\"D\n" +
+	"\x15RebuildBucketsRequest\x12+\n" +
+	"\rlock_order_id\x18\x01 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\vlockOrderId\"z\n" +
 	"\x13RebuildBucketsReply\x12\"\n" +
 	"\rlock_order_id\x18\x01 \x01(\x03R\vlockOrderId\x12\x18\n" +
 	"\abuckets\x18\x02 \x01(\x05R\abuckets\x12%\n" +
@@ -3131,9 +3132,9 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\x04code\x18\x01 \x01(\tR\x04code\x12\x16\n" +
 	"\x06detail\x18\x02 \x01(\tR\x06detail\x12\x1a\n" +
 	"\bexpected\x18\x03 \x01(\x03R\bexpected\x12\x16\n" +
-	"\x06actual\x18\x04 \x01(\x03R\x06actual\"?\n" +
-	"\x19ReconcileLockOrderRequest\x12\"\n" +
-	"\rlock_order_id\x18\x01 \x01(\x03R\vlockOrderId\"\xc5\x02\n" +
+	"\x06actual\x18\x04 \x01(\x03R\x06actual\"H\n" +
+	"\x19ReconcileLockOrderRequest\x12+\n" +
+	"\rlock_order_id\x18\x01 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\vlockOrderId\"\xc5\x02\n" +
 	"\x17ReconcileLockOrderReply\x12\"\n" +
 	"\rlock_order_id\x18\x01 \x01(\x03R\vlockOrderId\x12\x0e\n" +
 	"\x02ok\x18\x02 \x01(\bR\x02ok\x12:\n" +
@@ -3142,9 +3143,9 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\x10settled_quantity\x18\x05 \x01(\x03R\x0fsettledQuantity\x12#\n" +
 	"\rlock_quantity\x18\x06 \x01(\x03R\flockQuantity\x12)\n" +
 	"\x10bucket_remaining\x18\a \x01(\x03R\x0fbucketRemaining\x12\x16\n" +
-	"\x06status\x18\b \x01(\x05R\x06status\">\n" +
-	"\x19ReconcileInventoryRequest\x12!\n" +
-	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\"\x8a\x02\n" +
+	"\x06status\x18\b \x01(\x05R\x06status\"G\n" +
+	"\x19ReconcileInventoryRequest\x12*\n" +
+	"\finventory_id\x18\x01 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\vinventoryId\"\x8a\x02\n" +
 	"\x17ReconcileInventoryReply\x12!\n" +
 	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\x12\x0e\n" +
 	"\x02ok\x18\x02 \x01(\bR\x02ok\x12\x0e\n" +
@@ -3170,37 +3171,38 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\x12last_lock_order_id\x18\t \x01(\x03R\x0flastLockOrderId\x12\x1d\n" +
 	"\n" +
 	"last_error\x18\n" +
-	" \x01(\tR\tlastError\"\xc9\x01\n" +
-	"\x19CreateAutoLockPlanRequest\x12!\n" +
-	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\x12#\n" +
-	"\rlock_quantity\x18\x02 \x01(\x03R\flockQuantity\x12\x1f\n" +
-	"\vbucket_size\x18\x03 \x01(\x03R\n" +
-	"bucketSize\x12)\n" +
-	"\x10interval_seconds\x18\x04 \x01(\x05R\x0fintervalSeconds\x12\x18\n" +
+	" \x01(\tR\tlastError\"\xf2\x01\n" +
+	"\x19CreateAutoLockPlanRequest\x12*\n" +
+	"\finventory_id\x18\x01 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\vinventoryId\x12,\n" +
+	"\rlock_quantity\x18\x02 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\flockQuantity\x12(\n" +
+	"\vbucket_size\x18\x03 \x01(\x03B\a\xbaH\x04\"\x02(\x00R\n" +
+	"bucketSize\x127\n" +
+	"\x10interval_seconds\x18\x04 \x01(\x05B\f\xbaH\t\x1a\a\x18\x80\x9a\x9e\x01(<R\x0fintervalSeconds\x12\x18\n" +
 	"\aenabled\x18\x05 \x01(\bR\aenabled\"I\n" +
 	"\x17CreateAutoLockPlanReply\x12.\n" +
-	"\x04plan\x18\x01 \x01(\v2\x1a.inventory.v1.AutoLockPlanR\x04plan\"0\n" +
-	"\x18ListAutoLockPlansRequest\x12\x14\n" +
-	"\x05limit\x18\x01 \x01(\x05R\x05limit\"J\n" +
+	"\x04plan\x18\x01 \x01(\v2\x1a.inventory.v1.AutoLockPlanR\x04plan\"<\n" +
+	"\x18ListAutoLockPlansRequest\x12 \n" +
+	"\x05limit\x18\x01 \x01(\x05B\n" +
+	"\xbaH\a\x1a\x05\x18\xf4\x03(\x00R\x05limit\"J\n" +
 	"\x16ListAutoLockPlansReply\x120\n" +
 	"\x05plans\x18\x01 \x03(\v2\x1a.inventory.v1.AutoLockPlanR\x05plans\"\x83\x01\n" +
 	"\x10AddInventoryItem\x12\x1b\n" +
 	"\ttenant_id\x18\x01 \x01(\x03R\btenantId\x12\x15\n" +
 	"\x06sku_id\x18\x02 \x01(\x03R\x05skuId\x12!\n" +
 	"\fwarehouse_id\x18\x03 \x01(\x03R\vwarehouseId\x12\x0e\n" +
-	"\x02sq\x18\x04 \x01(\x03R\x02sqJ\x04\b\x05\x10\x06R\x02wq\"\x86\x01\n" +
-	"\x13AddInventoryRequest\x12\x1b\n" +
-	"\ttenant_id\x18\x01 \x01(\x03R\btenantId\x12\x15\n" +
-	"\x06sku_id\x18\x02 \x01(\x03R\x05skuId\x12!\n" +
-	"\fwarehouse_id\x18\x03 \x01(\x03R\vwarehouseId\x12\x0e\n" +
-	"\x02sq\x18\x04 \x01(\x03R\x02sqJ\x04\b\x05\x10\x06R\x02wq\"\x98\x01\n" +
+	"\x02sq\x18\x04 \x01(\x03R\x02sqJ\x04\b\x05\x10\x06R\x02wq\"\xaa\x01\n" +
+	"\x13AddInventoryRequest\x12$\n" +
+	"\ttenant_id\x18\x01 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\btenantId\x12\x1e\n" +
+	"\x06sku_id\x18\x02 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\x05skuId\x12*\n" +
+	"\fwarehouse_id\x18\x03 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\vwarehouseId\x12\x17\n" +
+	"\x02sq\x18\x04 \x01(\x03B\a\xbaH\x04\"\x02(\x00R\x02sqJ\x04\b\x05\x10\x06R\x02wq\"\x98\x01\n" +
 	"\x11AddInventoryReply\x12!\n" +
 	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\x12\x18\n" +
 	"\acreated\x18\x02 \x01(\bR\acreated\x12\x0e\n" +
 	"\x02sq\x18\x03 \x01(\x03R\x02sq\x12\x18\n" +
-	"\aversion\x18\a \x01(\x03R\aversionJ\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\x06\x10\aR\x02wqR\x02oqR\x02lq\"P\n" +
-	"\x18BatchAddInventoryRequest\x124\n" +
-	"\x05items\x18\x01 \x03(\v2\x1e.inventory.v1.AddInventoryItemR\x05items\"d\n" +
+	"\aversion\x18\a \x01(\x03R\aversionJ\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\x06\x10\aR\x02wqR\x02oqR\x02lq\"]\n" +
+	"\x18BatchAddInventoryRequest\x12A\n" +
+	"\x05items\x18\x01 \x03(\v2\x1e.inventory.v1.AddInventoryItemB\v\xbaH\b\x92\x01\x05\b\x01\x10\xc8\x01R\x05items\"d\n" +
 	"\x0fBatchAddOutcome\x12!\n" +
 	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\x12\x18\n" +
 	"\acreated\x18\x02 \x01(\bR\acreated\x12\x14\n" +
@@ -3208,32 +3210,36 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\x16BatchAddInventoryReply\x129\n" +
 	"\boutcomes\x18\x01 \x03(\v2\x1d.inventory.v1.BatchAddOutcomeR\boutcomes\x12#\n" +
 	"\rcreated_count\x18\x02 \x01(\x05R\fcreatedCount\x12%\n" +
-	"\x0eexisting_count\x18\x03 \x01(\x05R\rexistingCount\"?\n" +
-	"\x18BatchGetInventoryRequest\x12#\n" +
-	"\rinventory_ids\x18\x01 \x03(\x03R\finventoryIds\"s\n" +
+	"\x0eexisting_count\x18\x03 \x01(\x05R\rexistingCount\"R\n" +
+	"\x18BatchGetInventoryRequest\x126\n" +
+	"\rinventory_ids\x18\x01 \x03(\x03B\x11\xbaH\x0e\x92\x01\v\b\x01\x10\xc8\x01\"\x04\"\x02 \x00R\finventoryIds\"s\n" +
 	"\x16BatchGetInventoryReply\x128\n" +
 	"\vinventories\x18\x01 \x03(\v2\x16.inventory.v1.GetReplyR\vinventories\x12\x1f\n" +
 	"\vmissing_ids\x18\x02 \x03(\x03R\n" +
-	"missingIds\"\xf7\x01\n" +
-	"\x16AdjustInventoryRequest\x12!\n" +
-	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\x12\x1a\n" +
-	"\boperator\x18\x02 \x01(\tR\boperator\x12\x16\n" +
-	"\x06reason\x18\x03 \x01(\tR\x06reason\x12\x1b\n" +
-	"\ttarget_sq\x18\b \x01(\x03R\btargetSq\x12)\n" +
-	"\x10expected_version\x18\t \x01(\x03R\x0fexpectedVersionJ\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\x06\x10\aJ\x04\b\a\x10\bR\bsq_deltaR\bwq_deltaR\boq_deltaR\blq_delta\"\xcc\x01\n" +
+	"missingIds\"\xb6\x02\n" +
+	"\x16AdjustInventoryRequest\x12*\n" +
+	"\finventory_id\x18\x01 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\vinventoryId\x12%\n" +
+	"\boperator\x18\x02 \x01(\tB\t\xbaH\x06r\x04\x10\x01\x18@R\boperator\x12\"\n" +
+	"\x06reason\x18\x03 \x01(\tB\n" +
+	"\xbaH\ar\x05\x10\x01\x18\xc8\x01R\x06reason\x12*\n" +
+	"\ttarget_sq\x18\b \x01(\x03B\r\xbaH\n" +
+	"\"\b\x18\x80\x94\xeb\xdc\x03(\x00R\btargetSq\x129\n" +
+	"\x10expected_version\x18\t \x01(\x03B\x0e\xbaH\v\"\t\x18\x80\x80\x80\x80\x80 (\x00R\x0fexpectedVersionJ\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\x06\x10\aJ\x04\b\a\x10\bR\bsq_deltaR\bwq_deltaR\boq_deltaR\blq_delta\"\xcc\x01\n" +
 	"\x14AdjustInventoryReply\x12!\n" +
 	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\x12\x0e\n" +
 	"\x02sq\x18\x02 \x01(\x03R\x02sq\x12\x19\n" +
 	"\bsq_delta\x18\x06 \x01(\x03R\asqDelta\x12\x18\n" +
 	"\aversion\x18\n" +
 	" \x01(\x03R\aversionJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\a\x10\bJ\x04\b\b\x10\tJ\x04\b\t\x10\n" +
-	"R\x02wqR\x02oqR\x02lqR\bwq_deltaR\boq_deltaR\blq_delta\"\xbc\x01\n" +
-	"\x1bSetInventoryQuantityRequest\x12!\n" +
-	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\x12\x1b\n" +
-	"\ttarget_sq\x18\x02 \x01(\x03R\btargetSq\x12)\n" +
-	"\x10expected_version\x18\x03 \x01(\x03R\x0fexpectedVersion\x12\x1a\n" +
-	"\boperator\x18\x04 \x01(\tR\boperator\x12\x16\n" +
-	"\x06reason\x18\x05 \x01(\tR\x06reason\"\xa5\x02\n" +
+	"R\x02wqR\x02oqR\x02lqR\bwq_deltaR\boq_deltaR\blq_delta\"\xfb\x01\n" +
+	"\x1bSetInventoryQuantityRequest\x12*\n" +
+	"\finventory_id\x18\x01 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\vinventoryId\x12*\n" +
+	"\ttarget_sq\x18\x02 \x01(\x03B\r\xbaH\n" +
+	"\"\b\x18\x80\x94\xeb\xdc\x03(\x00R\btargetSq\x129\n" +
+	"\x10expected_version\x18\x03 \x01(\x03B\x0e\xbaH\v\"\t\x18\x80\x80\x80\x80\x80 (\x00R\x0fexpectedVersion\x12%\n" +
+	"\boperator\x18\x04 \x01(\tB\t\xbaH\x06r\x04\x10\x01\x18@R\boperator\x12\"\n" +
+	"\x06reason\x18\x05 \x01(\tB\n" +
+	"\xbaH\ar\x05\x10\x01\x18\xc8\x01R\x06reason\"\xa5\x02\n" +
 	"\x19SetInventoryQuantityReply\x12!\n" +
 	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\x12\x0e\n" +
 	"\x02sq\x18\x02 \x01(\x03R\x02sq\x12\x18\n" +
@@ -3241,9 +3247,9 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\x14released_lock_orders\x18\x04 \x01(\x05R\x12releasedLockOrders\x12)\n" +
 	"\x10settled_quantity\x18\x05 \x01(\x03R\x0fsettledQuantity\x12+\n" +
 	"\x11released_quantity\x18\x06 \x01(\x03R\x10releasedQuantity\x121\n" +
-	"\x04mode\x18\a \x01(\x0e2\x1d.inventory.v1.SetQuantityModeR\x04mode\":\n" +
-	"\x15MergeInventoryRequest\x12!\n" +
-	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\"^\n" +
+	"\x04mode\x18\a \x01(\x0e2\x1d.inventory.v1.SetQuantityModeR\x04mode\"C\n" +
+	"\x15MergeInventoryRequest\x12*\n" +
+	"\finventory_id\x18\x01 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\vinventoryId\"^\n" +
 	"\fMergeOutcome\x12\"\n" +
 	"\rlock_order_id\x18\x01 \x01(\x03R\vlockOrderId\x12\x14\n" +
 	"\x05delta\x18\x02 \x01(\x03R\x05delta\x12\x14\n" +
@@ -3253,9 +3259,9 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\vlock_orders\x18\x02 \x01(\x05R\n" +
 	"lockOrders\x12\x14\n" +
 	"\x05delta\x18\x03 \x01(\x03R\x05delta\x126\n" +
-	"\boutcomes\x18\x04 \x03(\v2\x1a.inventory.v1.MergeOutcomeR\boutcomes\"X\n" +
-	"\x17RecycleInventoryRequest\x12!\n" +
-	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\x12\x1a\n" +
+	"\boutcomes\x18\x04 \x03(\v2\x1a.inventory.v1.MergeOutcomeR\boutcomes\"a\n" +
+	"\x17RecycleInventoryRequest\x12*\n" +
+	"\finventory_id\x18\x01 \x01(\x03B\a\xbaH\x04\"\x02(\x00R\vinventoryId\x12\x1a\n" +
 	"\breleased\x18\x02 \x01(\x03R\breleased\"\x80\x01\n" +
 	"\x0eRecycleOutcome\x12\"\n" +
 	"\rlock_order_id\x18\x01 \x01(\x03R\vlockOrderId\x12\x18\n" +

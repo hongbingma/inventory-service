@@ -29,6 +29,7 @@ const ReasonPrefix = "ERROR_REASON_"
 var messages = map[v1.ErrorReason]string{
 	v1.ErrorReason_ERROR_REASON_INSUFFICIENT_STOCK: "库存不足",
 	v1.ErrorReason_ERROR_REASON_SOLD_OUT:           "库存已售完",
+	v1.ErrorReason_ERROR_REASON_VALIDATOR:          "请求参数不合法",
 	v1.ErrorReason_ERROR_REASON_BUCKET_CLOSED:      "分桶已关闭，请用同一 x-request-no 重试",
 	v1.ErrorReason_ERROR_REASON_DUPLICATE_CONFLICT: "幂等键重复但请求参数不一致",
 	v1.ErrorReason_ERROR_REASON_OUTCOME_UNKNOWN:    "结局未知，请用同一 x-request-no 重试",
@@ -81,6 +82,10 @@ func loadCodes() {
 const (
 	// MetaField：INVALID_ARGUMENT 里出问题的字段名（点号表示嵌套，如 items[2].sq）。
 	MetaField = "field"
+	// MetaHint：VALIDATOR 上"错在哪一类"的机器可读短码（required / too_long /
+	// must_be_positive / out_of_range / too_many_items）。它是给代码看的分支键，
+	// 不是给人看的句子——文案改了不影响它，SDK 可以按它做统一的提示文案。
+	MetaHint = "hint"
 	// MetaRetryAfter：建议退避的秒数（整数、字符串形式）。出现在 LOCK_NOT_READY /
 	// RATE_LIMITED / BUCKET_CLOSED 上——这三个都是"稍后重试能成功"，不给数字调用方只能瞎猜。
 	MetaRetryAfter = "retry_after"

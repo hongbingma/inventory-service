@@ -14,9 +14,6 @@ import (
 // 用调用方的 request-no 反而危险：重试时换了 key 就会建出第二个新单。
 
 func (s *Service) CloseLockOrder(ctx context.Context, in *v1.CloseLockOrderRequest) (*v1.CloseLockOrderReply, error) {
-	if err := requireID(in.LockOrderId, "lock_order_id"); err != nil {
-		return nil, mapError(err)
-	}
 	out, err := s.uc.Close(ctx, biz.CloseInput{
 		LockOrderID:    in.LockOrderId,
 		HoldForHandoff: in.HoldForHandoff,
@@ -34,9 +31,6 @@ func (s *Service) CloseLockOrder(ctx context.Context, in *v1.CloseLockOrderReque
 }
 
 func (s *Service) ReclaimLockOrder(ctx context.Context, in *v1.ReclaimLockOrderRequest) (*v1.ReclaimLockOrderReply, error) {
-	if err := requireID(in.LockOrderId, "lock_order_id"); err != nil {
-		return nil, mapError(err)
-	}
 	out, err := s.uc.Reclaim(ctx, in.LockOrderId)
 	if err != nil {
 		return nil, mapError(err)
@@ -50,12 +44,6 @@ func (s *Service) ReclaimLockOrder(ctx context.Context, in *v1.ReclaimLockOrderR
 }
 
 func (s *Service) HandoffLockOrder(ctx context.Context, in *v1.HandoffLockOrderRequest) (*v1.HandoffLockOrderReply, error) {
-	if err := requireID(in.LockOrderId, "lock_order_id"); err != nil {
-		return nil, mapError(err)
-	}
-	if err := requireNonNegative(in.BucketSize, "bucket_size"); err != nil {
-		return nil, mapError(err)
-	}
 	out, err := s.uc.Handoff(ctx, biz.HandoffInput{
 		LockOrderID: in.LockOrderId,
 		RequestNo:   handoffRequestNo(in.LockOrderId),
@@ -72,9 +60,6 @@ func (s *Service) HandoffLockOrder(ctx context.Context, in *v1.HandoffLockOrderR
 }
 
 func (s *Service) RebuildBuckets(ctx context.Context, in *v1.RebuildBucketsRequest) (*v1.RebuildBucketsReply, error) {
-	if err := requireID(in.LockOrderId, "lock_order_id"); err != nil {
-		return nil, mapError(err)
-	}
 	buckets, total, err := s.uc.Rebuild(ctx, in.LockOrderId)
 	if err != nil {
 		return nil, mapError(err)

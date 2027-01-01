@@ -11,19 +11,6 @@ import (
 // 一条脏数据不连坐整批 —— 但"整批为空/超上限"必须在入口就挡住。
 
 func (s *Service) AddInventory(ctx context.Context, in *v1.AddInventoryRequest) (*v1.AddInventoryReply, error) {
-	if err := requireID(in.TenantId, "tenant_id"); err != nil {
-		return nil, mapError(err)
-	}
-	if err := requireID(in.SkuId, "sku_id"); err != nil {
-		return nil, mapError(err)
-	}
-	if err := requireID(in.WarehouseId, "warehouse_id"); err != nil {
-		return nil, mapError(err)
-	}
-	if err := requireNonNegative(in.Sq, "sq"); err != nil {
-		return nil, mapError(err)
-	}
-
 	inv, created, err := s.uc.AddInventory(ctx, biz.NewInventory{
 		TenantID: in.TenantId, SKUID: in.SkuId, WarehouseID: in.WarehouseId,
 		Sq: in.Sq,
@@ -38,9 +25,8 @@ func (s *Service) AddInventory(ctx context.Context, in *v1.AddInventoryRequest) 
 }
 
 func (s *Service) BatchAddInventory(ctx context.Context, in *v1.BatchAddInventoryRequest) (*v1.BatchAddInventoryReply, error) {
-	if err := requireBatch(len(in.Items), maxBatchSize, "items"); err != nil {
-		return nil, mapError(err)
-	}
+	// "整批为空/超 200 条"由 proto 注解挡住；条目级仍**逐条**判定（见下），
+	// 这条接口的语义就是"一条脏数据不连坐整批"。
 	ins := make([]biz.NewInventory, 0, len(in.Items))
 	valid := make([]bool, len(in.Items))
 	for i, it := range in.Items {
@@ -89,16 +75,9 @@ func (s *Service) BatchAddInventory(ctx context.Context, in *v1.BatchAddInventor
 }
 
 func (s *Service) BatchGetInventory(ctx context.Context, in *v1.BatchGetInventoryRequest) (*v1.BatchGetInventoryReply, error) {
-	if err := requireBatch(len(in.InventoryIds), maxBatchGetIDs, "inventory_ids"); err != nil {
-		return nil, mapError(err)
-	}
+	// 空批/超上限/单个 id<=0 都在 proto 注解里（含 repeated.items），这里直接透传。
 	ids := make([]int64, 0, len(in.InventoryIds))
-	for _, id := range in.InventoryIds {
-		if err := requireID(id, "inventory_ids"); err != nil {
-			return nil, mapError(err)
-		}
-		ids = append(ids, id)
-	}
+	ids = append(ids, in.InventoryIds...)
 	found, missing, err := s.uc.BatchGetInventory(ctx, ids)
 	if err != nil {
 		return nil, mapError(err)
@@ -114,23 +93,7 @@ func (s *Service) BatchGetInventory(ctx context.Context, in *v1.BatchGetInventor
 }
 
 func (s *Service) AdjustInventory(ctx context.Context, in *v1.AdjustInventoryRequest) (*v1.AdjustInventoryReply, error) {
-	if err := requireID(in.InventoryId, "inventory_id"); err != nil {
-		return nil, mapError(err)
-	}
-	if err := requireText(in.Operator, "operator", maxOperatorLen); err != nil {
-		return nil, mapError(err)
-	}
-	if err := requireText(in.Reason, "reason", maxReasonLen); err != nil {
-		return nil, mapError(err)
-	}
-	// 绝对值语义：只校验"非负 + 在合理上限内"，不做任何 delta 解释。
-	if err := requireRange(in.TargetSq, 0, maxInventorySq, "target_sq"); err != nil {
-		return nil, mapError(err)
-	}
-	if err := requireRange(in.ExpectedVersion, 0, maxVersion, "expected_version"); err != nil {
-		return nil, mapError(err)
-	}
-
+	// 绝对值语义：非负 + 上限、operator/reason 必填与限长、version 上限，全在 proto 注解里。
 	res, err := s.uc.AdjustInventory(ctx, biz.AdjustCmd{
 		InventoryID:     in.InventoryId,
 		Operator:        in.Operator,
@@ -152,22 +115,6 @@ func (s *Service) AdjustInventory(ctx context.Context, in *v1.AdjustInventoryReq
 // SetInventoryQuantity 是"商家编辑库存"：把可售改成给定值，并先把预锁收干净。
 // 参数校验与 Adjust 同口径（绝对值 + 版本），差别在 biz 的收口动作。
 func (s *Service) SetInventoryQuantity(ctx context.Context, in *v1.SetInventoryQuantityRequest) (*v1.SetInventoryQuantityReply, error) {
-	if err := requireID(in.InventoryId, "inventory_id"); err != nil {
-		return nil, mapError(err)
-	}
-	if err := requireText(in.Operator, "operator", maxOperatorLen); err != nil {
-		return nil, mapError(err)
-	}
-	if err := requireText(in.Reason, "reason", maxReasonLen); err != nil {
-		return nil, mapError(err)
-	}
-	if err := requireRange(in.TargetSq, 0, maxInventorySq, "target_sq"); err != nil {
-		return nil, mapError(err)
-	}
-	if err := requireRange(in.ExpectedVersion, 0, maxVersion, "expected_version"); err != nil {
-		return nil, mapError(err)
-	}
-
 	// 这是一次重操作（要收口锁单、结清在途明细），全局 request_timeout（默认 1s）
 	// 对它太紧：压测 30 并发时实测会 504 TIMEOUT。给它自己的预算，并且脱离上游取消 ——
 	// 编辑已经开始改账，半路被掐断只会留下"账改了一半"的中间态。
@@ -198,9 +145,6 @@ func (s *Service) SetInventoryQuantity(ctx context.Context, in *v1.SetInventoryQ
 }
 
 func (s *Service) MergeInventory(ctx context.Context, in *v1.MergeInventoryRequest) (*v1.MergeInventoryReply, error) {
-	if err := requireID(in.InventoryId, "inventory_id"); err != nil {
-		return nil, mapError(err)
-	}
 	res, err := s.uc.Merge(ctx, in.InventoryId)
 	if err != nil {
 		return nil, mapError(err)
@@ -222,9 +166,7 @@ func (s *Service) MergeInventory(ctx context.Context, in *v1.MergeInventoryReque
 }
 
 func (s *Service) RecycleInventory(ctx context.Context, in *v1.RecycleInventoryRequest) (*v1.RecycleInventoryReply, error) {
-	if in.InventoryId < 0 {
-		return nil, mapError(biz.Invalid("inventory_id", "0 表示全部，不能为负"))
-	}
+	// inventory_id >= 0 由 proto 注解保证（0 = 全部）。
 	res, err := s.uc.Recycle(ctx, in.InventoryId)
 	if err != nil {
 		return nil, mapError(err)

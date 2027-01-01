@@ -85,6 +85,14 @@ enum ErrorReason {
   // 与 INSUFFICIENT_STOCK(412) 分开：412 是"这一单要得太多"，换小单可能成；
   // 售完是"这个 SKU 一件都没了"，让调用方据此把商品置灰，而不是继续重试。
   ERROR_REASON_SOLD_OUT = 1017 [(errors.code) = 409];
+
+  // 请求形状违反契约（必填缺失、越界、超长、批量过大） | 按 metadata.field 改参数后重发 | 所有 RPC
+  // 理想值为 0：落了就是调用方没按约定传参，所以它单独一个 reason 维度，便于计数与告警。
+  // 与 INVALID_ARGUMENT(1007) 分开：1007 是"读到业务状态后才发现不允许"（需要看库/权限/版本），
+  // 这条是"不读库就能判"的纯形状问题。两者混在一个 reason 里，统计口径就糊了。
+  // metadata: field（点号路径，如 items[2].sq）、hint（机器可读短码，如 must_be_positive）。
+  // message 保持一句通用话术，不进契约。
+  ERROR_REASON_VALIDATOR = 1018 [(errors.code) = 400];
 }
 
 // Error 是所有失败响应的响应体（HTTP 与 gRPC 的 ErrorInfo 对应同一份内容）。
