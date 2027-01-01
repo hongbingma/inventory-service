@@ -93,6 +93,10 @@ type LockOrder struct {
 	SettledDetailID  int64
 	ReleasedQuantity int64
 	CarriedQuantity  int64
+	// ToppedUpQuantity 是"累计就地补充的额度"（见 docs/adr/0014）。
+	// 它让 BaseQuantity 在补量之后仍然等于建桶时的量 —— 补量按基准的比例算，不按当前总量算，
+	// 否则每补一次分母就变大一次，越补越多。
+	ToppedUpQuantity int64
 	HoldForHandoff   bool
 	// Ready 表示"已关桶且静默期已过"，由数据库时间算出来（不用 Go 时间，避免时钟偏差）。
 	Ready bool
@@ -105,6 +109,12 @@ type LockOrder struct {
 
 // OpenCredit 是"尚未售出的划拨额度"。
 func (l LockOrder) OpenCredit() int64 { return l.LockQuantity - l.SettledQuantity }
+
+// BaseQuantity 是建桶时划拨的基准量：补量之后 lock_quantity 会长，但它不变。
+//
+// 补量额度按它算（base × (1-threshold_ratio)），而不是按当前 lock_quantity 算 ——
+// 后者的分母随每次补量增长，同样的阈值会越补越勤，最后变成"一直在搬额度"。
+func (l LockOrder) BaseQuantity() int64 { return l.LockQuantity - l.ToppedUpQuantity }
 
 // LockPlan 是一条排期划拨计划。
 type LockPlan struct {
@@ -265,6 +275,8 @@ type ReconcileReport struct {
 	DetailQuantity   int64
 	ReleasedQuantity int64
 	CarriedQuantity  int64
+	// ToppedUpQuantity 是这张锁单累计就地补充的额度（运维面：判断补量是否在正常工作）。
+	ToppedUpQuantity int64
 	BucketRemaining  int64
 	Expected         int64
 	Actual           int64

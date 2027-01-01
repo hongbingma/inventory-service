@@ -11,6 +11,44 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const addLockQuantity = `-- name: AddLockQuantity :one
+update lock_order
+   set lock_quantity = lock_quantity + $1,
+       topped_up_quantity = topped_up_quantity + $1
+ where lock_order_id = $2
+   and status = 1
+   and lock_quantity = $3
+returning lock_quantity, topped_up_quantity
+`
+
+type AddLockQuantityParams struct {
+	Delta              int64
+	LockOrderID        int64
+	ExpectLockQuantity int64
+}
+
+type AddLockQuantityRow struct {
+	LockQuantity     int64
+	ToppedUpQuantity int64
+}
+
+// 就地补充额度：lock_quantity 与 topped_up_quantity 同增 delta，一行一次完成。
+//
+// 两个条件都是必须的：
+//
+//	status = 1 —— 终态/已关桶的单子不能再长额度，否则补进去的量永远没人结算，成为永久悬空额度；
+//	lock_quantity = expect_lock_quantity —— 这就是单飞：多个实例同时判定"桶余低了"时，
+//	只有读到同一基准的那个能改成功，其余 0 行返回并放弃本轮，不需要任何分布式锁。
+//
+// 调用方必须在**同一事务**里紧接着做 LockCredit（lq += delta）。反过来先加 lq 再改这里，
+// 一旦 CAS 失败，lq 就多出一块无主的额度（reconcile 会报 LQ_MISMATCH，且回收时也还不掉）。
+func (q *Queries) AddLockQuantity(ctx context.Context, arg AddLockQuantityParams) (AddLockQuantityRow, error) {
+	row := q.db.QueryRow(ctx, addLockQuantity, arg.Delta, arg.LockOrderID, arg.ExpectLockQuantity)
+	var i AddLockQuantityRow
+	err := row.Scan(&i.LockQuantity, &i.ToppedUpQuantity)
+	return i, err
+}
+
 const advanceSettleWatermark = `-- name: AdvanceSettleWatermark :exec
 update lock_order
    set settled_quantity = settled_quantity + $2,
@@ -117,7 +155,7 @@ func (q *Queries) FinalizeReclaim(ctx context.Context, arg FinalizeReclaimParams
 const getActiveLockOrder = `-- name: GetActiveLockOrder :one
 select lock_order_id, inventory_id, request_no, lock_quantity, bucket_count, bucket_size,
        status, settled_quantity, settled_detail_id,
-       released_quantity, carried_quantity, hold_for_handoff
+       topped_up_quantity, released_quantity, carried_quantity, hold_for_handoff
   from lock_order
  where inventory_id = $1 and status = 1
  order by lock_order_id desc
@@ -134,6 +172,7 @@ type GetActiveLockOrderRow struct {
 	Status           int16
 	SettledQuantity  int64
 	SettledDetailID  int64
+	ToppedUpQuantity int64
 	ReleasedQuantity int64
 	CarriedQuantity  int64
 	HoldForHandoff   bool
@@ -152,6 +191,7 @@ func (q *Queries) GetActiveLockOrder(ctx context.Context, inventoryID int64) (Ge
 		&i.Status,
 		&i.SettledQuantity,
 		&i.SettledDetailID,
+		&i.ToppedUpQuantity,
 		&i.ReleasedQuantity,
 		&i.CarriedQuantity,
 		&i.HoldForHandoff,
@@ -162,7 +202,7 @@ func (q *Queries) GetActiveLockOrder(ctx context.Context, inventoryID int64) (Ge
 const getLockOrder = `-- name: GetLockOrder :one
 select lock_order_id, inventory_id, request_no, lock_quantity, bucket_count, bucket_size,
        status, settled_quantity, settled_detail_id,
-       released_quantity, carried_quantity, hold_for_handoff
+       topped_up_quantity, released_quantity, carried_quantity, hold_for_handoff
   from lock_order
  where lock_order_id = $1
 `
@@ -177,6 +217,7 @@ type GetLockOrderRow struct {
 	Status           int16
 	SettledQuantity  int64
 	SettledDetailID  int64
+	ToppedUpQuantity int64
 	ReleasedQuantity int64
 	CarriedQuantity  int64
 	HoldForHandoff   bool
@@ -195,6 +236,7 @@ func (q *Queries) GetLockOrder(ctx context.Context, lockOrderID int64) (GetLockO
 		&i.Status,
 		&i.SettledQuantity,
 		&i.SettledDetailID,
+		&i.ToppedUpQuantity,
 		&i.ReleasedQuantity,
 		&i.CarriedQuantity,
 		&i.HoldForHandoff,
@@ -205,7 +247,7 @@ func (q *Queries) GetLockOrder(ctx context.Context, lockOrderID int64) (GetLockO
 const getLockOrderByRequestNo = `-- name: GetLockOrderByRequestNo :one
 select lock_order_id, inventory_id, request_no, lock_quantity, bucket_count, bucket_size,
        status, settled_quantity, settled_detail_id,
-       released_quantity, carried_quantity, hold_for_handoff
+       topped_up_quantity, released_quantity, carried_quantity, hold_for_handoff
   from lock_order
  where request_no = $1
 `
@@ -220,6 +262,7 @@ type GetLockOrderByRequestNoRow struct {
 	Status           int16
 	SettledQuantity  int64
 	SettledDetailID  int64
+	ToppedUpQuantity int64
 	ReleasedQuantity int64
 	CarriedQuantity  int64
 	HoldForHandoff   bool
@@ -238,6 +281,7 @@ func (q *Queries) GetLockOrderByRequestNo(ctx context.Context, requestNo string)
 		&i.Status,
 		&i.SettledQuantity,
 		&i.SettledDetailID,
+		&i.ToppedUpQuantity,
 		&i.ReleasedQuantity,
 		&i.CarriedQuantity,
 		&i.HoldForHandoff,
@@ -414,7 +458,7 @@ func (q *Queries) ListReclaimableLockOrders(ctx context.Context, arg ListReclaim
 const lockLockOrderForClosure = `-- name: LockLockOrderForClosure :one
 select lock_order_id, inventory_id, request_no, lock_quantity, bucket_count, bucket_size,
        status, settled_quantity, settled_detail_id,
-       released_quantity, carried_quantity, hold_for_handoff,
+       topped_up_quantity, released_quantity, carried_quantity, hold_for_handoff,
        (closed_at is not null and now() - closed_at >= ($2::bigint * interval '1 millisecond')) as ready,
        -- 距"静默期结束"还有几秒（向上取整）：调用方要根据它决定退避多久，比一句"稍后重试"有用。
        -- 全部用数据库时间算，跨机房时钟偏差不影响结论；closed_at 为空（还没关单）时为 0。
@@ -439,6 +483,7 @@ type LockLockOrderForClosureRow struct {
 	Status           int16
 	SettledQuantity  int64
 	SettledDetailID  int64
+	ToppedUpQuantity int64
 	ReleasedQuantity int64
 	CarriedQuantity  int64
 	HoldForHandoff   bool
@@ -459,6 +504,7 @@ func (q *Queries) LockLockOrderForClosure(ctx context.Context, arg LockLockOrder
 		&i.Status,
 		&i.SettledQuantity,
 		&i.SettledDetailID,
+		&i.ToppedUpQuantity,
 		&i.ReleasedQuantity,
 		&i.CarriedQuantity,
 		&i.HoldForHandoff,
@@ -471,7 +517,7 @@ func (q *Queries) LockLockOrderForClosure(ctx context.Context, arg LockLockOrder
 const lockLockOrderForUpdate = `-- name: LockLockOrderForUpdate :one
 select lock_order_id, inventory_id, request_no, lock_quantity, bucket_count, bucket_size,
        status, settled_quantity, settled_detail_id,
-       released_quantity, carried_quantity, hold_for_handoff
+       topped_up_quantity, released_quantity, carried_quantity, hold_for_handoff
   from lock_order
  where lock_order_id = $1
    for update
@@ -487,6 +533,7 @@ type LockLockOrderForUpdateRow struct {
 	Status           int16
 	SettledQuantity  int64
 	SettledDetailID  int64
+	ToppedUpQuantity int64
 	ReleasedQuantity int64
 	CarriedQuantity  int64
 	HoldForHandoff   bool
@@ -505,6 +552,7 @@ func (q *Queries) LockLockOrderForUpdate(ctx context.Context, lockOrderID int64)
 		&i.Status,
 		&i.SettledQuantity,
 		&i.SettledDetailID,
+		&i.ToppedUpQuantity,
 		&i.ReleasedQuantity,
 		&i.CarriedQuantity,
 		&i.HoldForHandoff,

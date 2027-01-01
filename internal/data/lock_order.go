@@ -38,7 +38,8 @@ func (d *Data) GetLockOrder(ctx context.Context, lockOrderID int64) (biz.LockOrd
 		LockQuantity: row.LockQuantity, BucketCount: row.BucketCount, BucketSize: row.BucketSize,
 		Status: biz.Status(row.Status), SettledQuantity: row.SettledQuantity,
 		SettledDetailID: row.SettledDetailID, ReleasedQuantity: row.ReleasedQuantity,
-		CarriedQuantity: row.CarriedQuantity, HoldForHandoff: row.HoldForHandoff,
+		CarriedQuantity: row.CarriedQuantity, ToppedUpQuantity: row.ToppedUpQuantity,
+		HoldForHandoff: row.HoldForHandoff,
 	}, true, nil
 }
 
@@ -55,7 +56,8 @@ func (d *Data) GetLockOrderByRequestNo(ctx context.Context, requestNo string) (b
 		LockQuantity: row.LockQuantity, BucketCount: row.BucketCount, BucketSize: row.BucketSize,
 		Status: biz.Status(row.Status), SettledQuantity: row.SettledQuantity,
 		SettledDetailID: row.SettledDetailID, ReleasedQuantity: row.ReleasedQuantity,
-		CarriedQuantity: row.CarriedQuantity, HoldForHandoff: row.HoldForHandoff,
+		CarriedQuantity: row.CarriedQuantity, ToppedUpQuantity: row.ToppedUpQuantity,
+		HoldForHandoff: row.HoldForHandoff,
 	}, true, nil
 }
 
@@ -72,7 +74,8 @@ func (d *Data) GetActiveLockOrder(ctx context.Context, inventoryID int64) (biz.L
 		LockQuantity: row.LockQuantity, BucketCount: row.BucketCount, BucketSize: row.BucketSize,
 		Status: biz.Status(row.Status), SettledQuantity: row.SettledQuantity,
 		SettledDetailID: row.SettledDetailID, ReleasedQuantity: row.ReleasedQuantity,
-		CarriedQuantity: row.CarriedQuantity, HoldForHandoff: row.HoldForHandoff,
+		CarriedQuantity: row.CarriedQuantity, ToppedUpQuantity: row.ToppedUpQuantity,
+		HoldForHandoff: row.HoldForHandoff,
 	}, true, nil
 }
 
@@ -138,7 +141,8 @@ func (d *Data) LockLockOrderForUpdate(ctx context.Context, lockOrderID int64) (b
 		LockQuantity: row.LockQuantity, BucketCount: row.BucketCount, BucketSize: row.BucketSize,
 		Status: biz.Status(row.Status), SettledQuantity: row.SettledQuantity,
 		SettledDetailID: row.SettledDetailID, ReleasedQuantity: row.ReleasedQuantity,
-		CarriedQuantity: row.CarriedQuantity, HoldForHandoff: row.HoldForHandoff,
+		CarriedQuantity: row.CarriedQuantity, ToppedUpQuantity: row.ToppedUpQuantity,
+		HoldForHandoff: row.HoldForHandoff,
 	}, nil
 }
 
@@ -162,9 +166,10 @@ func (d *Data) LockLockOrderForClosure(ctx context.Context, lockOrderID, quietMi
 		LockQuantity: row.LockQuantity, BucketCount: row.BucketCount, BucketSize: row.BucketSize,
 		Status: biz.Status(row.Status), SettledQuantity: row.SettledQuantity,
 		SettledDetailID: row.SettledDetailID, ReleasedQuantity: row.ReleasedQuantity,
-		CarriedQuantity: row.CarriedQuantity, HoldForHandoff: row.HoldForHandoff,
-		Ready:   row.Ready.Bool,
-		ReadyIn: time.Duration(row.ReadyInSeconds) * time.Second,
+		CarriedQuantity: row.CarriedQuantity, ToppedUpQuantity: row.ToppedUpQuantity,
+		HoldForHandoff: row.HoldForHandoff,
+		Ready:          row.Ready.Bool,
+		ReadyIn:        time.Duration(row.ReadyInSeconds) * time.Second,
 	}, nil
 }
 
@@ -194,6 +199,24 @@ func (d *Data) CloseLockOrder(ctx context.Context, lockOrderID int64, holdForHan
 		return biz.LockOrder{}, false, biz.ErrNotFound
 	}
 	return lo, true, nil
+}
+
+// AddLockQuantity 就地补充额度。0 行不是错误：说明 status 已经不是 active，
+// 或者别的实例已经用另一个基准补过了（CAS 单飞失败），由 biz 决定放弃本轮还是重读。
+func (d *Data) AddLockQuantity(ctx context.Context, lockOrderID, delta, expectLockQuantity int64) (int64, int64, bool, error) {
+	if err := mustTx(ctx); err != nil {
+		return 0, 0, false, err
+	}
+	row, err := d.queries(ctx).AddLockQuantity(ctx, db.AddLockQuantityParams{
+		Delta: delta, LockOrderID: lockOrderID, ExpectLockQuantity: expectLockQuantity,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, 0, false, nil
+	}
+	if err != nil {
+		return 0, 0, false, mapErr(err)
+	}
+	return row.LockQuantity, row.ToppedUpQuantity, true, nil
 }
 
 func (d *Data) AdvanceWatermark(ctx context.Context, lockOrderID, delta, maxDetailID int64) error {

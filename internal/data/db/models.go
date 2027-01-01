@@ -146,4 +146,6 @@ type LockOrder struct {
 	CarriedQuantity int64
 	// 关桶时声明要交接：自动回收会跳过它，只能由人工 handoff 或人工 reclaim 收口
 	HoldForHandoff bool
+	// 累计就地补充的额度。基准量 base = lock_quantity - topped_up_quantity，补量按 base 的比例算；终态回收时它不参与 settled/released/carried 三段账
+	ToppedUpQuantity int64
 }

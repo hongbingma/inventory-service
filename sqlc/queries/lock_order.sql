@@ -6,21 +6,21 @@ returning lock_order_id;
 -- name: GetLockOrder :one
 select lock_order_id, inventory_id, request_no, lock_quantity, bucket_count, bucket_size,
        status, settled_quantity, settled_detail_id,
-       released_quantity, carried_quantity, hold_for_handoff
+       topped_up_quantity, released_quantity, carried_quantity, hold_for_handoff
   from lock_order
  where lock_order_id = $1;
 
 -- name: GetLockOrderByRequestNo :one
 select lock_order_id, inventory_id, request_no, lock_quantity, bucket_count, bucket_size,
        status, settled_quantity, settled_detail_id,
-       released_quantity, carried_quantity, hold_for_handoff
+       topped_up_quantity, released_quantity, carried_quantity, hold_for_handoff
   from lock_order
  where request_no = $1;
 
 -- name: GetActiveLockOrder :one
 select lock_order_id, inventory_id, request_no, lock_quantity, bucket_count, bucket_size,
        status, settled_quantity, settled_detail_id,
-       released_quantity, carried_quantity, hold_for_handoff
+       topped_up_quantity, released_quantity, carried_quantity, hold_for_handoff
   from lock_order
  where inventory_id = $1 and status = 1
  order by lock_order_id desc
@@ -51,10 +51,28 @@ select lock_order_id
  order by lock_order_id
  limit $2;
 
+-- name: AddLockQuantity :one
+-- 就地补充额度：lock_quantity 与 topped_up_quantity 同增 delta，一行一次完成。
+--
+-- 两个条件都是必须的：
+--   status = 1 —— 终态/已关桶的单子不能再长额度，否则补进去的量永远没人结算，成为永久悬空额度；
+--   lock_quantity = expect_lock_quantity —— 这就是单飞：多个实例同时判定"桶余低了"时，
+--   只有读到同一基准的那个能改成功，其余 0 行返回并放弃本轮，不需要任何分布式锁。
+--
+-- 调用方必须在**同一事务**里紧接着做 LockCredit（lq += delta）。反过来先加 lq 再改这里，
+-- 一旦 CAS 失败，lq 就多出一块无主的额度（reconcile 会报 LQ_MISMATCH，且回收时也还不掉）。
+update lock_order
+   set lock_quantity = lock_quantity + sqlc.arg(delta),
+       topped_up_quantity = topped_up_quantity + sqlc.arg(delta)
+ where lock_order_id = sqlc.arg(lock_order_id)
+   and status = 1
+   and lock_quantity = sqlc.arg(expect_lock_quantity)
+returning lock_quantity, topped_up_quantity;
+
 -- name: LockLockOrderForUpdate :one
 select lock_order_id, inventory_id, request_no, lock_quantity, bucket_count, bucket_size,
        status, settled_quantity, settled_detail_id,
-       released_quantity, carried_quantity, hold_for_handoff
+       topped_up_quantity, released_quantity, carried_quantity, hold_for_handoff
   from lock_order
  where lock_order_id = $1
    for update;
@@ -68,7 +86,7 @@ returning lock_quantity, settled_quantity;
 -- name: LockLockOrderForClosure :one
 select lock_order_id, inventory_id, request_no, lock_quantity, bucket_count, bucket_size,
        status, settled_quantity, settled_detail_id,
-       released_quantity, carried_quantity, hold_for_handoff,
+       topped_up_quantity, released_quantity, carried_quantity, hold_for_handoff,
        (closed_at is not null and now() - closed_at >= ($2::bigint * interval '1 millisecond')) as ready,
        -- 距"静默期结束"还有几秒（向上取整）：调用方要根据它决定退避多久，比一句"稍后重试"有用。
        -- 全部用数据库时间算，跨机房时钟偏差不影响结论；closed_at 为空（还没关单）时为 0。

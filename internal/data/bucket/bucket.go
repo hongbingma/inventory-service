@@ -26,7 +26,7 @@ import (
 	"github.com/hongbingma/inventory-service/internal/biz"
 )
 
-//go:embed init.lua deduct.lua rebuild.lua
+//go:embed init.lua deduct.lua rebuild.lua topup.lua
 var scriptFS embed.FS
 
 const (
@@ -92,6 +92,7 @@ type Bucket struct {
 	init      *redis.Script
 	deduct    *redis.Script
 	rebuild   *redis.Script
+	topup     *redis.Script
 	keyTTL    time.Duration
 	markerTTL time.Duration
 	gateTTL   time.Duration
@@ -134,11 +135,16 @@ func NewBucket(rdb redis.UniversalClient, opt Options) (*Bucket, error) {
 	if err != nil {
 		return nil, err
 	}
+	topupSrc, err := read("topup.lua")
+	if err != nil {
+		return nil, err
+	}
 	return &Bucket{
 		rdb:       rdb,
 		init:      redis.NewScript(initSrc),
 		deduct:    redis.NewScript(deductSrc),
 		rebuild:   redis.NewScript(rebuildSrc),
+		topup:     redis.NewScript(topupSrc),
 		keyTTL:    opt.KeyTTL,
 		markerTTL: opt.MarkerTTL,
 		gateTTL:   opt.GateTTL,
@@ -229,6 +235,61 @@ func (b *Bucket) Rebuild(ctx context.Context, lockOrderID int64, caps []int64, d
 		return 0, fmt.Errorf("%w: rebuild: %v", biz.ErrBucketUnavailable, err)
 	}
 	return n, nil
+}
+
+// AddCredit 就地给现有桶加量（INCRBY 增量，不是覆盖写），并同一步刷新 db 可卖快照。
+//
+// 和 Rebuild 的分工是"加"与"重建"，差别不在代码量而在并发语义：
+//   - INCRBY 与并发扣减可以原子叠加，所以它不关闸门、不 flush、不删桶，能在请求路径上直接调；
+//   - SET 覆盖会抹掉"并发扣减刚扣掉的那部分"，所以 rebuild 必须先停下流入。
+//
+// 返回补完之后的桶余总量（biz 用它算"补到了什么水位"，不必再读一次 Redis）。
+//
+// 两种失败要分开看：
+//   - ErrBucketLost：脚本在任何写之前就退了，**确定一个字节都没写**，可以放心走 rebuild；
+//   - ErrBucketUnavailable：脚本可能已经执行、只是回执丢了，此时绝不能重试（会补两次）。
+func (b *Bucket) AddCredit(ctx context.Context, lockOrderID int64, caps []int64, dbSellable int64) (int, error) {
+	if len(caps) == 0 {
+		return 0, nil
+	}
+	var delta int64
+	for _, c := range caps {
+		if c < 0 {
+			return 0, fmt.Errorf("%w: 补量不能为负 %v", biz.ErrBucketUnavailable, caps)
+		}
+		delta += c
+	}
+	if delta == 0 {
+		return 0, nil
+	}
+
+	keys := make([]string, len(caps), len(caps)+1)
+	args := make([]any, len(caps), len(caps)+2)
+	for i, c := range caps {
+		keys[i] = bucketKey(lockOrderID, i)
+		args[i] = c
+	}
+	// db 快照必须是 KEYS 里的最后一个：Lua 用 KEYS[#KEYS] 取它。
+	keys = append(keys, dbKey(lockOrderID))
+	args = append(args, dbSellable, int(b.keyTTL.Seconds()))
+
+	raw, err := b.topup.Run(ctx, b.rdb, keys, args...).Result()
+	if err != nil {
+		return 0, fmt.Errorf("%w: topup: %v", biz.ErrBucketUnavailable, err)
+	}
+	arr, ok := raw.([]any)
+	if !ok || len(arr) < 2 {
+		return 0, fmt.Errorf("%w: topup 脚本返回值异常 %v", biz.ErrBucketUnavailable, raw)
+	}
+	code, ok1 := arr[0].(int64)
+	after, ok2 := arr[1].(int64)
+	if !ok1 || !ok2 {
+		return 0, fmt.Errorf("%w: topup 脚本返回值类型异常 %v", biz.ErrBucketUnavailable, raw)
+	}
+	if code != 0 {
+		return 0, biz.ErrBucketLost
+	}
+	return int(after), nil
 }
 
 // SetDBSellable 刷新 db 可卖量快照。任何改动 sq 或 lq 的管理动作在提交后调它，

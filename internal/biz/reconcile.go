@@ -34,7 +34,8 @@ func (u *Usecase) ReconcileLockOrder(ctx context.Context, lockOrderID int64) (Re
 		Status: int16(lo.Status), LockQuantity: lo.LockQuantity,
 		SettledQuantity: lo.SettledQuantity, DetailQuantity: sum,
 		ReleasedQuantity: lo.ReleasedQuantity, CarriedQuantity: lo.CarriedQuantity,
-		CheckedAt: time.Now(),
+		ToppedUpQuantity: lo.ToppedUpQuantity,
+		CheckedAt:        time.Now(),
 	}
 	add := func(code, detail string, expected, actual int64) {
 		rep.OK = false

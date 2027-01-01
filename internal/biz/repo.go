@@ -104,6 +104,10 @@ type LockOrderRepo interface {
 	// 只取 active 会漏掉"已关桶、等在途"的单子。
 	ListOpenLockOrdersByInventory(ctx context.Context, inventoryID int64, limit int32) ([]int64, error)
 	LockLockOrderForUpdate(ctx context.Context, lockOrderID int64) (LockOrder, error)
+	// AddLockQuantity 就地补充额度：lock_quantity 与 topped_up_quantity 同增 delta。
+	// CAS 条件是 (status=1 and lock_quantity=expect)，ok=false 表示没改成（终态了，或别人先补了）。
+	// 调用方必须**在同一事务内**紧接着 LockCredit，顺序不能反（见 sqlc/queries/lock_order.sql）。
+	AddLockQuantity(ctx context.Context, lockOrderID, delta, expectLockQuantity int64) (lockQuantity, toppedUp int64, ok bool, err error)
 	// LockForClosure 锁行 并 用数据库时间算出 ready（静默期是否已过）。
 	LockLockOrderForClosure(ctx context.Context, lockOrderID, quietMillis int64) (LockOrder, error)
 	// Close 1 -> 0；返回当前状态，第二个返回值表示"本来就是关的"（重放）。
@@ -131,6 +135,11 @@ type BucketStore interface {
 	Admit(ctx context.Context, req BucketRequest) (BucketResult, error)
 	Init(ctx context.Context, lockOrderID int64, caps []int64, dbSellable int64) (int, error)
 	Rebuild(ctx context.Context, lockOrderID int64, caps []int64, dbSellable int64) (int, error)
+	// AddCredit 就地给现有桶加量（原子增量），返回补完后的桶余总量。
+	// 与 Rebuild 的区别：它不覆盖写、不需要闸门，能和并发扣减叠加，所以可以放在请求路径上。
+	// 桶键缺失时返回 ErrBucketLost（确定什么都没写），Redis 结局未知时返回 ErrBucketUnavailable
+	// （可能已经写了，调用方不得重试）。
+	AddCredit(ctx context.Context, lockOrderID int64, caps []int64, dbSellable int64) (int, error)
 	Remaining(ctx context.Context, lockOrderID int64, bucketCount int32) (int64, error)
 	// SetDBSellable 刷新"DB 可卖量"快照（sq-lq），用于把桶余折成对外全局剩余。
 	SetDBSellable(ctx context.Context, lockOrderID int64, dbSellable int64) error
