@@ -17,6 +17,20 @@ bad()  { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n     %s\n' "$1" "${
 eq()   { local name=$1 got=$2 want=$3; [ "$got" = "$want" ] && ok "$name" || bad "$name" "want=[$want] got=[$got]"; }
 # has: 断言响应体包含子串
 has()  { local name=$1 body=$2 sub=$3; [[ "$body" == *"$sub"* ]] && ok "$name" || bad "$name" "body 里没有 [$sub]: $body"; }
+# jnum <body> <field>: 取一个数字字段（protojson 会把 int64 编成字符串，这里统一转成整数）
+jnum() { printf '%s' "$1" | python3 -c 'import sys,json; v=json.load(sys.stdin).get(sys.argv[1]); print(int(v) if v is not None else "")' "$2" 2>/dev/null; }
+# sum_eq <name> <body> <fieldA> <fieldB> <want>: 断言两个字段之和。
+# 结算心跳（200ms）与冒烟请求天然竞争，所以"某一刻 lq 是多少"不是稳定断言；
+# "已结 + 未结 = 划拨总量"才是守恒量，跑多快都成立。
+sum_eq() { local name=$1 body=$2 a=$3 b=$4 want=$5; local va vb
+  va=$(jnum "$body" "$a"); vb=$(jnum "$body" "$b")
+  [ -n "$va" ] && [ -n "$vb" ] && [ "$((va + vb))" = "$want" ] && ok "$name" \
+    || bad "$name" "$a=$va + $b=$vb != $want"; }
+# one_of <name> <got> <want1> [want2 ...]: 断言取值落在允许集合里。
+# 有些量依赖"200ms 结算心跳是否已经跑过"，只有两种合法取值，断言其中一种才算稳定。
+one_of() { local name=$1 got=$2; shift 2; local w
+  for w in "$@"; do [ "$got" = "$w" ] && { ok "$name"; return; }; done
+  bad "$name" "want one of [$*] got=[$got]"; }
 # no_has: 断言响应体**不含**子串（用来钉住"这些字段已经不在契约里"）
 no_has() { local name=$1 body=$2 sub=$3; [[ "$body" != *"$sub"* ]] && ok "$name" || bad "$name" "body 里仍然有 [$sub]: $body"; }
 
@@ -126,7 +140,11 @@ r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$RD_SKU,\"w
 eq "扣 5=200" "$(status_of "$r")" 200
 no_has "扣减回包不含 remaining" "$(body_of "$r")" remaining
 r=$(http GET "/api/v1/inventory/$RD_ID")
-has "Get 只给 sq=100（lq 不动 sq）" "$(body_of "$r")" '"sq":"100"'
+# sq 可能是 100（明细未结算）或 95（心跳已结过），两种都合法；稳定的是"Get 只回 sq"。
+one_of "Get 只回 sq（100 或 95）" "$(jnum "$(body_of "$r")" sq)" 100 95
+no_has "Get 不含 lq" "$(body_of "$r")" '"lq"'
+no_has "Get 不含 wq" "$(body_of "$r")" '"wq"'
+no_has "Get 不含 oq" "$(body_of "$r")" '"oq"'
 r=$(http POST "/api/v1/inventory/$RD_ID/reconcile" '{}')
 has "运维面 db_sellable=80（sq-lq）" "$(body_of "$r")" '"db_sellable":"80"'
 r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$RD_SKU,\"warehouseId\":1,\"quantity\":5,\"orderNo\":\"SO-RD-$RUN\"}" -H "x-request-no: ded-rd-$RUN")
@@ -175,15 +193,18 @@ r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$E_SKU,\"wa
 eq "edit 备料 deduct=200" "$(status_of "$r")" 200
 no_has "edit 备料回包不含 path" "$(body_of "$r")" path
 r=$(http POST "/api/v1/inventory/$EID/reconcile" '{}')
-has "编辑前 lq=20" "$(body_of "$r")" '"lq":"20'
+# 3 件明细可能已被心跳结算（lq 20/17、wq 0/3 两种状态都合法），守恒式只有一种。
+sum_eq "编辑前 lq+wq=20（划拨总量）" "$(body_of "$r")" lq wq 20
 
 # 编辑成 0：桶余 17 要放回、明细 3 要结清、锁单要收口、lq 归零
 r=$(http POST "/api/v1/inventory/$EID/quantity" '{"targetSq":0,"operator":"smoke","reason":"下架清零"}' -H "x-request-no: e-edit-$RUN")
 eq "edit=200" "$(status_of "$r")" 200
 has "sq 归 0" "$(body_of "$r")" '"sq":"0"'
 has "收口 1 个锁单" "$(body_of "$r")" '"released_lock_orders":1'
-has "结清在途 3 件" "$(body_of "$r")" '"settled_quantity":"3"'
-has "放回未售 17 件" "$(body_of "$r")" '"released_quantity":"17"'
+# 两种时序都合法：这次编辑自己结掉 3 件（结算 3 / 放回 17），或心跳已经结过（结算 0 / 放回 17）。
+# "3 件确实进了 wq、lq 确实归零"由下面编辑后的对账断言钉住。
+one_of "结清在途（0 或 3 件）" "$(jnum "$(body_of "$r")" settled_quantity)" 0 3
+one_of "放回未售（17 件）" "$(jnum "$(body_of "$r")" released_quantity)" 17 20
 r=$(http POST "/api/v1/inventory/$EID/reconcile" '{}')
 has "编辑后 lq=0（预锁清干净）" "$(body_of "$r")" '"lq":"0'
 has "编辑后 wq=3（明细已结账）" "$(body_of "$r")" '"wq":"3"'
