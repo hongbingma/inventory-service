@@ -32,7 +32,16 @@ app:
   batch_size: 2
   batch_window: "0.003s"
   auto_rebuild: true
+  # 结算 loop 的三个参数（ADR-0013）。
+  #   settle_interval    最小等待间隔，也是"有活"时的节奏；配 0 用默认 200ms
+  #   settle_batch       每轮最多合并多少个锁单（单锁单的未结明细是一次求和搬完的）；默认 100，上限 500
+  #   settle_backoff_max 空闲退避上限：一轮没活就把间隔翻倍，到顶后停在这里；默认 30s
+  #                      <= settle_interval 表示关闭退避（回到固定心跳）
+  # 退避的代价写在明处：新明细最长等 settle_backoff_max 才进 wq。
+  # 对外可售（sq-lq）不受影响，但 "wq 落后于成功扣减笔数" 的窗口会变长。
   settle_interval: "0.2s"
+  settle_batch: 100
+  settle_backoff_max: "30s"
   plan_interval: "0s"
   reconcile_interval: "0s"
   # 0 = 关闭自动回收 loop（e2e 里需要"只在显式调用时回收"）

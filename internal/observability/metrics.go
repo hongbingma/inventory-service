@@ -39,6 +39,7 @@ type Metrics struct {
 	settleBatch         *prometheus.HistogramVec
 	settleCycle         prometheus.Histogram
 	settleCycleInflight prometheus.Gauge
+	settleInterval      prometheus.Gauge
 
 	// registry 留着给 RegisterDBPool：连接池的指标必须从 pool.Stat() 现读，
 	// 没法在构造时定值（池子是启动之后才建的）。
@@ -135,9 +136,15 @@ func newMetrics(reg *prometheus.Registry, version string) *Metrics {
 		Name:      "cycle_inflight_seconds",
 		Help:      "当前这一圈已耗时；持续超过 2×期望一圈耗时说明结算跟不上新增锁单",
 	})
+	m.settleInterval = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: "inventory",
+		Subsystem: "settle",
+		Name:      "interval_seconds",
+		Help:      "当前生效的轮询间隔（空闲退避会让它逐轮翻倍）；它是 wq 滞后的解释变量，不是目标值",
+	})
 
 	reg.MustRegister(m.handled, m.duration, m.inflight, m.buildInfo, m.dbDuration, m.redisDuration,
-		m.settleRounds, m.settleBatch, m.settleCycle, m.settleCycleInflight)
+		m.settleRounds, m.settleBatch, m.settleCycle, m.settleCycleInflight, m.settleInterval)
 
 	// Go 运行时 + 进程指标：goroutine 数、heap、GC、fd、RSS。
 	// 这是"服务自己在干什么"的最便宜一路信号 —— 比 cadvisor 更贴近进程，
@@ -188,6 +195,17 @@ func (m *Metrics) SetSettleCycleInflight(seconds float64) {
 		return
 	}
 	m.settleCycleInflight.Set(seconds)
+}
+
+// SetSettleInterval 记当前生效的结算间隔（退避时会翻倍）。
+//
+// 为什么必须暴露它：结算"变慢"时有两个完全不同的原因 —— 活太多（cycle 变长）
+// 和没活（退避到 30s）。没有这条 gauge，两者在指标上长得一模一样。
+func (m *Metrics) SetSettleInterval(seconds float64) {
+	if m == nil {
+		return
+	}
+	m.settleInterval.Set(seconds)
 }
 
 // RegisterDBPool 把连接池的累计量挂成 CounterFunc / GaugeFunc。

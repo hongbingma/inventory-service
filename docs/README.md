@@ -46,6 +46,7 @@
 | [0011](adr/0011-redis-key-lifecycle.md) | Redis 键族的生命周期：三个 TTL + 终态巡检 | `key_ttl`（桶/快照，滑动续期）/`marker_ttl`（幂等标记，必须 ≥ 调用方 300s 重试窗口）/`gate_ttl`（闸门 60s）分开配；桶键不再永久，终态键族由 `lock_order.status` 驱动的巡检回收（advisory lock 选主、有界 batch）；`Drop` 保标记、`DropFamily` 删干净 |
 | [0007](adr/0007-merchant-edit-inventory.md) | 商家改库存：关闸、屏障、结清、再写绝对值 | 新增 `SetInventoryQuantity` 与运营修账分开；顺序是关闸 → flush → 抢行锁 → 结算/摘额度/收尾 → CAS 写 `sq` → 删桶；收口失败必须开闸，否则锁单永久 503；编辑另立 15s 预算 |
 | [0012](adr/0012-settle-cursor-rotation.md) | 结算扫描用进程内游标轮转 | 候选查询加 `lock_order_id > $1` 游标、到活跃集末尾回绕，把"最长结算延迟"从"不保证"变成 `⌈L/N⌉ × max(interval, 单轮预算)`；单轮 500ms 预算、失败也推进、内存态不持久化；配 `ix_lock_order_settle` partial index 让整圈成本与历史终态行数无关 |
+| [0013](adr/0013-settle-pacing-config.md) | 结算的三个参数外置 + 空闲轮次退避 | `settle_interval` / `settle_batch`（单位是锁单，≤500）/ `settle_backoff_max` 进配置；只有"纯空转"才翻倍退避（busy/failed 不退避），有活立刻复位；代价是单条锁单延迟上界变成 `max(一圈, backoff_max)`，不影响 `sq-lq`，靠 `inventory_settle_interval_seconds` 暴露 |
 
 ## 生成与校验链路
 

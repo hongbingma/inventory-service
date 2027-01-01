@@ -76,7 +76,22 @@ message App {
   google.protobuf.Duration batch_window = 3;
   // 桶丢了是否就地重建再重试（默认开）。
   bool auto_rebuild = 4;
+  // 结算 loop 的**最小**等待间隔：也是"上一轮确实搬了账"时的等待。
+  // 它同时是空闲退避的下界，见 settle_backoff_max。
   google.protobuf.Duration settle_interval = 5;
+  // 每轮最多合并多少个锁单（一个锁单的未结明细是一次求和搬完的）。
+  // 上限 500（data 层硬夹）：一批太大时单轮会吃掉整个心跳间隔，反而让游标推进变慢。
+  int32 settle_batch = 13;
+  // 空闲退避的上限：一轮下来**没有任何需要合并的明细**时，等待间隔逐轮翻倍，
+  // 到顶后停在这里；一旦又搬了账就立刻回到 settle_interval。
+  // <= settle_interval 表示关闭退避（每轮都按最小间隔跑）。默认 30s。
+  //
+  // 为什么要它：空转一轮也是一次完整事务（6 条语句 + 一次 commit fsync），
+  // 本机实测约 5ms/锁单。390 个活跃锁单时空转就把 200ms 的心跳吃满了。
+  // 代价要说清楚：退避期间新明细最长要等 settle_backoff_max 才被合并，
+  // 也就是 wq 滞后从"一圈"变成 max(一圈, settle_backoff_max)。
+  // 这不影响对外可售（sq-lq 不变），但会让"wq 与已扣减笔数"的差短时变大。
+  google.protobuf.Duration settle_backoff_max = 14;
   google.protobuf.Duration plan_interval = 6;
   google.protobuf.Duration reconcile_interval = 7;
   // 0 = 关闭自动回收 loop（端到端测试需要"只在我显式调用时才回收"）。

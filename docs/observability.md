@@ -42,11 +42,12 @@ observability:
 | `inventory_settle_batch_seconds` | histogram | `result`（同上） |
 | `inventory_settle_cycle_seconds` | histogram | — |
 | `inventory_settle_cycle_inflight_seconds` | gauge | — |
+| `inventory_settle_interval_seconds` | gauge | — |
 
 分区那三条来自后台的 janitor（见 [分区运维](partitions.md)）：它们回答的是"数据面结构是否还在自动维护"，
 与请求量无关，所以放在第二个 `## 数据面维护` 看板分区里。
 
-结算那四条是**唯一能发现"结算停摆"的信号**，值得单独说清楚：
+结算那五条是**唯一能发现"结算停摆"的信号**，值得单独说清楚：
 
 - 结算循环卡住时，对外完全看不出来 —— 扣减照常 200，只是 `wq`/`consumed_quantity` 不再涨，
   等到某次 `Reclaim` 才变成一个几千行的大事务。所以它必须自己在 `/metrics` 上留痕。
@@ -54,6 +55,10 @@ observability:
   活跃 `L` 个、每轮 `N` 个时，任一锁单最多等 `⌈L/N⌉` 轮。
 - 但一圈没走完时 `cycle_seconds` **没有样本**，所以还要 `cycle_inflight_seconds`：
   它持续贴着 2× 期望一圈耗时，就是"永远走不完一圈"的唯一可见证据。
+- `interval_seconds` 是"当前生效的轮询间隔"。空闲退避（[ADR-0013](adr/0013-settle-pacing-config.md)）
+  会让它从 `settle_interval` 逐轮翻倍到 `settle_backoff_max`，所以它同时是两件事的解释变量：
+  **`wq` 为什么滞后**（它等于上限），以及**结算是不是真的没活**（`rounds_total{result="idle"}` 在涨而它到顶）。
+  只看 `wq` 落后于成功扣减笔数就报警，没有这条 gauge 会全是误报。
 - `result=busy` 在多 pod 下是正常现象（多个实例的游标窗口重叠时抢同一行），
   告警只该盯 `failed`；`idle` 在没有活跃锁单时也正常，别把它做成噪音。
 
@@ -236,6 +241,15 @@ histogram_quantile(0.5, rate(inventory_settle_cycle_seconds_bucket[10m]))
 
 # 结算圈子的在途时长：持续 > 2×期望一圈耗时 = 结算跟不上新增锁单
 inventory_settle_cycle_inflight_seconds
+
+# 当前生效的结算间隔：贴着 settle_backoff_max = 一直没活（正常）；
+# 一直停在最小值且 idle 在涨 = 退避被关掉了，检查 settle_backoff_max 是否 <= settle_interval
+inventory_settle_interval_seconds
+
+# "wq 滞后"的量化：成功扣减笔数 − wq 增量，稳态应当只在 backoff 窗口内有差
+# （没有直接指标，用两个源的 rate 相减；差持续扩大才是真的没在结算）
+sum(rate(inventory_server_handled_total{operation="/inventory.v1.Inventory/Deduct",code="0"}[5m]))
+- sum(rate(inventory_settle_rounds_total{result="settled"}[5m]))
 
 # 连接池平均排队时长（等连接，不是 SQL 慢）
 rate(inventory_db_pool_acquire_seconds_total[1m]) / clamp_min(rate(inventory_db_pool_acquire_total[1m]), 0.001)

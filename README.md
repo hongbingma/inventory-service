@@ -107,6 +107,15 @@ lq  ── 已划拨给锁单、还没结账的额度（lq ⊂ sq）
 `⌈活跃数/批量⌉ × max(interval, 单轮预算)`（[ADR-0012](docs/adr/0012-settle-cursor-rotation.md)）。
 配套的 `ix_lock_order_settle` partial index 让"走完一圈"的成本等于活跃行数、与历史累计的终态行无关。
 
+**波谷不再空转（v0.0.8）。** 一圈里若没有任何未结明细，每次尝试仍是一条完整事务（6 条语句 + 一次 commit fsync），
+本机约 5ms/锁单。活跃锁单多于每轮批量时，这些事务**绝大多数什么都没搬**。所以三个参数外置
+（`settle_interval` / `settle_batch` / `settle_backoff_max`），并且只在"纯空转"时退避：
+间隔逐轮翻倍到上限，一旦搬了账（或出现 `busy`/`failed`）立刻回到最小间隔。
+实测 200 个活跃锁单、零未结明细、纯空闲 10s：固定 200ms 心跳产生 **3251** 条 PG 事务，退避后 **105** 条。
+代价写在明处——新明细最长等 `settle_backoff_max` 才进 `wq`，所以单条锁单延迟上界变成
+`max(一圈, settle_backoff_max)`；`sq-lq` 不受影响，`wq` 的滞后由 `inventory_settle_interval_seconds` 暴露
+（[ADR-0013](docs/adr/0013-settle-pacing-config.md)）。
+
 ### 3.3 锁单：把额度"预约"给一批请求
 
 `Lock` 把总库存的一部分划给某个锁单（`lock_order`）：只做 `lq += qty`（条件 `sq - lq >= qty`），
@@ -262,13 +271,37 @@ repeated int64 inventory_ids = 1
 > （看板 `inventory / inventory-service 总览`，含吞吐、分位、在途、goroutine、RSS、GC 共 9 个面板，
 > 指标→日志→链路可互跳）。
 
-### 5.3 复现
+### 5.3 波谷成本：空闲时结算不再空转
+
+压测一直在造活，所以**波谷的成本在压测里根本看不出来**。单独造 200 个活跃锁单、零未结明细，
+让它纯空闲 10s，只数 PG 事务（`pg_stat_database.xact_commit + xact_rollback`）：
+
+| 版本 | 空闲 10s 的 PG 事务数 | 折算 |
+| --- | --- | --- |
+| 固定 200ms 心跳 | 3251 | ≈ 325 tx/s，全部 `delta = 0` |
+| 空闲退避到 30s | 105 | ≈ 10.5 tx/s，仅剩巡检类循环 |
+
+同期吞吐没有回归，反而略升（同一台机器、同一库、交替两轮）：
+新 **2430 / 2469 QPS** vs 老 **2127 / 2161 QPS**（20 并发 × 8s，0 失败，`wq` 增量与成功扣减一致）。
+原因很直接——少掉的是与请求争抢同一份 PG 提交能力的空事务。
+
+### 5.4 复现
 
 ```bash
 make up            # 容器：PG 15432 / Redis 16379 / 服务 8000+9000 / 诊断 6060
 make load CONCURRENCY=100 DURATION=30s        # 吞吐与分位
 make load-csv CONCURRENCY=100 DURATION=60s    # 带逐秒时序，便于画图
 make soak CONCURRENCY=100 SOAK_DURATION=30m   # 长稳：自动判定 goroutine/RSS 泄漏
+```
+
+波谷成本可以这样自己量（先造活跃锁单、不打请求，只看事务）：
+
+```bash
+psql "$DSN" -tAc "select xact_commit+xact_rollback from pg_stat_database where datname='inventory_test'"
+sleep 10
+psql "$DSN" -tAc "select xact_commit+xact_rollback from pg_stat_database where datname='inventory_test'"
+# 两次相减 = 这 10s 的空转事务数；把 settle_backoff_max 配成与 settle_interval 相等即可回到老行为做对照
+curl -s 127.0.0.1:6060/metrics | grep '^inventory_settle_interval_seconds'
 ```
 
 ⚠️ 压测务必用压测配置起服务（`make run-bench`，或容器自带的 `config.docker.yaml`，均已是 `rate_limit: 100000` / 超时 1s）。
@@ -358,10 +391,10 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
 
 | 层 | 命令 | 覆盖 |
 | --- | --- | --- |
-| 单元 | `make test` | 合批、桶脚本参数、错误映射、日志脱敏、参数校验（注解生效 + 20 个 RPC 零值必拒 + 嵌套路径）、压测工具解析与泄漏判定、分区边界解析与滚动计划、孤儿巡检判断逻辑（只删终态/不存在、batch 截断、SCAN 重复、单条失败不中断）、结算游标轮转（250 个活跃单在 5 轮内全覆盖、回绕边界、失败也推进、0 预算每轮推进一个、空转不记圈） |
+| 单元 | `make test` | 合批、桶脚本参数、错误映射、日志脱敏、参数校验（注解生效 + 20 个 RPC 零值必拒 + 嵌套路径）、压测工具解析与泄漏判定、分区边界解析与滚动计划、孤儿巡检判断逻辑（只删终态/不存在、batch 截断、SCAN 重复、单条失败不中断）、结算游标轮转（250 个活跃单在 5 轮内全覆盖、回绕边界、失败也推进、0 预算每轮推进一个、空转不记圈）、结算退避（翻倍到上限后停住、有活立刻复位、`backoff_max <= interval` 即关闭退避、注入式 loop 的等待序列、`busy`/`failed` 不算空闲） |
 | 集成 | `make test-integration` | 分区 janitor 连真库：边界接续、幂等、default 告警、DETACH、单实例互斥、无空洞路由；事务 savepoint：坏的一条只回滚自己；Redis 连真实例：建桶带 TTL、扣减滑动续期、标记/闸门各用自己的 TTL、`Drop` 保标记而 `DropFamily` 删干净；锁单状态查询 SQL、结算游标索引（存在 + 必须是 `where status = 1` 的 partial index） |
 | 静态 | `make check` | 文档与 proto 一致性（错误码目录 + openapi 生成物未漂）、gofmt、`go vet` |
-| 契约 | `make test-http` | 159 项 HTTP 断言：主链路、幂等、锁单生命周期、静默期、错误码、查询、参数校验（`VALIDATOR` 的 `field`/`hint`） |
+| 契约 | `make test-http` | 160 项 HTTP 断言：主链路、幂等、锁单生命周期、静默期、错误码、查询、参数校验（`VALIDATOR` 的 `field`/`hint`） |
 | 容量 | `make load` / `make soak` | 吞吐/分位、reason 分布、收尾对账、泄漏判定（退出码 2/3 可进 CI） |
 
 ## 10. 设计取舍与已知边界
@@ -381,6 +414,11 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
   于是"单条锁单最长结算延迟"有了上界。代价是游标**每实例独立**，N 个副本的窗口会重叠、仍会抢同一批
   （重复只浪费往返，不重复搬账）；要消除重复得做起点错开或租约认领，这一步留给多副本验证一起做。
   见 [ADR-0012](docs/adr/0012-settle-cursor-rotation.md)。
+- **结算的空闲退避把"延迟上界"换成了"波谷成本"**（v0.0.8 起）：纯空转才翻倍、上限 `settle_backoff_max`（默认 30s），
+  于是新明细最长等 30s 才进 `wq`。这个交换是刻意的——`wq` 是内部记账量，对外可售（`sq-lq`）与它无关；
+  反过来说，**需要秒级看 `wq` 收敛的场景要把它调小**（睡眠/对账类链路不要依赖 `wq` 的实时性）。
+  多副本调试时务必先关退避（配成 `settle_backoff_max = settle_interval`），否则"两个实例互抢"会被退避糊住。
+  见 [ADR-0013](docs/adr/0013-settle-pacing-config.md)。
 - **单机验证口径**：服务、PG、Redis、压测工具同机，容量数字偏保守；未做多机、跨 AZ 验证。
 - **观测栈边界**：未含 cAdvisor / node_exporter，宿主与容器资源指标不在看板内；Promtail 可由 Grafana Alloy 接替。
 - **对外只暴露一个数量 `sq`**：`wq / oq / lq` 是内部记账结构，商户接口一个都不吐，`AdjustInventory` 也只收绝对值。
@@ -408,8 +446,11 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
 - `v0.0.3` — 明细表月分区自动滚动（janitor），带 9 项集成测试与压测期间的 DDL 验证。
 - `v0.0.4` — 可运维性补丁：accesslog 在 panic 时也留日志、批量建库存逐条 SAVEPOINT、`make check`（openapi 漂移 + gofmt + vet）、`kratos.StopTimeout(15s)`、版本号改为 ldflags 注入。
 - `v0.0.5` — OpenAPI 改由 proto 注解 + `protoc-gen-openapiv2` 生成（ADR-0005），`make openapi-check` 用重生成 + diff 守漂移。
-- `v0.0.7` — 请求形状校验迁进 proto：`(buf.validate.field)` 注解 + protovalidate 适配器，新增 `400 VALIDATOR` 与 `metadata.hint`，删掉 service 层 42 处 `requireX`，补 20 个 RPC 的零值必拒测试与 17 项冒烟断言（ADR-0010）。
 - `v0.0.6` — 契约与语义收敛：对外只暴露 `sq`、`AdjustInventory` 收绝对值 + 版本 CAS、商家编辑库存 `SetInventoryQuantity`（关闸 → 屏障 → 结清 → 写绝对值，加货走直改）、桶卖空后的收拢回落与 `SOLD_OUT` 短路、扣减成功只回 `200 + request_no`、补两个临界用例（1+1 扣 2、10+10 扣 15）。
+- `v0.0.7` — 请求形状校验迁进 proto：`(buf.validate.field)` 注解 + protovalidate 适配器，新增 `400 VALIDATOR` 与 `metadata.hint`，删掉 service 层 42 处 `requireX`，补 20 个 RPC 的零值必拒测试与 17 项冒烟断言（ADR-0010）。
+- `v0.0.8` — 后台维护三件事一次收口：Redis 键族三个 TTL + 终态孤儿巡检（ADR-0011）；
+  结算扫描改进程内游标轮转（ADR-0012）；结算参数外置 + 空闲退避 + `inventory_settle_interval_seconds`（ADR-0013）。
+  压测实测新老 `+13%` QPS（2430/2469 vs 2127/2161，20 并发 8s，0 失败），空闲 10s 的 PG 事务数从 3251 降到 105。
 
 ## 文档
 

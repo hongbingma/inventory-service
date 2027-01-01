@@ -129,20 +129,84 @@ func (u *Usecase) Get(ctx context.Context, inventoryID int64) (GetOutput, error)
 
 // -- 结算 loop ---------------------------------------------------------------
 
-func (u *Usecase) settleLoop(ctx context.Context, every time.Duration) {
-	if every <= 0 {
-		return
+// settlePacer 决定结算 loop 下一轮等多久（空闲退避）。
+//
+// 为什么要退避：空转一轮也是一次完整事务（6 条语句 + 一次 commit fsync），
+// 本机实测约 5ms/锁单。390 个活跃锁单时，200ms 的心跳会被空转全部吃掉 ——
+// 而此时根本没有明细要合并。改成"没活就把间隔翻倍"后，稳态下空转次数按
+// log 下降，一旦真有明细进来立刻回到最小间隔。
+//
+// 代价必须写在一处：退避期间新明细最长要等 max 才被合并，
+// 于是 wq 的滞后从"一圈"变成 max(一圈, max)。这不影响对外可售（sq-lq 不变），
+// 但"wq 与已成功扣减笔数"的差会短时变大 —— 所以 max 可配、且默认 30s。
+type settlePacer struct {
+	min time.Duration // settle_interval：最小间隔，也是"有活"时的间隔
+	max time.Duration // settle_backoff_max：上限；<= min 表示关闭退避
+	cur time.Duration // 当前生效的间隔
+}
+
+func newSettlePacer(min, max time.Duration) *settlePacer {
+	if min <= 0 {
+		min = defaultSettleInterval
 	}
-	t := time.NewTicker(every)
+	if max < min {
+		max = min // 配成"上限小于下限"等于关掉退避，这里直接当关闭处理
+	}
+	return &settlePacer{min: min, max: max, cur: min}
+}
+
+// next 返回下一轮该等多久：有活就回最小间隔，纯空转才翻倍、封顶。
+func (p *settlePacer) next(idle bool) time.Duration {
+	if !idle {
+		p.cur = p.min
+		return p.cur
+	}
+	if p.cur < p.max {
+		next := p.cur * 2
+		if next > p.max {
+			next = p.max
+		}
+		p.cur = next
+	}
+	return p.cur
+}
+
+// driveSettleLoop 是结算 loop 的骨架：跑一轮 → 问 pacer 下一轮等多久 → 等 → 再跑。
+//
+// round / onWait 用参数注入，是为了让"退避序列"能被单测直接钉住：
+// 真定时器只影响节奏，不影响 onWait 收到的序列。
+func driveSettleLoop(
+	ctx context.Context,
+	p *settlePacer,
+	round func(context.Context) settleRound,
+	onWait func(time.Duration),
+) {
+	t := time.NewTimer(p.cur)
 	defer t.Stop()
+	if onWait != nil {
+		onWait(p.cur)
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			u.SettleOnce(ctx)
 		}
+		wait := p.next(round(ctx).idle())
+		if onWait != nil {
+			onWait(wait)
+		}
+		t.Reset(wait)
 	}
+}
+
+func (u *Usecase) settleLoop(ctx context.Context, p *settlePacer) {
+	driveSettleLoop(ctx, p, u.settleOnce, func(d time.Duration) {
+		// 当前生效的间隔必须暴露出去：否则"为什么 wq 滞后 30s"在指标里是空白。
+		if u.settleMetrics != nil {
+			u.settleMetrics.SetSettleInterval(d.Seconds())
+		}
+	})
 }
 
 // SettleMetrics 是结算循环的观测出口。
@@ -154,6 +218,7 @@ type SettleMetrics interface {
 	ObserveSettleRound(result string, seconds float64)
 	ObserveSettleCycle(seconds float64)
 	SetSettleCycleInflight(seconds float64)
+	SetSettleInterval(seconds float64)
 }
 
 // settleSweep 是结算扫描的进程内游标：只增，到活跃集末尾回绕。
@@ -189,6 +254,13 @@ type settleRound struct {
 	Cycle    time.Duration // 非零表示本轮走完了一整圈，值即单条锁单的最长结算延迟上界
 	Inflight time.Duration // 本圈已耗时；长期贴着 2×期望值说明结算速度跟不上新增锁单
 	Wrapped  bool          // 本轮触发回绕
+}
+
+// idle 表示"这一轮没有需要合并的东西"：没搬账、没被抢锁、没出错。
+// 只看 Settled 是不够的 —— busy/failed 都说明有东西在动或有东西要查，
+// 都不该用"把间隔拉长"的方式掩盖掉（那会让排查窗口变长 30 倍）。
+func (r settleRound) idle() bool {
+	return r.Settled == 0 && r.Busy == 0 && r.Failed == 0
 }
 
 // settleBatch 是结算循环的一轮：按游标取一批 → 逐个搬账 → 推进游标。
@@ -277,8 +349,19 @@ func settleBatch(
 
 // SettleOnce 跑一轮结算，返回本轮成功结算（delta > 0）的锁单数与搬账总量。
 func (u *Usecase) SettleOnce(ctx context.Context) (rounds int, delta int64) {
+	r := u.settleOnce(ctx)
+	return r.Settled, r.Delta
+}
+
+// settleOnce 是 SettleOnce 的完整版本：连"这一轮算不算空转"一起返回，
+// 退避判断要的正是后者。
+func (u *Usecase) settleOnce(ctx context.Context) settleRound {
 	start := time.Now()
-	r := settleBatch(ctx, &u.sweep, maxSettlePerRun, settleRoundBudget,
+	batch := u.settleBatch
+	if batch <= 0 {
+		batch = maxSettlePerRun
+	}
+	r := settleBatch(ctx, &u.sweep, batch, settleRoundBudget,
 		u.lo.ListActiveLockOrders, u.Settle)
 	elapsed := time.Since(start)
 
@@ -298,5 +381,5 @@ func (u *Usecase) SettleOnce(ctx context.Context) (rounds int, delta int64) {
 		}
 		m.SetSettleCycleInflight(r.Inflight.Seconds())
 	}
-	return r.Settled, r.Delta
+	return r
 }

@@ -14,18 +14,25 @@ import (
 
 // 常量集中在这里，避免"魔法数字散落在各层"。
 const (
-	maxAttempts     = 3
-	backoffUnit     = 800 * time.Microsecond
-	settleTimeout   = 3 * time.Second
-	reclaimTimeout  = 5 * time.Second
-	defaultBuckets  = 10
+	maxAttempts    = 3
+	backoffUnit    = 800 * time.Microsecond
+	settleTimeout  = 3 * time.Second
+	reclaimTimeout = 5 * time.Second
+	defaultBuckets = 10
+	// settle_batch 的默认值与上限。上限与 data 层的夹取保持一致（两边都要夹：
+	// 配置来自外部，夹取不能只依赖调用链下游）。
 	maxSettlePerRun = 100
+	maxSettleBatch  = 500
 	// settleRoundBudget 是单轮结算的总时间预算。没有它，"一条锁单最多等一圈"
 	// 就没有上界：100 个候选 × 每单 3s 超时 = 理论上 300s 一轮。
-	settleRoundBudget  = 500 * time.Millisecond
-	maxReclaimPerRun   = 50
-	maxPlansPerRun     = 20
-	maxMergeLockOrders = 100
+	settleRoundBudget = 500 * time.Millisecond
+	// 结算的两个默认时长：最小间隔（有活时的节奏）、空闲退避上限
+	// （它同时就是"新明细最长等多久"，见 settlePacer）。
+	defaultSettleInterval   = 200 * time.Millisecond
+	defaultSettleBackoffMax = 30 * time.Second
+	maxReclaimPerRun        = 50
+	maxPlansPerRun          = 20
+	maxMergeLockOrders      = 100
 )
 
 // Usecase 是编排层：选路（桶 or DB）、事务边界、重试预算、后台 loop。
@@ -47,6 +54,8 @@ type Usecase struct {
 	healer *healer
 	// soldout 是售完标记（见 soldout.go）：售完后的重试风暴不该打到 Redis/DB。
 	soldout *soldOutMark
+	// settleBatch 是每轮最多合并的锁单数（来自 settle_batch，默认 maxSettlePerRun）。
+	settleBatch int32
 	// sweep 是结算扫描的游标（见 lock.go）。进程内、不持久化：重启从表头重扫
 	// 一圈，代价是几次"delta 为 0"的空事务，换来的是一条永远不会不同步的游标。
 	sweep settleSweep
@@ -68,6 +77,7 @@ func NewUsecase(
 	u := &Usecase{
 		inv: inv, ded: ded, lo: lo, plans: plans, tx: tx, buckets: buckets,
 		settleMetrics: m,
+		settleBatch:   maxSettlePerRun,
 		quiet:         durationOr(c.GetQuietPeriod(), 10*time.Second),
 		autoRebuild:   c.GetAutoRebuild(),
 		healer:        newHealer(),
@@ -101,10 +111,28 @@ func (u *Usecase) Start(ctx context.Context, c *conf.App) func() {
 	var wg sync.WaitGroup
 
 	if u.buckets != nil {
+		// 结算的三个参数在这里一次性收敛：间隔 / 批量 / 退避上限。
+		// 顺手把"配到不合理"的情况说清楚 —— 这类错误不该等到线上观察指标才发现。
+		minWait := durationOr(c.GetSettleInterval(), defaultSettleInterval)
+		maxWait := durationOr(c.GetSettleBackoffMax(), defaultSettleBackoffMax)
+		if batch := c.GetSettleBatch(); batch > 0 {
+			if batch > maxSettleBatch {
+				slog.Warn("settle_batch 超上限，按上限跑", "want", batch, "used", maxSettleBatch)
+				batch = maxSettleBatch
+			}
+			u.settleBatch = batch
+		}
+		if maxWait < minWait {
+			slog.Warn("settle_backoff_max < settle_interval，空闲退避已关闭",
+				"settle_interval", minWait, "settle_backoff_max", maxWait)
+		}
+		slog.Info("settle loop config",
+			"min_interval", minWait, "backoff_max", maxWait, "batch", u.settleBatch)
+		pacer := newSettlePacer(minWait, maxWait)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			u.settleLoop(ctx, durationOr(c.GetSettleInterval(), 200*time.Millisecond))
+			u.settleLoop(ctx, pacer)
 		}()
 		if d := durationOr(c.GetReclaimInterval(), 0); d > 0 {
 			wg.Add(1)
