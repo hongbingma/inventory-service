@@ -108,13 +108,21 @@ observability:
 
 ## 6. 中间件顺序（两个协议同一段链）
 
+顺序只有一处定义：`internal/server/chain.go` 的 `MiddlewareSet.Chain()`，HTTP 与 gRPC 各自只把自己的
+timeout 预算传进去。以前两个注册点各写一遍、还用三层嵌套 `append` 拼切片，读的人得从最里层往外拆；
+现在改名换顺序只改一个函数，双协议也不可能悄悄漂开。
+
 ```
-recovery → tracing → metrics → accesslog → requestno → timeout → handler
+recovery → tracing → metrics → requestno → accesslog → timeout → validate → handler
 ```
 
 - `recovery` 最外层：panic 也要被记成一次失败请求，否则指标"少一笔"。
 - `tracing` 在 `metrics` 之前：指标要能对应到那次调用的 trace。
+- `requestno` 在 `accesslog` 之前：日志要直接打出幂等键，放在后面中间件读不到。
 - `accesslog` 在 `metrics` 之后：日志里的 latency/code 已经算好，且慢请求判断不受采样影响。
+- `timeout` 在内层：预算只覆盖"真正干活"那段，不含观测与日志耗时。
+- `validate` 最里层（`timeout` 之后、handler 之前）：否则被 `VALIDATOR` 拒掉的请求在 metrics 里等于没发生过，
+  而且要在 handler 之前挡住，免得白跑一次业务逻辑。
 
 ## 7. 怎么验
 
@@ -307,6 +315,6 @@ OTLP 导出失败只丢链路，不影响请求（batch exporter 自己重试，
 ### 一个被这轮顺带修掉的顺序 bug
 
 `request_no` 之前一直是空的：`requestno.RequestNo()` 排在 AccessLog **之后**，日志中间件读不到它。
-现在链是 `recovery → tracing → metrics → requestno → accesslog → timeout → handler`，
+现在链是 `recovery → tracing → metrics → requestno → accesslog → timeout → validate → handler`（见 `internal/server/chain.go`），
 `request_no` 与 `meta["x-request-no"]` 都能稳定落上——这类"字段看着有、其实永远为空"的问题，
 比字段缺失更难发现。

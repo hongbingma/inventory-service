@@ -96,8 +96,8 @@ func New(cServer *conf.Server, cData *conf.Data, cApp *conf.App, cObs *conf.Obse
 	svc := service.New(uc)
 	mws := server.NewMiddlewareSet(cApp, cObs, obs, logger)
 
-	hs := server.NewHTTPServer(cServer, cApp, svc, mws, logger)
-	gs := server.NewGRPCServer(cServer, cApp, svc, mws, logger)
+	hs := server.NewHTTPServer(cServer, cApp, svc, mws)
+	gs := server.NewGRPCServer(cServer, cApp, svc, mws)
 	// 诊断端口当成一个普通 kratos server 管：生命周期、优雅停机全部复用 kratos.App，
 	// 不在 main 里手起 goroutine（那样最容易漏掉停）。
 	diag := observability.NewDiagServer(cObs.GetMetricsAddr(), obs, logger)

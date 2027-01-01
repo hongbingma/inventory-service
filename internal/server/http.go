@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/go-kratos/kratos/v3/middleware"
-	"github.com/go-kratos/kratos/v3/middleware/recovery"
 	khttp "github.com/go-kratos/kratos/v3/transport/http"
 	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -20,7 +19,6 @@ import (
 	"github.com/hongbingma/inventory-service/internal/observability"
 	middlewarex "github.com/hongbingma/inventory-service/internal/pkg/middleware"
 	"github.com/hongbingma/inventory-service/internal/pkg/requestno"
-	"github.com/hongbingma/inventory-service/internal/pkg/validate"
 	"github.com/hongbingma/inventory-service/internal/service"
 )
 
@@ -79,21 +77,12 @@ func (m *MiddlewareSet) AccessLog() []middleware.Middleware {
 }
 
 // NewHTTPServer 组装 kratos HTTP server。
-func NewHTTPServer(c *conf.Server, app *conf.App, svc *service.Service, mws *MiddlewareSet, logger *slog.Logger) *khttp.Server {
+func NewHTTPServer(c *conf.Server, app *conf.App, svc *service.Service, mws *MiddlewareSet) *khttp.Server {
 	opts := []khttp.ServerOption{
 		khttp.Address(addr(c.GetHttp().GetAddr(), ":8000")),
 		khttp.Timeout(dur(c.GetHttp().GetTimeout(), 30*time.Millisecond)),
-		khttp.Middleware(
-			append([]middleware.Middleware{recovery.Recovery()},
-				append(mws.Observability(),
-					append(append([]middleware.Middleware{requestno.RequestNo()}, mws.AccessLog()...),
-						middlewarex.Timeout(dur(app.GetRequestTimeout(), 30*time.Millisecond)),
-						// 校验放最里层（timeout 之后、handler 之前）：这样 metrics/accesslog
-						// 仍记录得到"被校验拒掉"的请求，否则统计里等于没发生过。
-						validate.Middleware(validate.Validate))...,
-				)...,
-			)...,
-		),
+		// 中间件链在 chain.go 里定义一次，两个协议共用（顺序即语义，见那里的注释）。
+		khttp.Middleware(mws.Chain(dur(app.GetRequestTimeout(), 30*time.Millisecond))...),
 		// v3 把 json / protojson 拆成两个 codec：application/json 默认不再能
 		// Unmarshal proto 消息，所以这里显式装 protojson 编解码。
 		khttp.RequestDecoder(middlewarex.DecodeRequest),
