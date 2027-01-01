@@ -49,6 +49,12 @@ http() {
 status_of() { printf '%s' "${1%%|*}"; }
 body_of()   { printf '%s' "${1#*|}"; }
 
+# settle_now 显式触发一次立即结算，别指望后台 loop 在这 1 秒里跑过。
+# ADR-0013 的空闲退避会把它压到 30s：低流量脚本里"sleep 1 再看 wq"必然翻车
+# （v0.0.9 这次就是这样翻的，6 条断言全红）。merge 与后台 loop 走同一个 Settle，
+# 区别只是"现在就要"。
+settle_now() { http POST "/api/v1/inventory/$1/merge" '{}' >/dev/null 2>&1 || true; }
+
 # 每个用例都用唯一键，重复跑不会互相污染（幂等键撞上就是 400 duplicated）
 RUN=$(date +%s)$RANDOM
 TID=$((RUN % 100000))
@@ -241,7 +247,7 @@ r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$C_SKU,\"wa
 eq "临界（1+1 下单 2）=200" "$(status_of "$r")" 200
 has "成功只回 request_no" "$(body_of "$r")" "\"request_no\":\"c-ded-$RUN\""
 no_has "回包不含 path（实现细节不进契约）" "$(body_of "$r")" path
-sleep 1
+settle_now "$CID"
 r=$(http POST "/api/v1/inventory/$CID/reconcile" '{}')
 has "结算后两件都进 wq" "$(body_of "$r")" '"wq":"2"'
 has "结算后 sq=0" "$(body_of "$r")" '"sq":"0"'
@@ -295,7 +301,7 @@ r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$T_SKU,\"wa
 eq "15 件（10 桶 + 10 DB）=200" "$(status_of "$r")" 200
 r=$(http POST "/api/v1/inventory/lock/$TLID/reconcile" '{}')
 has "补量后桶里剩 5（补 10 扣 15）" "$(body_of "$r")" '"bucket_remaining":"5"'
-sleep 1
+settle_now "$TID2"
 r=$(http POST "/api/v1/inventory/$TID2/reconcile" '{}')
 has "结算后 sq=5" "$(body_of "$r")" '"sq":"5"'
 has "结算后 lq=5（补的 10 件里 15 件已结，剩 5 待结算）" "$(body_of "$r")" '"lq":"5"'
