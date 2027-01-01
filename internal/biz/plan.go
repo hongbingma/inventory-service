@@ -19,16 +19,7 @@ type PlanInput struct {
 // 排期不直接建锁单，而是"到点再建"：额度是信用，不是订单。
 // 提前把额度划出去，等于提前冻结可售，热点没来时 DB 路径就少了一大块可卖。
 func (u *Usecase) CreatePlan(ctx context.Context, in PlanInput) (LockPlan, error) {
-	if in.InventoryID <= 0 {
-		return LockPlan{}, Invalid("inventory_id", "库存 id 必须为正")
-	}
-	if in.LockQuantity <= 0 {
-		return LockPlan{}, Invalid("lock_quantity", "划拨数量必须为正")
-	}
-	// interval_seconds 与 DDL 的默认/最小心跳对齐：太小的周期只会让排期自己打自己。
-	if in.IntervalSeconds < 60 {
-		return LockPlan{}, Invalid("interval_seconds", "周期必须 >= 60 秒")
-	}
+	// 形状（id、划拨量、interval_seconds 的 60s 下限）全在 proto 注解里（ADR-0010）。
 	return u.plans.CreatePlan(ctx, in.InventoryID, in.LockQuantity, in.BucketSize, in.IntervalSeconds)
 }
 

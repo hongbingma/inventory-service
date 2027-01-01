@@ -57,12 +57,9 @@ type DeductResult struct {
 // 注意这里不做"桶有余额才走桶"的判断 —— 余额判断在 Lua 里原子完成，
 // 在 Go 里先查一遍只会引入 TOCTOU。
 func (u *Usecase) Deduct(ctx context.Context, in DeductInput) (DeductOutput, error) {
-	if in.OrderNo == "" {
-		return DeductOutput{}, Invalid("order_no", "订单号不能为空")
-	}
-	if in.Quantity <= 0 {
-		return DeductOutput{}, Invalid("quantity", "扣减数量必须为正")
-	}
+	// 形状（order_no 非空、quantity 在 1..上限）在 proto 注解里（ADR-0010）。
+	// 这里刻意不重复校验：热路径上多两次分支没意义，更重要的是别让同一个字段
+	// 非法时出现两种 reason（VALIDATOR 与 INVALID_ARGUMENT），那会让违约统计失真。
 
 	invID, err := u.inv.GetIDByBizKey(ctx, in.TenantID, in.SKUID, in.WarehouseID)
 	if err != nil {
@@ -429,9 +426,6 @@ func (u *Usecase) writeBucketLedger(ctx context.Context, cmd BatchDeductCmd) (De
 
 // Confirm 支付确认：wq -> oq。
 func (u *Usecase) Confirm(ctx context.Context, in ConfirmInput) (StateOutput, error) {
-	if in.DeductionRequestNo == "" {
-		return StateOutput{}, Invalid("deduction_request_no", "要作用的扣减单据号不能为空")
-	}
 	// 桶路径单据必须先结算：这笔量还在明细里、wq 里没有，直接确认会撞 wq 不足。
 	if err := u.settleBeforeStateChange(ctx, in.DeductionRequestNo); err != nil {
 		return StateOutput{}, err
@@ -473,9 +467,6 @@ func (u *Usecase) Confirm(ctx context.Context, in ConfirmInput) (StateOutput, er
 
 // Rollback 取消回补：未确认退 wq、已确认退 oq，两者都回 sq（sq+wq+oq 总额不变）。
 func (u *Usecase) Rollback(ctx context.Context, in RollbackInput) (StateOutput, error) {
-	if in.DeductionRequestNo == "" {
-		return StateOutput{}, Invalid("deduction_request_no", "要作用的扣减单据号不能为空")
-	}
 	if err := u.settleBeforeStateChange(ctx, in.DeductionRequestNo); err != nil {
 		return StateOutput{}, err
 	}

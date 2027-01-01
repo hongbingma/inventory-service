@@ -29,9 +29,6 @@ type HandoffInput struct {
 // 为什么这里不结算：关桶的瞬间可能还有"Redis 已扣、明细未写"的在途请求，
 // 这时结算算出来的 settled 不含它们，回收就会把它们的额度误当未售出还回去。
 func (u *Usecase) Close(ctx context.Context, in CloseInput) (CloseResult, error) {
-	if in.LockOrderID <= 0 {
-		return CloseResult{}, Invalid("lock_order_id", "锁单 id 必须为正")
-	}
 	var out CloseResult
 	err := u.tx.InTx(ctx, func(ctx context.Context) error {
 		lo, replayed, err := u.lo.CloseLockOrder(ctx, in.LockOrderID, in.HoldForHandoff)
@@ -53,9 +50,6 @@ func (u *Usecase) Close(ctx context.Context, in CloseInput) (CloseResult, error)
 // 回收是整套设计里唯一"能凭空改变可售量"的动作，所以它有三道门：
 // status 必须是 closed、静默期必须走完、结算必须在同一个事务里做完。
 func (u *Usecase) Reclaim(ctx context.Context, lockOrderID int64) (ReclaimResult, error) {
-	if lockOrderID <= 0 {
-		return ReclaimResult{}, Invalid("lock_order_id", "锁单 id 必须为正")
-	}
 	res, err := retry(ctx, func() (ReclaimResult, error) {
 		return u.reclaimOnce(ctx, lockOrderID, false)
 	})

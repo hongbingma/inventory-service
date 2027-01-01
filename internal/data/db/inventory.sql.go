@@ -9,48 +9,6 @@ import (
 	"context"
 )
 
-const addInventoryDeltas = `-- name: AddInventoryDeltas :one
-update inventory
-   set sq = sq + $1, wq = wq + $2,
-       oq = oq + $3, lq = lq + $4,
-       version = version + 1, updated_at = now()
- where inventory_id = $5
-returning sq, wq, oq, lq
-`
-
-type AddInventoryDeltasParams struct {
-	SqDelta     int64
-	WqDelta     int64
-	OqDelta     int64
-	LqDelta     int64
-	InventoryID int64
-}
-
-type AddInventoryDeltasRow struct {
-	Sq int64
-	Wq int64
-	Oq int64
-	Lq int64
-}
-
-func (q *Queries) AddInventoryDeltas(ctx context.Context, arg AddInventoryDeltasParams) (AddInventoryDeltasRow, error) {
-	row := q.db.QueryRow(ctx, addInventoryDeltas,
-		arg.SqDelta,
-		arg.WqDelta,
-		arg.OqDelta,
-		arg.LqDelta,
-		arg.InventoryID,
-	)
-	var i AddInventoryDeltasRow
-	err := row.Scan(
-		&i.Sq,
-		&i.Wq,
-		&i.Oq,
-		&i.Lq,
-	)
-	return i, err
-}
-
 const confirmInventoryWQToOQ = `-- name: ConfirmInventoryWQToOQ :one
 update inventory
    set wq = wq - $1, oq = oq + $1,

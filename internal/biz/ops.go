@@ -95,18 +95,8 @@ func (u *Usecase) BatchGetInventory(ctx context.Context, ids []int64) ([]Invento
 func (u *Usecase) AdjustInventory(ctx context.Context, cmd AdjustCmd) (AdjustResult, error) {
 	// 调整是"可能加货"的写操作，先把售完标记清掉（否则加货后一秒内还报售完）。
 	defer u.soldout.clear(cmd.InventoryID)
-	if cmd.InventoryID <= 0 {
-		return AdjustResult{}, Invalid("inventory_id", "库存 id 必须为正")
-	}
-	if cmd.TargetSq < 0 {
-		return AdjustResult{}, Invalid("target_sq", "调整后的可售量不能为负")
-	}
-	if cmd.Operator == "" {
-		return AdjustResult{}, Invalid("operator", "必须记录操作人")
-	}
-	if cmd.Reason == "" {
-		return AdjustResult{}, Invalid("reason", "必须记录调整原因")
-	}
+	// 形状（inventory_id > 0、target_sq >= 0、operator/reason 必填与限长）由 proto 注解保证
+	// （ADR-0010）。这里只留 proto 表达不了的那条：目标值不能低于已划拨未结算的 lq —— 它要读库。
 
 	var res AdjustResult
 	var audit AdjustAudit
@@ -150,9 +140,6 @@ func (u *Usecase) AdjustInventory(ctx context.Context, cmd AdjustCmd) (AdjustRes
 // 语义与后台结算 loop 完全一致（同一个 Settle），区别只是"现在就要"。
 // 单个锁单失败不连坐：抢不到栅栏（ErrBusy）是正常现象，调用方看重试即可。
 func (u *Usecase) Merge(ctx context.Context, inventoryID int64) (MergeResult, error) {
-	if inventoryID <= 0 {
-		return MergeResult{}, Invalid("inventory_id", "库存 id 必须为正")
-	}
 	ids, err := u.lo.ListActiveLockOrdersByInventory(ctx, inventoryID, maxMergeLockOrders)
 	if err != nil {
 		return MergeResult{}, err

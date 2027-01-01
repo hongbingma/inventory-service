@@ -14,9 +14,6 @@ import (
 // Redis 那一段是"账 vs 缓存"的对照：桶余量必须等于 lock_quantity - Σ明细。
 // 不等只有两种可能 —— 缓存丢过数据（可 rebuild 修），或者有人在绕过服务改 Redis（要查）。
 func (u *Usecase) ReconcileLockOrder(ctx context.Context, lockOrderID int64) (ReconcileReport, error) {
-	if lockOrderID <= 0 {
-		return ReconcileReport{}, Invalid("lock_order_id", "锁单 id 必须为正")
-	}
 	lo, ok, err := u.lo.GetLockOrder(ctx, lockOrderID)
 	if err != nil {
 		return ReconcileReport{}, err
@@ -85,9 +82,6 @@ func (u *Usecase) ReconcileLockOrder(ctx context.Context, lockOrderID int64) (Re
 // 含 status=0（已关桶未回收）：关桶只改"还能不能走桶"，额度还在 lq 里；
 // 直到 reclaim 真的把 released 从 lq 摘掉、单子进终态，它才消失。
 func (u *Usecase) ReconcileInventory(ctx context.Context, inventoryID int64) (ReconcileReport, error) {
-	if inventoryID <= 0 {
-		return ReconcileReport{}, Invalid("inventory_id", "库存 id 必须为正")
-	}
 	inv, err := u.inv.GetInventory(ctx, inventoryID)
 	if err != nil {
 		return ReconcileReport{}, err

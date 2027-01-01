@@ -75,18 +75,8 @@ const maxEditLockOrders = 100
 func (u *Usecase) SetInventoryQuantity(ctx context.Context, cmd SetQuantityCmd) (SetQuantityResult, error) {
 	// 商家改数是明确的"可能加货"，先清售完标记。
 	defer u.soldout.clear(cmd.InventoryID)
-	if cmd.InventoryID <= 0 {
-		return SetQuantityResult{}, Invalid("inventory_id", "库存 id 必须为正")
-	}
-	if cmd.TargetSq < 0 {
-		return SetQuantityResult{}, Invalid("target_sq", "可售量不能为负")
-	}
-	if cmd.Operator == "" {
-		return SetQuantityResult{}, Invalid("operator", "必须记录操作人")
-	}
-	if cmd.Reason == "" {
-		return SetQuantityResult{}, Invalid("reason", "必须记录编辑原因")
-	}
+	// 形状（id、target_sq 上下限、operator/reason 必填与限长）在 proto 注解里（ADR-0010）。
+	// 这个用例里没有"读库才知道"的入参规则 —— 剩下的都是状态机与记账。
 
 	// 快速路径：商家只是**加货**（target > 当前 sq），且版本还是他读到的那一版。
 	//

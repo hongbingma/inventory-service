@@ -140,6 +140,9 @@ func (u *Usecase) Start(ctx context.Context, c *conf.App) func() {
 	var wg sync.WaitGroup
 
 	if u.buckets != nil {
+		// 没有 Redis 就没有桶路径：DB 扣减在同一个事务里就把 sq 划到 wq，不产生"已扣未结算"的明细，
+		// 也就没有东西要合并。所以这时候不起结算 loop，省掉一个常驻的事务源。
+		//
 		// 结算的三个参数在这里一次性收敛：间隔 / 批量 / 退避上限。
 		// 顺手把"配到不合理"的情况说清楚 —— 这类错误不该等到线上观察指标才发现。
 		minWait := durationOr(c.GetSettleInterval(), defaultSettleInterval)
@@ -194,12 +197,6 @@ func (u *Usecase) Start(ctx context.Context, c *conf.App) func() {
 		}
 	}
 }
-
-// HasBuckets 决定要不要跑结算 loop。
-func (u *Usecase) HasBuckets() bool { return u.buckets != nil }
-
-// QuietPeriod 是运维视图（日志/接口回显）用的静默期。
-func (u *Usecase) QuietPeriod() time.Duration { return u.quiet }
 
 // -- 内部工具 ----------------------------------------------------------------
 

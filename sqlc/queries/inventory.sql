@@ -25,14 +25,6 @@ select inventory_id, sq, wq, oq, lq, version
  where inventory_id = $1
    for update;
 
--- name: AddInventoryDeltas :one
-update inventory
-   set sq = sq + sqlc.arg(sq_delta), wq = wq + sqlc.arg(wq_delta),
-       oq = oq + sqlc.arg(oq_delta), lq = lq + sqlc.arg(lq_delta),
-       version = version + 1, updated_at = now()
- where inventory_id = sqlc.arg(inventory_id)
-returning sq, wq, oq, lq;
-
 -- name: DeductInventoryToWQ :one
 update inventory
    set sq = sq - sqlc.arg(quantity), wq = wq + sqlc.arg(quantity),

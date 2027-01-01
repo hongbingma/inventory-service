@@ -57,6 +57,14 @@ func (e *NotReadyError) Error() string {
 func (e *NotReadyError) Is(target error) bool { return target == ErrLockNotReady }
 
 // Invalid 构造一个字段错误。
+//
+// 适用边界（ADR-0010）：只用于 proto 注解表达不了的两类规则 ——
+//   - 要读库才知道的：如 target_sq 不能低于已划拨未结算的 lq；
+//   - 跨字段/跨单据一致性：如 order_no 与扣减单据不一致、Handoff 的 id 与 request-no 成对。
+//
+// 不要用它重做形状校验（必填、范围、长度）。那些规则在 proto 注解里，由 validate 中间件
+// 在 handler 之前拒绝，reason 是 VALIDATOR 并带 metadata.hint。两处都写会让同一个字段
+// 非法出现两种 reason，而 VALIDATOR 的存在意义正是"能统计出调用方违约的比例"。
 func Invalid(field, why string) error { return &FieldError{Field: field, Why: why} }
 
 // 分桶（Redis）专用哨兵：只在 data↔biz 之间流转。

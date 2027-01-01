@@ -29,12 +29,7 @@ type GetOutput struct {
 //
 // 锁序：lock_order(2) → inventory(4)。幂等靠 lock_order.request_no 唯一索引。
 func (u *Usecase) Lock(ctx context.Context, in LockInput) (LockOutput, error) {
-	if in.InventoryID <= 0 {
-		return LockOutput{}, Invalid("inventory_id", "库存 id 必须为正")
-	}
-	if in.LockQuantity <= 0 {
-		return LockOutput{}, Invalid("lock_quantity", "划拨数量必须为正")
-	}
+	// 形状（inventory_id > 0、lock_quantity > 0）在 proto 注解里（ADR-0010）。
 	// 开锁单意味着"这片额度要重新卖"，先把售完标记清掉。
 	defer u.soldout.clear(in.InventoryID)
 	plan := bucketPlan(in.LockQuantity, in.BucketSize)
@@ -117,9 +112,6 @@ func (u *Usecase) initBuckets(ctx context.Context, lockOrderID int64, plan bucke
 
 // Get 读库存（无锁）。
 func (u *Usecase) Get(ctx context.Context, inventoryID int64) (GetOutput, error) {
-	if inventoryID <= 0 {
-		return GetOutput{}, Invalid("inventory_id", "库存 id 必须为正")
-	}
 	inv, err := u.inv.GetInventory(ctx, inventoryID)
 	if err != nil {
 		return GetOutput{}, err
@@ -347,14 +339,10 @@ func settleBatch(
 	return out
 }
 
-// SettleOnce 跑一轮结算，返回本轮成功结算（delta > 0）的锁单数与搬账总量。
-func (u *Usecase) SettleOnce(ctx context.Context) (rounds int, delta int64) {
-	r := u.settleOnce(ctx)
-	return r.Settled, r.Delta
-}
-
-// settleOnce 是 SettleOnce 的完整版本：连"这一轮算不算空转"一起返回，
-// 退避判断要的正是后者。
+// settleOnce 跑一轮结算：连"这一轮算不算空转"一起返回，退避判断要的正是后者。
+//
+// 对外"现在就要结算"的入口是 Merge（按库存，见 ops.go），它逐单走 Settle；
+// 这里不再包一层导出的 SettleOnce —— 那层壳没人调用，还会让人以为"结算有两个入口"。
 func (u *Usecase) settleOnce(ctx context.Context) settleRound {
 	start := time.Now()
 	batch := u.settleBatch
