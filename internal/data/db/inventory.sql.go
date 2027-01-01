@@ -403,6 +403,7 @@ update inventory
    set sq = $1, version = version + 1, updated_at = now()
  where inventory_id = $2
    and version = $3
+   and lq <= $1
 returning inventory_id, sq, wq, oq, lq, version
 `
 
@@ -421,8 +422,14 @@ type SetInventorySqCASRow struct {
 	Version     int64
 }
 
-// 带版本条件的加货：商家补货走这条，不需要行锁、不需要结算。
-// 版本对不上（别处改过了）返回 0 行，由上层翻译成 409 STALE_VERSION。
+// 商家编辑库存的直改：只把 sq 设成绝对值，不动 lq/wq/oq、不动锁单、不动桶。
+// 两个条件缺一不可：
+//
+//	version = expected —— 唯一能证明"没人在同一行上改"的东西（划拨、扣减、结算都会 +1）；
+//	lq <= target      —— 安全网。上层已经判断过一次，但那是事务外读到 lq，
+//	                     这里再兜一道，保证 sq >= lq 这条不变量不可能被写坏。
+//
+// 0 行由上层翻译成 409 STALE_VERSION（真因可能是版本变了，也可能是并发划拨把 lq 顶高了）。
 func (q *Queries) SetInventorySqCAS(ctx context.Context, arg SetInventorySqCASParams) (SetInventorySqCASRow, error) {
 	row := q.db.QueryRow(ctx, setInventorySqCAS, arg.TargetSq, arg.InventoryID, arg.ExpectedVersion)
 	var i SetInventorySqCASRow

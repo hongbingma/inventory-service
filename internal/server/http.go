@@ -127,7 +127,6 @@ func registerOps(use func(selector string, ms ...middleware.Middleware), lim *mi
 	use(v1.OperationInventoryAddInventory, requestno.RequireRequestNo(), middlewarex.RateLimit(lim))
 	use(v1.OperationInventoryBatchAddInventory, requestno.RequireRequestNo(), middlewarex.RateLimit(lim))
 	use(v1.OperationInventoryBatchGetInventory, middlewarex.RateLimit(lim))
-	use(v1.OperationInventoryAdjustInventory, requestno.RequireRequestNo(), middlewarex.RateLimit(lim))
 	use(v1.OperationInventoryMergeInventory, middlewarex.RateLimit(lim))
 	use(v1.OperationInventoryRecycleInventory, middlewarex.RateLimit(lim))
 }

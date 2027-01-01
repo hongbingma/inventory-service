@@ -246,13 +246,13 @@ func (d *Data) FinalizeHandoff(ctx context.Context, lockOrderID, carried, settle
 	}))
 }
 
-func (d *Data) ListReclaimable(ctx context.Context, quietMillis int64, limit int32) ([]int64, error) {
+// ListReclaimable 只回答"有哪些单子想收"，不回答"现在能不能收"（ADR-0015）：
+// 能不能收由 biz 看 Redis 在途计数决定，读不出来才退回静默期兜底。
+func (d *Data) ListReclaimable(ctx context.Context, limit int32) ([]int64, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	ids, err := d.queries(ctx).ListReclaimableLockOrders(ctx, db.ListReclaimableLockOrdersParams{
-		Column1: quietMillis, Limit: limit,
-	})
+	ids, err := d.queries(ctx).ListReclaimableLockOrders(ctx, limit)
 	if err != nil {
 		return nil, mapErr(err)
 	}

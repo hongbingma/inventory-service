@@ -67,9 +67,10 @@ func New(cServer *conf.Server, cData *conf.Data, cApp *conf.App, cObs *conf.Obse
 	// 键族 TTL 是运维参数（conf.App.Bucket），三个分开配：key/marker/gate
 	// 回答三个不同的问题，其中一个（marker）配错会改语义。见 docs/adr/0011。
 	bopt := bucket.Options{
-		KeyTTL:    durOf(cApp.GetBucket().GetKeyTtl()),
-		MarkerTTL: durOf(cApp.GetBucket().GetMarkerTtl()),
-		GateTTL:   durOf(cApp.GetBucket().GetGateTtl()),
+		KeyTTL:      durOf(cApp.GetBucket().GetKeyTtl()),
+		MarkerTTL:   durOf(cApp.GetBucket().GetMarkerTtl()),
+		GateTTL:     durOf(cApp.GetBucket().GetGateTtl()),
+		InflightTTL: durOf(cApp.GetBucket().GetInflightTtl()),
 	}
 	for _, w := range bopt.Warnings() {
 		logger.Warn("bucket ttl config: " + w)
@@ -86,7 +87,9 @@ func New(cServer *conf.Server, cData *conf.Data, cApp *conf.App, cObs *conf.Obse
 	// *Data 一个实例同时充当 Transaction 与四个仓储（见 internal/data 的接口断言）。
 	// obs.Metrics 满足 biz.SettleMetrics（结构化接口，biz 不认识 prometheus）。
 	// 结算循环停摆是"对外看不出来"的故障：扣减照常成功，只有 wq 不涨。
-	uc := biz.NewUsecase(d, d, d, d, d, store, cApp, obs.Metrics, obs.Metrics)
+	// obs.Metrics 同时满足 biz.DrainMetrics：收口前的排空属于"后台维护"，和结算一样
+	// 平时看不见（只体现为编辑变慢或偶发少卖），必须自己在 /metrics 上留信号。
+	uc := biz.NewUsecase(d, d, d, d, d, store, cApp, obs.Metrics, obs.Metrics, obs.Metrics)
 
 	// 分区滚动是控制面任务：与请求路径无关，放在最终装配处，和后台 loop 一起管生命周期。
 	// 用独立的 *Janitor 而不是塞进 Usecase：它的依赖只有连接池，塞进 biz 会把

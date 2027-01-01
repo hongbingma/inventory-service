@@ -62,7 +62,8 @@ func harness(t *testing.T, disabled bool) *biz.Usecase {
 		ThresholdRatio: 0.5,
 	}}
 	// settle loop 不启动：用例里显式调 Settle，这样"合并前 / 合并后"两个状态都能断言。
-	return biz.NewUsecase(d, d, d, d, d, store, app, nil, nil)
+	// 排空指标传 nil：这些用例不关闸，drain 走不到（observeDrain 对 nil 是空壳）。
+	return biz.NewUsecase(d, d, d, d, d, store, app, nil, nil, nil)
 }
 
 // seed 建一条库存并划走一块额度给分桶，返回 (sku, inventoryID, 锁单 id)。

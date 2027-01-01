@@ -171,6 +171,10 @@ type BatchDeductCmd struct {
 	Quantity       int64
 	LockOrderID    int64
 	RemainingAfter int64
+	// Counted 表示这一笔在 deduct.lua 里已经给"在途计数"+1（只有 code=0 才加：
+	// 重放、闸门挡住、桶丢了、余量不足都不会产生新的在途）。
+	// 落账结束时按它一对一减回去 —— 漏减会让收口方多等，多减会让收口方以为已经排空。
+	Counted bool
 }
 
 // BatchDeductOutcome 是批量落账里某一条的结论。
@@ -189,24 +193,6 @@ type BatchAddOutcome struct {
 	InventoryID int64
 	Created     bool
 	Err         error
-}
-
-// AdjustCmd 是人工调整的入参：把 sq **设成** TargetSq（绝对值），不是加一个增量。
-//
-// 只允许改 sq：wq/oq/lq 是记账量，改它们等于伪造"已扣未确认"与"已预锁"，
-// 会直接破坏 sq+wq+oq=T。要修正记账量走 Reconcile / Recycle。
-type AdjustCmd struct {
-	InventoryID     int64
-	Operator        string
-	Reason          string
-	TargetSq        int64
-	ExpectedVersion int64 // 0 = 不做 CAS（人工应急）
-}
-
-// AdjustResult 是调整前后的快照（审计与回执共用）。
-type AdjustResult struct {
-	InventoryID   int64
-	Before, After Inventory
 }
 
 // AdjustAudit 是一次调整要落审计的内容。Delta 由服务端算，取调用方传的值没有意义。

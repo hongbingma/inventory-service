@@ -115,7 +115,7 @@ type LockOrderRepo interface {
 	AdvanceWatermark(ctx context.Context, lockOrderID, delta, maxDetailID int64) error
 	FinalizeReclaim(ctx context.Context, lockOrderID, released, settled int64) error
 	FinalizeHandoff(ctx context.Context, lockOrderID, carried, settled int64) error
-	ListReclaimable(ctx context.Context, quietMillis int64, limit int32) ([]int64, error)
+	ListReclaimable(ctx context.Context, limit int32) ([]int64, error)
 	ListInventoryIDsWithOpenLockOrders(ctx context.Context, limit int32) ([]int64, error)
 	SumOpenCredit(ctx context.Context, inventoryID int64) (int64, error)
 }
@@ -151,6 +151,13 @@ type BucketStore interface {
 	// 这个锁单永久 503，比"编辑失败"严重得多。
 	OpenGate(ctx context.Context, lockOrderID int64) error
 	Drop(ctx context.Context, lockOrderID int64) error
+
+	// Inflight 读"已从桶里扣掉、还没落账"的笔数。键不存在（没有在途，或漂移已被 TTL
+	// 清掉）时返回 0。收口方靠它判断"排空了没有"，替代按时间猜的静默期。
+	Inflight(ctx context.Context, lockOrderID int64) (int64, error)
+	// AckInflight 把 n 笔在途减掉：这批扣减已经落完账（或确定不会再落账）。
+	// 必须等写入结束后才算，不能按"请求返回"计 —— 请求可能先走人，而它的批还会写。
+	AckInflight(ctx context.Context, lockOrderID, n int64) error
 }
 
 // BucketRequest / BucketResult 是 Admit 的入参与回执。

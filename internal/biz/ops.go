@@ -85,56 +85,6 @@ func (u *Usecase) BatchGetInventory(ctx context.Context, ids []int64) ([]Invento
 	return u.inv.ListInventoryByIDs(ctx, ids)
 }
 
-// AdjustInventory 是人工"把库存改成多少"——唯一一个允许动 sq 的入口。
-//
-// 三条不能破的规则：
-//  1. 只改 sq。wq/oq/lq 是记账量，改它们等于伪造"已扣未确认"与"已预锁"。
-//  2. 目标值不能小于 lq：那部分额度已经划给分桶、正在卖，直接抹掉就是超卖。
-//     要降到 lq 以下，先回收锁单（Recycle/Reclaim）。
-//  3. 带 expected_version 时做 CAS：版本不对就报错，绝不"猜着改"。
-func (u *Usecase) AdjustInventory(ctx context.Context, cmd AdjustCmd) (AdjustResult, error) {
-	// 调整是"可能加货"的写操作，先把售完标记清掉（否则加货后一秒内还报售完）。
-	defer u.soldout.clear(cmd.InventoryID)
-	// 形状（inventory_id > 0、target_sq >= 0、operator/reason 必填与限长）由 proto 注解保证
-	// （ADR-0010）。这里只留 proto 表达不了的那条：目标值不能低于已划拨未结算的 lq —— 它要读库。
-
-	var res AdjustResult
-	var audit AdjustAudit
-	err := u.tx.InTx(ctx, func(ctx context.Context) error {
-		before, err := u.inv.LockInventoryForUpdate(ctx, cmd.InventoryID)
-		if err != nil {
-			return err
-		}
-		if cmd.ExpectedVersion != 0 && cmd.ExpectedVersion != before.Version {
-			return ErrStaleVersion
-		}
-		// lq 是 sq 的子集：设到比 lq 还小 = 把已经划出去、正在卖的额度凭空抹掉。
-		if cmd.TargetSq < before.Lq {
-			return Invalid("target_sq",
-				"调整后 sq 小于已划拨额度 lq，请先回收锁单再调整")
-		}
-
-		after, err := u.inv.SetSq(ctx, cmd.InventoryID, cmd.TargetSq)
-		if err != nil {
-			return err
-		}
-		// 增量由服务端算：调用方传的增量在并发下没有意义。
-		delta := InventoryDelta{Sq: after.Sq - before.Sq}
-		audit = AdjustAudit{InventoryID: cmd.InventoryID, Operator: cmd.Operator,
-			Reason: cmd.Reason, Delta: delta, Before: before, After: after}
-		if err = u.inv.InsertAdjustAudit(ctx, audit); err != nil {
-			return err
-		}
-		res = AdjustResult{InventoryID: cmd.InventoryID, Before: before, After: after}
-		return nil
-	})
-	if err == nil {
-		// sq 被改了：桶路径的"全局剩余"快照必须重算，否则对外剩余会一直用旧值。
-		u.refreshDBSnapshot(ctx, cmd.InventoryID)
-	}
-	return res, err
-}
-
 // Merge 按库存做一次"立即结算"：把该库存下所有生效锁单的未结算明细搬进 DB。
 //
 // 语义与后台结算 loop 完全一致（同一个 Settle），区别只是"现在就要"。
@@ -165,7 +115,7 @@ func (u *Usecase) Merge(ctx context.Context, inventoryID int64) (MergeResult, er
 func (u *Usecase) Recycle(ctx context.Context, inventoryID int64) (RecycleResult, error) {
 	// 回收会把锁单余量还回 sq，可能让"已售完"重新有货。
 	defer u.soldout.clear(inventoryID)
-	ids, err := u.lo.ListReclaimable(ctx, u.quiet.Milliseconds(), maxReclaimPerRun*2)
+	ids, err := u.lo.ListReclaimable(ctx, maxReclaimPerRun*2)
 	if err != nil {
 		return RecycleResult{}, err
 	}

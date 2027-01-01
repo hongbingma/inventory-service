@@ -177,6 +177,13 @@ func (b *BatchWriter) flush(items []*batchItem) {
 	outs, err := b.u.deductBucketBatch(ctx, cmds)
 	cancel()
 
+	// 在途回收必须紧跟在"写盘已有结论"之后，且与成败无关：
+	//   - INCR 是在 deduct.lua 里做的（只对 code=0 的条目），它代表"这笔已从桶里扣掉"；
+	//   - 无论明细写成功还是被终态拒收，这笔都不会再"在途"了（后者是少卖，账面上回不来，
+	//     但继续挂着只会让收口方永远等不到排空）。
+	// 所以这里按锁单汇总、一条 DECRBY 减完，而不是一个条目一个往返。
+	b.ackInflight(items)
+
 	if err != nil {
 		slog.Warn("batch ledger write failed", "err", err, "size", len(items))
 	}
@@ -190,6 +197,33 @@ func (b *BatchWriter) flush(items []*batchItem) {
 			RequestNo: o.RequestNo, Quantity: o.Quantity, Remaining: o.Remaining,
 			Path: PathRedisBucket, State: o.State, Replayed: o.Replayed,
 		}}
+	}
+}
+
+// ackInflight 把这些条目对应的在途计数减回去（按锁单汇总）。
+//
+// 用独立 ctx：批是后台攒出来的，这时调它来的请求可能早就超时走人了。
+// 失败只打日志 —— 漏减的后果是收口方多等一段时间，TTL 会兜住；
+// 反过来让落账流程为它失败，会把"已经扣掉的额度"变成"结果未知"，更糟。
+func (b *BatchWriter) ackInflight(items []*batchItem) {
+	if b.u.buckets == nil {
+		return
+	}
+	counts := make(map[int64]int64, 2)
+	for _, it := range items {
+		if it.cmd.Counted {
+			counts[it.cmd.LockOrderID]++
+		}
+	}
+	if len(counts) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for id, n := range counts {
+		if err := b.u.buckets.AckInflight(ctx, id, n); err != nil {
+			slog.Warn("ack inflight failed", "err", err, "lock_order_id", id, "count", n)
+		}
 	}
 }
 

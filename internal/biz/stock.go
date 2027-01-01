@@ -258,7 +258,9 @@ func (u *Usecase) deductViaBucket(ctx context.Context, in DeductInput, invID int
 	remaining := adm.Remaining + adm.DBSellable
 	cmd := BatchDeductCmd{RequestNo: in.RequestNo, InventoryID: invID,
 		OrderNo: in.OrderNo, Quantity: in.Quantity,
-		LockOrderID: lo.ID, RemainingAfter: remaining}
+		LockOrderID: lo.ID, RemainingAfter: remaining,
+		// 只有 lua 真的扣了才计数：重放（code=2）不会新增在途，不能减。
+		Counted: adm.Code == BucketOK}
 
 	res, err := u.submitBucketLedger(ctx, cmd)
 	if err != nil {
@@ -273,9 +275,27 @@ func (u *Usecase) deductViaBucket(ctx context.Context, in DeductInput, invID int
 // submitBucketLedger 是桶路径的落账出口：配了批量写就走批，否则同步写。
 func (u *Usecase) submitBucketLedger(ctx context.Context, cmd BatchDeductCmd) (DeductResult, error) {
 	if u.batcher != nil {
+		// 批量路径的在途回收在 BatchWriter.flush 里做：一条批一条 DECRBY，
+		// 挂在这里会让"某个调用方先走人"的条目漏减。
 		return u.batcher.Submit(ctx, cmd)
 	}
-	return retry(ctx, func() (DeductResult, error) { return u.writeBucketLedger(ctx, cmd) })
+	res, err := retry(ctx, func() (DeductResult, error) { return u.writeBucketLedger(ctx, cmd) })
+	u.ackInflight(ctx, cmd.LockOrderID, cmd.Counted)
+	return res, err
+}
+
+// ackInflight 是"这一笔已经落完账了"的回收动作。用脱离取消的短预算：
+// 走到这里时调用方的 ctx 可能已经超时，但账已经写完，计数必须跟着减。
+// 失败只打日志：漏减的后果是收口方多等一会儿，TTL 兜得住，不值得让落账路径失败。
+func (u *Usecase) ackInflight(ctx context.Context, lockOrderID int64, counted bool) {
+	if !counted || u.buckets == nil {
+		return
+	}
+	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	if err := u.buckets.AckInflight(actx, lockOrderID, 1); err != nil {
+		slog.WarnContext(ctx, "ack inflight failed", "err", err, "lock_order_id", lockOrderID)
+	}
 }
 
 // resolveBucketShortage 处理"桶余不够这一笔"（Lua 返回 -2）。共三种情况，

@@ -375,9 +375,9 @@ service Inventory {
 
   // 关桶
   //
-  // 停止往桶里放新额度并进入静默期；静默期内仍允许落账。
+  // 停止往桶里放新额度；已经过了闸门的请求仍然可以落账。
   //
-  // 关桶：此后不再有新请求走这个锁单的桶路径，静默期内仍允许在途落账。
+  // 关桶：此后不再有新请求走这个锁单的桶路径；在途那批继续落账，直到排空（由 Redis 在途计数判定）。
   // 幂等：已关/已回收都返回当前状态，不报错。
   rpc CloseLockOrder(CloseLockOrderRequest) returns (CloseLockOrderReply) {
     option (google.api.http) = {
@@ -440,10 +440,11 @@ service Inventory {
 
   // 回收
   //
-  // 静默期后把桶里剩余额度归还库存：只减 lq，sq 不动。
+  // 排空后把桶里剩余额度归还库存：只减 lq，sq 不动。
   //
-  // 回收：静默期后结算最后一批，把未售出的额度从 lq 摘掉。
-  // 静默期未过返回 409 LOCK_NOT_READY（语义是"稍后重试"，不是失败）。
+  // 回收：先结算最后一批，再把未售出的额度从 lq 摘掉。
+  // 在途未排空返回 409 LOCK_NOT_READY（语义是"稍后重试"，不是失败）：落账完成后同一个请求就会通过。
+  // 关桶很久仍在途视为计数漂移，按桶余为上限收口 —— 差额留在 lq 里（宁可少卖，不可超卖）。
   rpc ReclaimLockOrder(ReclaimLockOrderRequest) returns (ReclaimLockOrderReply) {
     option (google.api.http) = {
       post: "/api/v1/inventory/lock/{lock_order_id}/reclaim"
@@ -507,7 +508,7 @@ service Inventory {
   //
   // 把未结算量继承给一个新锁单，旧锁单直接置回收态。
   //
-  // 交接：把已关桶锁单的剩余额度转给新锁单，lq 不动。前置同回收（已关桶 + 静默期已过）。
+  // 交接：把已关桶锁单的剩余额度转给新锁单，lq 不动。前置同回收（已关桶 + 在途已排空）。
   rpc HandoffLockOrder(HandoffLockOrderRequest) returns (HandoffLockOrderReply) {
     option (google.api.http) = {
       post: "/api/v1/inventory/lock/{lock_order_id}/handoff"
@@ -1036,78 +1037,6 @@ service Inventory {
     };
   }
 
-  // 人工调整（修账）
-  //
-  // 只改 sq，且必须提交绝对值 target_sq + expected_version（CAS）。不改锁单、不动预锁——
-  // 要动预锁请用 SetInventoryQuantity：那是"商家编辑库存"的语义，和运营修账不是一回事。
-  // 行锁 + 版本校验 + 审计表留痕在同一事务里。
-  //
-  // 人工调整（只改 sq 的绝对值；不同步锁单，强制审计）
-  rpc AdjustInventory(AdjustInventoryRequest) returns (AdjustInventoryReply) {
-    option (google.api.http) = {
-      post: "/api/v1/inventory/adjust"
-      body: "*"
-    };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
-      tags: "库存"
-      parameters: { headers: {
-        name: "x-request-no"
-        description: "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
-        type: STRING
-        required: true
-      } }
-      responses: {
-        key: "400"
-        value: {
-          description: "参数校验失败 / 幂等键缺失或非法"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "404"
-        value: {
-          description: "库存或锁单不存在"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "409"
-        value: {
-          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "412"
-        value: {
-          description: "可售不足"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "429"
-        value: {
-          description: "被限流"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "500"
-        value: {
-          description: "内部错误"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "503"
-        value: {
-          description: "结果未知：写库超时，必须用同一幂等键重放核对"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-    };
-  }
-
   // 编辑库存（商家语义：把可售改成给定量）
   //
   // 与 AdjustInventory 的区别：这里是"我现在只想要 N 件可卖"，所以必须先把预锁清干净，
@@ -1247,9 +1176,9 @@ service Inventory {
 
   // 批量回收
   //
-  // 静默期已过的锁单现在收掉；inventory_id=0 表示全部。
+  // 已关桶且已排空的锁单现在收掉；inventory_id=0 表示全部。
   //
-  // 批量回收：静默期已过的锁单现在收掉（inventory_id=0 表示全部）
+  // 批量回收：已关桶且已排空的锁单现在收掉（inventory_id=0 表示全部）
   rpc RecycleInventory(RecycleInventoryRequest) returns (RecycleInventoryReply) {
     option (google.api.http) = {
       post: "/api/v1/inventory/{inventory_id}/recycle"
@@ -1645,41 +1574,6 @@ message BatchGetInventoryReply {
   // 没查到的 id（服务端不会替调用方编造空行）
   repeated int64 missing_ids = 2;
 }
-
-// AdjustInventoryRequest 是"把库存改成多少"，不是"在现有值上加多少"。
-//
-// 为什么只收绝对值：商家心智是"我把库存改成 100"。delta 语义在并发与在途
-// 扣减下会漂移 —— 他看到 100 是几分钟前的，他减 20，中间又卖了 3，结果变 77，
-// 他会认为库存算错了。绝对值 + 版本号（CAS）让"设成 80"这件事是确定的。
-//
-// 只允许改 sq 一个量：wq/oq/lq 是记账量，改它们等于伪造"已扣未确认"与"已预锁"，
-// 会直接破坏 sq+wq+oq=T 的守恒。需要修正记账量请走对账（Reconcile）与回收。
-message AdjustInventoryRequest {
-  int64 inventory_id = 1 [(buf.validate.field).int64.gt = 0];
-  // 操作人（工号/邮箱），审计必填
-  string operator = 2 [(buf.validate.field).string = {min_len: 1, max_len: 64}];
-  // 调整原因，审计必填；对账发现差异时靠它追责
-  string reason = 3 [(buf.validate.field).string = {min_len: 1, max_len: 200}];
-  reserved 4, 5, 6, 7;
-  reserved "sq_delta", "wq_delta", "oq_delta", "lq_delta";
-  // 调整后的可售量（绝对值，必须 >= 0）
-  int64 target_sq = 8 [(buf.validate.field).int64 = {gte: 0, lte: 1000000000}];
-  // 期望的库存版本号。0 = 不带 CAS（仅限人工应急），非 0 时与当前版本不一致返回 409。
-  int64 expected_version = 9 [(buf.validate.field).int64 = {gte: 0, lte: 1099511627776}];
-}
-
-message AdjustInventoryReply {
-  int64 inventory_id = 1;
-  int64 sq = 2;
-  reserved 3, 4, 5;
-  reserved "wq", "oq", "lq";
-  // 实际发生的增量（服务端算的 after-before，不是调用方传的）
-  int64 sq_delta = 6;
-  reserved 7, 8, 9;
-  reserved "wq_delta", "oq_delta", "lq_delta";
-  int64 version = 10;
-}
-
 
 // SetInventoryQuantityRequest 是"商家编辑库存"：只收目标可售量 + 版本号。
 message SetInventoryQuantityRequest {

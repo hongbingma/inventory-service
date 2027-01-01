@@ -168,18 +168,18 @@ r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$SKU,\"ware
 eq "超量 -> 412" "$(status_of "$r")" 412
 has "INSUFFICIENT_STOCK" "$(body_of "$r")" INSUFFICIENT_STOCK
 
-echo "== 8. 运营三件套：adjust（绝对值 + 版本 CAS）/ merge / recycle"
+echo "== 8. 运营两件套：set quantity（绝对值 + 版本 CAS，见 ADR-0007）/ merge / recycle"
 r=$(http GET "/api/v1/inventory/$IID")
 VER=$(body_of "$r" | sed -n 's/.*"version":"\([0-9]*\)".*/\1/p')
 [ -n "$VER" ] && ok "拿到 version=$VER" || bad "未拿到 version" "$(body_of "$r")"
 # 版本对不上必须 409：盲目覆盖会抹掉别人刚做的修改。
-r=$(http POST /api/v1/inventory/adjust "{\"inventoryId\":$IID,\"operator\":\"smoke\",\"reason\":\"盘盈\",\"targetSq\":110,\"expectedVersion\":$((VER+999))}" -H "x-request-no: adj-$RUN-stale")
+r=$(http POST "/api/v1/inventory/$IID/quantity" "{\"targetSq\":110,\"expectedVersion\":$((VER+999)),\"operator\":\"smoke\",\"reason\":\"盘盈\"}" -H "x-request-no: set-$RUN-stale")
 eq "版本过期 -> 409" "$(status_of "$r")" 409
 has "STALE_VERSION" "$(body_of "$r")" STALE_VERSION
-r=$(http POST /api/v1/inventory/adjust "{\"inventoryId\":$IID,\"operator\":\"smoke\",\"reason\":\"盘盈\",\"targetSq\":110,\"expectedVersion\":$VER}" -H "x-request-no: adj-$RUN")
-eq "adjust=200" "$(status_of "$r")" 200
+r=$(http POST "/api/v1/inventory/$IID/quantity" "{\"targetSq\":110,\"expectedVersion\":$VER,\"operator\":\"smoke\",\"reason\":\"盘盈\"}" -H "x-request-no: set-$RUN")
+eq "set quantity=200" "$(status_of "$r")" 200
 has "sq 变 110" "$(body_of "$r")" '"sq":"110"'
-has "sq_delta=10（服务端算差值）" "$(body_of "$r")" '"sq_delta":"10"'
+no_has "回包不回 sq_delta（绝对值语义，差值不是对外语义）" "$(body_of "$r")" sq_delta
 r=$(http POST "/api/v1/inventory/$IID/merge" '{}')
 eq "merge=200" "$(status_of "$r")" 200
 has "有 lock_orders 字段" "$(body_of "$r")" lock_orders
@@ -330,11 +330,13 @@ has "sq 仍是 50" "$(body_of "$r")" '"sq":"50"'
 r=$(http POST "/api/v1/inventory/$GID/quantity" "{\"targetSq\":60,\"expectedVersion\":$GV,\"operator\":\"smoke\",\"reason\":\"补货\"}" -H "x-request-no: g-edit-stale-$RUN")
 eq "旧版本 + 不同目标 -> 409" "$(status_of "$r")" 409
 has "STALE_VERSION" "$(body_of "$r")" STALE_VERSION
-# 改小就不是加货了：必须走"先收预锁"的完整流程
+# 50 -> 7：此时一张锁单都没有（lq=0），所以仍然是直改。
+# 判据是 target >= lq（改 sq 不动锁单、不动桶余），而不是"只有加货才直改"。
+# 真正的"必须收口"是 target < lq —— 由 8b 的 targetSq=0 那个场景覆盖。
 GV=$(http GET "/api/v1/inventory/$GID" | sed -n 's/.*"version":"\([0-9]*\)".*/\1/p')
 r=$(http POST "/api/v1/inventory/$GID/quantity" "{\"targetSq\":7,\"expectedVersion\":$GV,\"operator\":\"smoke\",\"reason\":\"盘点改小\"}" -H "x-request-no: g-edit-small-$RUN")
 eq "50 -> 7 =200" "$(status_of "$r")" 200
-has "走收口流程" "$(body_of "$r")" SET_QUANTITY_MODE_SETTLE_THEN_SET
+has "没有锁单时改小也是直改（判据 target>=lq）" "$(body_of "$r")" SET_QUANTITY_MODE_DIRECT
 has "sq=7" "$(body_of "$r")" '"sq":"7"'
 # 有 active 锁单时加货也不收单：lq 一分不动，桶照卖
 r=$(http POST /api/v1/inventory/lock "{\"inventoryId\":$GID,\"lockQuantity\":5,\"bucketSize\":5}" -H "x-request-no: g-lock-$RUN")
@@ -350,28 +352,22 @@ r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$G_SKU,\"wa
 eq "加货后桶照卖 5 件=200" "$(status_of "$r")" 200
 
 echo "== 9. 关桶 / 回收 / 交接"
-# 关桶时声明"要交接"：否则静默期一过，后台自动回收会把单子收掉，交接方永远抢不到。
+# 关桶时声明"要交接"：这台单子就不进自动回收队列了（后台 loop 只收 hold_for_handoff=false 的）。
+# 注意"能不能收"已经不看静默期了 —— 判据是在途计数，见下面的断言。
 r=$(http POST "/api/v1/inventory/lock/$LID/close" '{"holdForHandoff":true}'); eq "close=200" "$(status_of "$r")" 200
-# 刚关桶立刻回收必然被拒：静默期（quiet_period 10s）还没过。
-# 这不是缺陷，正是"防止把正在跑的桶路径请求算丢"的护栏，所以断言 409。
+# 关桶后立刻回收**必须成功**（ADR-0015）：判据是 Redis 在途计数，不是静默时间。
+# 这一条是这次改动最直观的验收：老实现要白等 quiet_period，所以这里断言 200 而不是 409。
 r=$(http POST "/api/v1/inventory/lock/$LID/reclaim" '{}')
-eq "静默期内 reclaim -> 409" "$(status_of "$r")" 409
-has "LOCK_NOT_READY" "$(body_of "$r")" LOCK_NOT_READY
-# 退避秒数是"可重试"这件事的关键：没有它调用方只能瞎试
-has "带 metadata.retry_after" "$(body_of "$r")" '"retry_after"' 
-# 交接的前置条件和回收完全一样：已关桶 + 静默期已过。
-# 刚 close 就来 handoff 必然是 409 LOCK_NOT_READY —— 这是护栏，不是缺陷，所以要断言得明确。
-r=$(http POST "/api/v1/inventory/lock/$LID/handoff" '{}')
-eq "静默期内 handoff -> 409" "$(status_of "$r")" 409
-has "LOCK_NOT_READY" "$(body_of "$r")" LOCK_NOT_READY
-has "带 metadata.retry_after" "$(body_of "$r")" '"retry_after"' 
-# 想看"真的交接成功"：把 quiet_period 调小（例如 1s）后以 QUIET_WAIT=1.5 跑本脚本。
-if [ -n "${QUIET_WAIT:-}" ]; then
-  sleep "$QUIET_WAIT"
-  r=$(http POST "/api/v1/inventory/lock/$LID/handoff" '{"bucketSize":5}')
-  eq "静默期后 handoff=200" "$(status_of "$r")" 200
-  has "交接出新的锁单" "$(body_of "$r")" to_lock_order_id
-fi
+eq "关桶后立刻 reclaim -> 200（不再等静默期）" "$(status_of "$r")" 200
+# 归还量可能是 0（这张单的额度前面已经卖完），所以只断言字段形状不依赖具体值：
+# 真正的"归还多少"由 8b 的 released_quantity 与 e2e 用例钉住。
+has "回包带 lock_order_id（幂等键回显）" "$(body_of "$r")" '"lock_order_id"'
+
+# 同一笔再 reclaim = 幂等重放：200、且不再动账（额度已经还过了）。
+# handoff 走的是同一套排空判据（同样由 e2e 用例钉住），这里不重复造第二套场景。
+r=$(http POST "/api/v1/inventory/lock/$LID/reclaim" '{}')
+eq "重复 reclaim=200（幂等重放）" "$(status_of "$r")" 200
+has "重放也回 lock_order_id" "$(body_of "$r")" '"lock_order_id"'
 r=$(http POST "/api/v1/inventory/lock/$LID/close" '{}')
 eq "重复 close=200（自身状态幂等）" "$(status_of "$r")" 200
 
@@ -435,8 +431,8 @@ eq "set quantity 空 operator -> 400" "$(status_of "$r")" 400
 has "metadata.field=operator" "$(body_of "$r")" '"field":"operator"'
 has "metadata.hint=string.min_len" "$(body_of "$r")" '"hint":"string.min_len"'
 
-r=$(http POST /api/v1/inventory/adjust "{\"inventoryId\":$EID,\"targetSq\":-1,\"operator\":\"smoke\",\"reason\":\"负数\"}" -H "x-request-no: v-adj-$RUN")
-eq "adjust 负数 -> 400" "$(status_of "$r")" 400
+r=$(http POST "/api/v1/inventory/$EID/quantity" '{"targetSq":-1,"operator":"smoke","reason":"负数"}' -H "x-request-no: v-neg-$RUN")
+eq "set quantity 负数 -> 400" "$(status_of "$r")" 400
 has "reason=VALIDATOR" "$(body_of "$r")" VALIDATOR
 has "metadata.field=target_sq" "$(body_of "$r")" '"field":"target_sq"'
 

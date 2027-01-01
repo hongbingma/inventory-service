@@ -122,26 +122,45 @@ lq  ── 已划拨给锁单、还没结账的额度（lq ⊂ sq）
 **`sq` 不动** —— 划拨的语义是"这批额度已被锁单预定，别处不能再卖"，不是"库存被消耗"。之后这批请求只打桶。
 `Handoff` / `Recycle` 负责把锁单余量交回总池或回收。
 
-关键细节是**静默期（quiet_period）**：桶关闭后要等一段静默期才允许交接，
-否则"已经读到桶余额、还没写 Redis"的飞行请求会打在已交接的桶上，造成超卖。
+关键细节是**排空判据**：桶关闭后必须先确认"已扣减、未落账"的请求都落了账，才允许回收/交接/编辑，
+否则那些请求的额度会被当成"没卖出去"退回总池 —— 那是超卖。
+
+这个判据是 Redis 里的**在途计数**（`inv:{ld<id>}:if`），不是一段静默时间：
+`deduct.lua` 在同一个原子脚本里既判闸门又 `INCR`，而 `SET gate` 与 `EVAL` 由 Redis 单线程定序，
+所以"通过闸门"等价于"已经被计数"，不存在绕过闸门却没被计数的请求 —— 等它归零就是在等真实排空。
+（用时间猜的两个毛病：慢，而且判不准 —— 攒批写完全可能晚于静默期才落库。）
+见 [ADR-0015](docs/adr/0015-inflight-drain-instead-of-quiet-period.md)。
 
 ### 3.3.1 商家改库存：关闸 → 屏障 → 结清 → 写绝对值
 
 商家把库存改成某个值（最常见是"改成 0，先别卖了"），和运营修账不是一回事，接口也分开：
-`SetInventoryQuantity` 管前者（会动预锁额度和桶），`AdjustInventory` 只管总账。
+只有 `SetInventoryQuantity` 一个入口（v0.0.11 删掉了 `AdjustInventory`：两个接口都能改绝对值，
+调用方只会去挑那个少做事的，而"少做事"的那条路径恰恰会破坏 `lq <= sq`）。
 
 顺序是硬的，少一步就会留下 `lq > sq` 或者白卖：
 
 1. **关闸** —— Redis `inv:{ld<id>}:gate`，`deduct.lua` 第一条判它，命中直接 `503 BUCKET_CLOSED`。先挡住新流量，否则后面抢不到锁。
-2. **屏障** —— `batcher.Flush` 等在飞的明细落库，让 Redis 与 DB 对齐。
+2. **排空 + 屏障** —— 先等 `:if` 在途计数归零（已经过了闸门的那批请求落完账），再 `batcher.Flush` 把攒批写落库。
+   顺序反了没用：flush 之后再进来的明细会重新把计数加上去。
 3. **抢行锁并结清** —— 逐单 `LockLockOrderForUpdate`（本身就是栅栏，会等掉所有 `FOR KEY SHARE`）→ `settleInTx` 入账 → `ReleaseCredit` 摘掉未卖额度 → `FinalizeReclaim(force)` 收尾。
-4. **写绝对值** —— `sq = target, lq = 0`，带 `expected_version` CAS，冲突回 `409 STALE_VERSION`；随后 `Drop` 删桶、幂等标记、DB 快照、闸门。
+4. **写绝对值** —— `sq = max(0, target - 本轮结算量), lq = 0`，带 `expected_version` CAS，冲突回 `409 STALE_VERSION`；随后 `Drop` 删桶、幂等标记、DB 快照、闸门与在途计数。
 
-**加货是另一条路（直改）。** 商家最常见的动作是补货：`target_sq` 比当前 `sq` 大、且带 `expected_version`。
-这时不需要关闸、不需要 flush、不需要抢行锁——只增大 `sq` 时 `lq <= sq` 恒成立，在途明细也不用动，
-一条带版本条件的 `UPDATE` 就是原子且安全的，代价和普通写一样。回包里的 `mode` 会告诉你是
+**`target_sq >= lq` 时走直改。** 判据不是"加货"（`target > sq`），而是"不动预锁"：
+只要目标值不低于已划拨未结算的 `lq`，直接写 `sq` 既不碰锁单、也不碰桶余，`lq <= sq` 依然成立，
+一条带版本条件的 `UPDATE` 就是原子且安全的，代价和普通写一样 —— 改小但仍在 `lq` 之上也是直改。
+`target == lq` 是合法边界（DB 侧可卖归 0，货继续在桶里卖）。
+
+只有 `target_sq < lq` 才走上面那套收口流程。回包里的 `mode` 会告诉你是
 `SET_QUANTITY_MODE_DIRECT`（直改）还是 `SET_QUANTITY_MODE_SETTLE_THEN_SET`（走收口），
 因为两者对线上流量的影响完全不同。唯一要补的是桶路径的 db 可卖快照（`sq-lq` 变了），否则桶卖空时会低估可售。
+
+**`target_sq` 的口径是"我总共想要多少件"**，服务端负责把在途折进去：直改写 `target`（在途之后自然扣掉，
+所以编辑后可售 = `target - 在途`），收口路径写 `max(0, target - 本轮结算量)`。
+不让调用方自己算在途 —— 它算不准（Redis 已扣 DB 未落的窗口、桶余与 `lq` 不同源、聚合那一瞬间还在进新扣减）。
+
+**CAS 的基准是"编辑开始前的版本"**：慢路径在同一个事务里先收口，而 `SettleInventory` / `ReleaseInventoryCredit`
+都会 `version + 1`，事务尾必须用 `cur.version - 本轮 bump 次数` 去比 `expected_version`，
+否则带正确版本号的减库存会稳定 409（这个 bug 真的发生过，重试也永远失败）。
 
 两个容易被忽略的点：
 
@@ -238,7 +257,6 @@ repeated int64 inventory_ids = 1
 | `ReconcileInventory` / `ReconcileLockOrder` | `POST /api/v1/inventory/{inventory_id}/reconcile`、`/inventory/lock/{lock_order_id}/reconcile` | 对账 |
 | `MergeInventory` / `RecycleInventory` | `POST /api/v1/inventory/{inventory_id}/merge`、`/recycle` | 合并、回收 |
 | `SetInventoryQuantity` | `POST /api/v1/inventory/{inventory_id}/quantity` | 商家改库存：收绝对值 `target_sq` + `expected_version`，先释放预锁与在途再写（见 [ADR-0007](docs/adr/0007-merchant-edit-inventory.md)） |
-| `AdjustInventory` | `POST /api/v1/inventory/adjust` | 运营调整：收绝对值 `target_sq` + 版本 CAS（`expected_version`，冲突回 409 `STALE_VERSION`） |
 | `CreateAutoLockPlan` / `ListAutoLockPlans` | `POST /api/v1/inventory/plans`、`GET /api/v1/auto-lock-plans` | 自动锁库存计划 |
 
 服务起来后自带可点的 Swagger：`http://127.0.0.1:8000/docs/swagger.html`（规范在 `/docs/openapi.json`，
@@ -327,7 +345,7 @@ curl -s 127.0.0.1:6060/metrics | grep '^inventory_settle_interval_seconds'
 | `inventory_deduction` | 扣减单头（合并批次） |
 | `inventory_deduction_detail` | 扣减明细（按月分区，`_default` 只作安全阀；分区由 janitor 自动滚动） |
 | `auto_lock_plan` | 自动锁库存计划 |
-| `inventory_adjust` | 运营调整流水 |
+| `inventory_adjust` | 编辑/调整审计流水（`SetInventoryQuantity` 与运维动作都写，接口不分家但流水同源） |
 
 不变量（任何时刻成立，对账接口就是在验证它们）：
 
@@ -342,7 +360,7 @@ curl -s 127.0.0.1:6060/metrics | grep '^inventory_settle_interval_seconds'
 
 ```bash
 make up         # 等全部 healthy 才返回
-make test-http  # 52 项契约断言，打 127.0.0.1:8000
+make test-http  # 176 项契约断言，打 127.0.0.1:8000
 make logs       # 只看失败与慢请求
 make down       # 停掉，保留数据卷
 ```
@@ -383,7 +401,7 @@ internal/pkg/              requestno、reqsnap（日志参数快照）、middlew
 internal/observability/    tracer/meter provider、诊断端口（metrics/livez/pprof）
 deploy/observability/      Prometheus / Tempo / Loki / Promtail / Grafana 配置与看板
 sqlc/{schema,queries}      SQL 唯一真源
-test/http/smoke.sh         52 项契约冒烟
+test/http/smoke.sh         176 项契约冒烟
 docs/                      文档地图、观测、压测、分区、错误码、ADR、图片
 scripts/                   生成脚本（gen_error_doc.py）与脚本约定
 ```
@@ -403,7 +421,7 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
 | 单元 | `make test` | 合批、桶脚本参数、错误映射、日志脱敏、参数校验（注解生效 + 20 个 RPC 零值必拒 + 嵌套路径）、压测工具解析与泄漏判定、分区边界解析与滚动计划、孤儿巡检判断逻辑（只删终态/不存在、batch 截断、SCAN 重复、单条失败不中断）、结算游标轮转（250 个活跃单在 5 轮内全覆盖、回绕边界、失败也推进、0 预算每轮推进一个、空转不记圈）、结算退避（翻倍到上限后停住、有活立刻复位、`backoff_max <= interval` 即关闭退避、注入式 loop 的等待序列、`busy`/`failed` 不算空闲） |
 | 集成 | `make test-integration` | 分区 janitor 连真库：边界接续、幂等、default 告警、DETACH、单实例互斥、无空洞路由；事务 savepoint：坏的一条只回滚自己；Redis 连真实例：建桶带 TTL、扣减滑动续期、标记/闸门各用自己的 TTL、`Drop` 保标记而 `DropFamily` 删干净；锁单状态查询 SQL、结算游标索引（存在 + 必须是 `where status = 1` 的 partial index） |
 | 静态 | `make check` | 文档与 proto 一致性（错误码目录 + openapi 生成物未漂）、gofmt、`go vet` |
-| 契约 | `make test-http` | 160 项 HTTP 断言：主链路、幂等、锁单生命周期、静默期、错误码、查询、参数校验（`VALIDATOR` 的 `field`/`hint`） |
+| 契约 | `make test-http` | 176 项 HTTP 断言：主链路、幂等、锁单生命周期、排空判据（关桶即收）、错误码、查询、参数校验（`VALIDATOR` 的 `field`/`hint`） |
 | 容量 | `make load` / `make soak` | 吞吐/分位、reason 分布、收尾对账、泄漏判定（退出码 2/3 可进 CI） |
 
 ## 10. 设计取舍与已知边界
@@ -433,7 +451,7 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
   见 [ADR-0013](docs/adr/0013-settle-pacing-config.md)。
 - **单机验证口径**：服务、PG、Redis、压测工具同机，容量数字偏保守；未做多机、跨 AZ 验证。
 - **观测栈边界**：未含 cAdvisor / node_exporter，宿主与容器资源指标不在看板内；Promtail 可由 Grafana Alloy 接替。
-- **对外只暴露一个数量 `sq`**：`wq / oq / lq` 是内部记账结构，商户接口一个都不吐，`AdjustInventory` 也只收绝对值。
+- **对外只暴露一个数量 `sq`**：`wq / oq / lq` 是内部记账结构，商户接口一个都不吐，改数只收绝对值。
   让调用方拿四个数自己去拼"还剩多少"，等于把记账结构变成对外契约——一旦内部换算法就是全量破坏性变更。
   连"扣减成功还剩多少"也不再随扣减回包返回：`DeductReply` 只回 `request_no`，要剩余请调 `Get`。
   见 [ADR-0006](docs/adr/0006-single-external-quantity.md)、[ADR-0009](docs/adr/0009-deduct-reply-200-only.md)。
@@ -472,6 +490,19 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
 - `v0.0.10` — 校验收尾：删掉 biz 层 23 处与 proto 注解重复的形状校验（v0.0.7 只清了 service 层那 42 处），
   同一个字段非法不再出现 `VALIDATOR` / `INVALID_ARGUMENT` 两种 reason；顺带删三个零引用导出方法
   （`SettleOnce` / `HasBuckets` / `QuietPeriod`）与一条没人用的 sqlc 查询。判据写进 ADR-0010。
+- `v0.0.11` — 编辑库存与排空判据一起收口（ADR-0007 修订 + ADR-0015）：
+  ① 直改判据从 `target > sq` 改成 `target >= lq`（改小但不动锁单也走快路），收口路径写
+  `sq = max(0, target - 本轮结算量)` 统一"总量"语义，CAS 基准减去本事务的 `versionBumps`
+  （修掉"带正确版本号的减库存稳定 409"这个 bug），删掉 `AdjustInventory`（只留 `SetInventoryQuantity`）；
+  ② 关闸后的排空判据换成 Redis 在途计数 `:if`（`deduct.lua` 同一个原子脚本 `INCR`、落账后 `ack.lua` `DECRBY`，
+  `PEXPIRE` 毫秒级 TTL 自愈），`quiet_period` 降级为计数漂移的强收上界，强收时 `released = min(lock-settled, Σ桶余)`
+  宁可少卖；自动回收不再按静默期过滤，关桶即可收。
+  新增 `app.drain_timeout` / `drain_poll_interval` / `bucket.inflight_ttl` 与指标 `inventory_gate_drain_seconds{op,result}`；
+  补 1 个键族单测文件（5 条）+ 排空单测（7 条）+ 4 个端到端用例（真 PG + Redis：关桶即收、在途要等、漂移钳制、真实扣减后计数回零）；
+  冒烟从 160 项增到 176 项。
+  热路径 A/B（20 并发 8s，桶余充足不触发补量，交替各两轮）：2027/2044（v0.0.10）对 1907/1931（本版），
+  差 -5%，p99 14.2ms → 15.0ms —— 代价是脚本内多一次 `INCR`（同一次 EVAL，不加 RTT）与每批落账后一次 `DECRBY`，
+  换来"关桶即可收"和"不再靠猜时间防超卖"。
 
 ## 文档
 

@@ -39,13 +39,14 @@
 | [0003](adr/0003-wire-and-toolchain.md) | 装配与工具链 | 不用 Wire（上游归档且 Go 1.27 下 panic），改显式装配 + 编译期接口断言；全链路带 `-tags http2legacy` |
 | [0004](adr/0004-errors-as-contract.md) | 错误码即契约 | 码与 HTTP 语义写在 `errors.proto`，运行时可读、文档可生成；机器要读的放 metadata |
 | [0005](adr/0005-openapi-generated-from-proto.md) | OpenAPI 由 proto 生成 | 描述写在 rpc 注释、header/错误响应写在 `openapiv2_operation`；生成物是 Swagger 2.0，`make openapi-check` 用重生成 + diff 守 |
-| [0006](adr/0006-single-external-quantity.md) | 对外只暴露一个数量 `sq` | `wq/oq/lq/db_sellable` 用 `reserved` 永久占位；`AdjustInventory` 改绝对值 + 版本 CAS（`409 STALE_VERSION`）；全量只在运维面 `ReconcileInventory` 可见 |
+| [0006](adr/0006-single-external-quantity.md) | 对外只暴露一个数量 `sq` | `wq/oq/lq/db_sellable` 用 `reserved` 永久占位；改数走 `SetInventoryQuantity`（绝对值 + 版本 CAS，`409 STALE_VERSION`，v0.0.11 删掉 `AdjustInventory`）；全量只在运维面 `ReconcileInventory` 可见 |
 | [0009](adr/0009-deduct-reply-200-only.md) | 扣减成功只回 200 + request_no | 删掉 `remaining`（易变值 + 诱导错误用法）、`path`（内部选路，焊进契约就是破坏性变更）、`quantity`（请求里已有）；幂等重放同样 200；要看剩余只能 `Get` |
 | [0008](adr/0008-collapse-when-buckets-dry.md) | 桶卖空后的收拢回落与售完短路（**主路径已被 0014 取代**） | 仍然有效：精确可售 = Σ桶余 + (sq-lq)、售完 409 `SOLD_OUT` 且不碰 DB、`SOLD_OUT` 与 `INSUFFICIENT_STOCK` 分工、`rebuildOnce` 只接受 Active。收拢这条路径已删除 |
 | [0010](adr/0010-validation-in-proto.md) | 请求形状校验进 proto | 规则写在 `(buf.validate.field)`，新增 `400 VALIDATOR` + `metadata.hint`，与 `INVALID_ARGUMENT` 分工；不用 kratos 的 validate 中间件（会吞 metadata），也不用社区 AOT 生成器（构建链耦合） |
 | [0011](adr/0011-redis-key-lifecycle.md) | Redis 键族的生命周期：三个 TTL + 终态巡检 | `key_ttl`（桶/快照，滑动续期）/`marker_ttl`（幂等标记，必须 ≥ 调用方 300s 重试窗口）/`gate_ttl`（闸门 60s）分开配；桶键不再永久，终态键族由 `lock_order.status` 驱动的巡检回收（advisory lock 选主、有界 batch）；`Drop` 保标记、`DropFamily` 删干净 |
-| [0007](adr/0007-merchant-edit-inventory.md) | 商家改库存：关闸、屏障、结清、再写绝对值 | 新增 `SetInventoryQuantity` 与运营修账分开；顺序是关闸 → flush → 抢行锁 → 结算/摘额度/收尾 → CAS 写 `sq` → 删桶；收口失败必须开闸，否则锁单永久 503；编辑另立 15s 预算 |
+| [0007](adr/0007-merchant-edit-inventory.md) | 商家改库存：关闸、排空、结清、再写绝对值 | 顺序是关闸 → 等排空 + flush → 抢行锁 → 结算/摘额度/收尾 → CAS 写 `max(0, target-本轮结算量)` → 删桶；**直改判据是 `target >= lq`**（不是"加货"）；CAS 基准必须减去本事务的 `versionBumps`（否则带正确版本号的减库存稳定 409）；收口失败必须开闸，否则锁单永久 503；编辑另立 15s 预算 |
 | [0012](adr/0012-settle-cursor-rotation.md) | 结算扫描用进程内游标轮转 | 候选查询加 `lock_order_id > $1` 游标、到活跃集末尾回绕，把"最长结算延迟"从"不保证"变成 `⌈L/N⌉ × max(interval, 单轮预算)`；单轮 500ms 预算、失败也推进、内存态不持久化；配 `ix_lock_order_settle` partial index 让整圈成本与历史终态行数无关 |
+| [0015](adr/0015-inflight-drain-instead-of-quiet-period.md) | 排空判据用 Redis 在途计数，不用静默期 | 桶键族加 `:if`，与 `deduct.lua` 同一个原子脚本 `INCR`、落账后 `ack.lua` `DECRBY`，所以"通过闸门"等价于"已计数"（无盲区；DB 侧做不到，因为已扣未落的那几毫秒库里看不见）；三出口：归零就走 / `drain_timeout` 放行 / 读失败放行；`quiet_period` 改义为"计数漂移的强收上界"，强收时 `released = min(lock-settled, Σ桶余)` 宁可少卖 |
 | [0014](adr/0014-bucket-topup-instead-of-collapse.md) | 桶余不足就把 DB 额度就地搬进桶 | 不再收拢：`lq`/`lock_quantity`/`topped_up_quantity` 同事务 `+= plan`，桶 `INCRBY`、db 快照 `SET`，**先 DB 后 Redis**（反了超卖），`lock_quantity` CAS 做单飞；大单三情况（不够 / DB 够走 DB / 全搬再走桶）；旁路补量分母用基准量 `lock_quantity - topped_up_quantity`（用划拨量会自激）；`topped_up_quantity < lock_quantity` 有 check |
 | [0013](adr/0013-settle-pacing-config.md) | 结算的三个参数外置 + 空闲轮次退避 | `settle_interval` / `settle_batch`（单位是锁单，≤500）/ `settle_backoff_max` 进配置；只有"纯空转"才翻倍退避（busy/failed 不退避），有活立刻复位；代价是单条锁单延迟上界变成 `max(一圈, backoff_max)`，不影响 `sq-lq`，靠 `inventory_settle_interval_seconds` 暴露 |
 

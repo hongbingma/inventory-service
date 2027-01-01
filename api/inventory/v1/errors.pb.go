@@ -46,9 +46,9 @@ const (
 	// 503 而不是 409：409 读作"当前资源状态不允许这个操作"，而这里的正确动作是"稍后拿同一个键重试"，
 	// 属于暂时不可用（服务端正在重建桶）；metadata.retry_after 给出建议退避秒数。
 	ErrorReason_ERROR_REASON_BUCKET_CLOSED ErrorReason = 1002
-	// 幂等键重复但请求体不一致 | 换新的 x-request-no，或复用原请求参数 | Deduct, Confirm, Rollback, Lock, AddInventory, BatchAddInventory, AdjustInventory
+	// 幂等键重复但请求体不一致 | 换新的 x-request-no，或复用原请求参数 | Deduct, Confirm, Rollback, Lock, AddInventory, BatchAddInventory, SetInventoryQuantity
 	ErrorReason_ERROR_REASON_DUPLICATE_CONFLICT ErrorReason = 1003
-	// 结局未知（事务提交结果无法判定） | 必须用同一 x-request-no 重试，不要换键 | Deduct, Confirm, Rollback, Lock, AdjustInventory, BatchAddInventory
+	// 结局未知（事务提交结果无法判定） | 必须用同一 x-request-no 重试，不要换键 | Deduct, Confirm, Rollback, Lock, SetInventoryQuantity, BatchAddInventory
 	ErrorReason_ERROR_REASON_OUTCOME_UNKNOWN ErrorReason = 1004
 	// 库存/锁单不存在 | 不要重试，检查 id | Get, ReconcileLockOrder, ReconcileInventory, MergeInventory, RecycleInventory
 	ErrorReason_ERROR_REASON_NOT_FOUND ErrorReason = 1005
@@ -56,9 +56,9 @@ const (
 	ErrorReason_ERROR_REASON_STATE_CONFLICT ErrorReason = 1006
 	// 请求参数不合法（metadata.field 给出字段名） | 修正参数后重试 | *
 	ErrorReason_ERROR_REASON_INVALID_ARGUMENT ErrorReason = 1007
-	// 静默期未过，锁单还不到可回收时刻 | 按 metadata.retry_after 秒退避后重试 | ReclaimLockOrder, HandoffLockOrder
+	// 在途还没排空（有已从桶里扣掉、还没落账的请求），此刻收口会把它们的额度误退回可售区 | 按 metadata.retry_after 秒退避后重试 —— 落账完成后同一个请求就会通过 | ReclaimLockOrder, HandoffLockOrder
 	ErrorReason_ERROR_REASON_LOCK_NOT_READY ErrorReason = 1008
-	// 库存行正忙（锁等待超时或死锁被回滚） | 用同一 x-request-no 重试 | Deduct, Lock, AdjustInventory, MergeInventory, RecycleInventory
+	// 库存行正忙（锁等待超时或死锁被回滚） | 用同一 x-request-no 重试 | Deduct, Lock, MergeInventory, RecycleInventory
 	ErrorReason_ERROR_REASON_LOCK_BUSY ErrorReason = 1009
 	// 缺少幂等键 x-request-no | 补上请求头后重试 | 写接口
 	ErrorReason_ERROR_REASON_REQUEST_NO_MISSING ErrorReason = 1010
@@ -76,7 +76,7 @@ const (
 	// 504 在 kratos 里映射到 gRPC DeadlineExceeded。和 INTERNAL 的区别是"重试安全"：
 	// 这类失败发生在等待阶段，写盘结果由幂等键收敛，不是一个不知道坏在哪的内部错误。
 	ErrorReason_ERROR_REASON_TIMEOUT ErrorReason = 1015
-	// 版本号已过期（expected_version 与当前 version 不一致） | 重新读一次库存再决定改什么，不要盲目重试 | AdjustInventory
+	// 版本号已过期（expected_version 与当前 version 不一致） | 重新读一次库存再决定改什么，不要盲目重试 | SetInventoryQuantity
 	// 与 LOCK_BUSY 的区别：LOCK_BUSY 是"等会儿再来"，这里是"你看到的数据过期了"。
 	// 盲目重试会把别人刚做的修改覆盖掉，所以必须让调用方先重新读。
 	ErrorReason_ERROR_REASON_STALE_VERSION ErrorReason = 1016

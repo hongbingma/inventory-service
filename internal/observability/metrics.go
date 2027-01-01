@@ -45,6 +45,8 @@ type Metrics struct {
 	// 吞吐掉下来时，看 topup 的成败比看 QPS 更早定位到"额度搬不动了"。
 	//   topup_total     按触发源（auto/big_order）× 结果切分
 	//   topup_quantity  单次搬多少（分位数掉到 1 附近说明阈值算出来的量已经不够用了）
+	drainSeconds *prometheus.HistogramVec
+
 	topupTotal    *prometheus.CounterVec
 	topupQuantity *prometheus.HistogramVec
 
@@ -150,6 +152,18 @@ func newMetrics(reg *prometheus.Registry, version string) *Metrics {
 		Help:      "当前生效的轮询间隔（空闲退避会让它逐轮翻倍）；它是 wq 滞后的解释变量，不是目标值",
 	})
 
+	// 收口前的排空（见 biz/drain.go 与 ADR-0015）。它替代的是"固定静默期"，
+	// 所以最该看的不是秒数而是 result 分布：
+	//   timeout 变多 = 有请求卡在扣减与落账之间（或 drain_timeout 配得太紧）
+	//   stale        = 计数漂移，说明有进程崩在扣减与落账之间
+	m.drainSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: "inventory",
+		Subsystem: "gate",
+		Name:      "drain_seconds",
+		Help:      "关闸后等到在途计数归零的耗时；ok 时它应当只有毫秒级（一个轮询间隔 + 一次 Redis RTT）",
+		Buckets:   prometheus.ExponentialBuckets(0.001, 2, 12),
+	}, []string{"op", "result"})
+
 	m.topupTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "inventory",
 		Subsystem: "lock",
@@ -166,7 +180,7 @@ func newMetrics(reg *prometheus.Registry, version string) *Metrics {
 
 	reg.MustRegister(m.handled, m.duration, m.inflight, m.buildInfo, m.dbDuration, m.redisDuration,
 		m.settleRounds, m.settleBatch, m.settleCycle, m.settleCycleInflight, m.settleInterval,
-		m.topupTotal, m.topupQuantity)
+		m.topupTotal, m.topupQuantity, m.drainSeconds)
 
 	// Go 运行时 + 进程指标：goroutine 数、heap、GC、fd、RSS。
 	// 这是"服务自己在干什么"的最便宜一路信号 —— 比 cadvisor 更贴近进程，
@@ -321,4 +335,16 @@ func itoa(v int32) string {
 		buf[i] = '-'
 	}
 	return string(buf[i:])
+}
+
+// ObserveDrain 记一次收口前排空（biz.DrainMetrics 的实现）。
+//
+// op 是 edit / reclaim；result 是 ok / timeout / stale / error。
+// 只有 ok 是正常值：另外三种都意味着"没等到确定的排空就放行了"，
+// 后果统一是少卖（额度从桶里扣掉、明细被终态拒收），不会超卖。
+func (m *Metrics) ObserveDrain(op, result string, seconds float64) {
+	if m == nil {
+		return
+	}
+	m.drainSeconds.WithLabelValues(op, result).Observe(seconds)
 }

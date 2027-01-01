@@ -13,14 +13,14 @@ import (
 // 敏感字段必须打码：这是"日志里能不能带参数"的前提。
 // 一旦某个 token 漏进日志，整套观测栈（Promtail→Loki→Grafana，甚至分享出去的截图）都成了泄露面。
 func TestAttrsMasksSensitiveFields(t *testing.T) {
-	msg := &v1.AdjustInventoryRequest{
+	msg := &v1.SetInventoryQuantityRequest{
 		InventoryId: 7,
 		Operator:    "alice",
 		Reason:      "盘盈",
 		TargetSq:    110,
 	}
-	s := reqsnap.New("http", "/inventory.v1.Inventory/Adjust", msg)
-	s.Meta = map[string]string{"x-request-no": "adj-1"}
+	s := reqsnap.New("http", "/inventory.v1.Inventory/SetInventoryQuantity", msg)
+	s.Meta = map[string]string{"x-request-no": "set-1"}
 
 	got := renderJSON(t, s)
 	if !strings.Contains(got, `"target_sq":"110"`) {
@@ -30,7 +30,7 @@ func TestAttrsMasksSensitiveFields(t *testing.T) {
 	if !strings.Contains(got, `"operator":"alice"`) || !strings.Contains(got, `"reason":"盘盈"`) {
 		t.Fatalf("业务字段被误删: %s", got)
 	}
-	if !strings.Contains(got, `"meta":{"x-request-no":"adj-1"}`) {
+	if !strings.Contains(got, `"meta":{"x-request-no":"set-1"}`) {
 		t.Fatalf("meta 缺失: %s", got)
 	}
 

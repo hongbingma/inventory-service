@@ -67,11 +67,19 @@ func (u *Usecase) Reclaim(ctx context.Context, lockOrderID int64) (ReclaimResult
 
 // notReady 把"还不到时候"翻译成带退避时长的错误。
 //
-// 分两种：还没关桶（退避多久取决于调用方什么时候 close，不给数字），
-// 已关桶但静默期没过（给出精确剩余秒数，调用方直接照着重试）。
-func notReady(lo LockOrder) error {
+// 三个判据，"谁更确定用谁"：
+//   - status 必须是 closed：硬前提，没有等价物；
+//   - drained（在途计数已归零）：排空是确定的，不必再等静默期 —— 旧实现只靠时间猜，
+//     猜短了会把"桶里已扣、明细未落"的额度当未售出还回去（超卖）；
+//   - 计数读不出来或还在途：退回 quiet_period 这个上界。它的新语义不是"等够了"，
+//     而是"等这么久还没排空，就当计数漂移（进程崩在扣减与落账之间）强收"，
+//     差额按少卖处理（见 drain.go 的 staleInflight）。
+func notReady(lo LockOrder, drained bool) error {
 	if lo.Status != StatusClosed {
 		return ErrLockNotReady
+	}
+	if drained {
+		return nil
 	}
 	if !lo.Ready {
 		return &NotReadyError{RetryAfter: lo.ReadyIn}
@@ -82,6 +90,16 @@ func notReady(lo LockOrder) error {
 // force=true 跳过静默期检查：只有"编辑库存"用。那边已经在事务内用 GET FOR UPDATE
 // 等过所有在途插入（栅栏成立），静默期对它没有额外价值，反而是几分钟的阻塞。
 func (u *Usecase) reclaimOnce(ctx context.Context, lockOrderID int64, force bool) (ReclaimResult, error) {
+	// 排空判据（替代"复读过的时间猜测"）：桶里扣了、明细还没落的笔数归零就可以收。
+	// 放在事务外：这里可能要等几十毫秒，不能攥着行锁等。
+	// 归零才 drained=true；>0 或读不出来都退回事务里的时间兜底。
+	drained := force
+	if !force && u.buckets != nil {
+		if _, left := u.drainBuckets(ctx, []int64{lockOrderID}, "reclaim"); left == 0 {
+			drained = true
+		}
+	}
+
 	var out ReclaimResult
 	err := u.tx.InTx(ctx, func(ctx context.Context) error {
 		lo, err := u.lo.LockLockOrderForClosure(ctx, lockOrderID, u.quiet.Milliseconds())
@@ -102,8 +120,16 @@ func (u *Usecase) reclaimOnce(ctx context.Context, lockOrderID int64, force bool
 			return nil
 		}
 		if !force {
-			if err := notReady(lo); err != nil {
+			if err := notReady(lo, drained); err != nil {
 				return err
+			}
+			if !drained && lo.Ready {
+				// 静默期已过、计数还挂着 = 漂移（进程崩在"桶已扣、明细未落"之间）。
+				// 照常收，但归还量要以**桶余**为上限（见下方 released 的钳法），
+				// 否则那几笔会被当成"没卖出去"退回 sq —— 那是超卖，比少卖严重得多。
+				slog.WarnContext(ctx, "reclaim with stale inflight, clamping release by bucket remainder",
+					"lock_order_id", lockOrderID)
+				u.observeDrain("reclaim", "stale", 0)
 			}
 		}
 
@@ -114,6 +140,22 @@ func (u *Usecase) reclaimOnce(ctx context.Context, lockOrderID int64, force bool
 		}
 		// released 只减 lq，sq 不动：这部分额度从未售出，本来就还在 sq 里
 		released := lo.LockQuantity - settled
+		// 漂移自保：落账前崩掉的那几笔额度已经从桶里扣掉了，但没进 settled。
+		// 直接按 lock-settled 归还等于把它们退回可售区（超卖）。以桶余为事实依据钳一下：
+		// 差额留在 lq 里永远不还 —— 代价是少卖那几笔，符合"宁可少卖不可超卖"。
+		if !drained && u.buckets != nil {
+			remaining, rerr := u.buckets.Remaining(ctx, lo.ID, lo.BucketCount)
+			if rerr != nil {
+				// 读不出桶余就宁可不还：保守到"一件都不还"也比凭空多出卖量安全。
+				slog.WarnContext(ctx, "reclaim: read bucket remainder failed, releasing nothing",
+					"err", rerr, "lock_order_id", lockOrderID)
+				released = 0
+			} else if remaining < released {
+				slog.WarnContext(ctx, "reclaim: clamping release by bucket remainder",
+					"lock_order_id", lockOrderID, "planned", released, "remaining", remaining)
+				released = remaining
+			}
+		}
 		if released > 0 {
 			if err = u.inv.ReleaseCredit(ctx, lo.InventoryID, released); err != nil {
 				return err
@@ -155,8 +197,17 @@ func (u *Usecase) Handoff(ctx context.Context, in HandoffInput) (HandoffResult, 
 	}
 	plan := bucketPlan(carry, in.BucketSize)
 
+	// 交接和回收是同一类风险：搬走"没卖出去"的额度，如果有在途还没落账，
+	// 它们结算时会撞上终态被拒收（少卖）。所以同样以在途计数为判据。
+	drained := false
+	if u.buckets != nil {
+		if _, left := u.drainBuckets(ctx, []int64{in.LockOrderID}, "handoff"); left == 0 {
+			drained = true
+		}
+	}
+
 	res, err := retry(ctx, func() (HandoffResult, error) {
-		return u.handoffOnce(ctx, in, plan)
+		return u.handoffOnce(ctx, in, plan, drained)
 	})
 	if err != nil {
 		return HandoffResult{}, err
@@ -181,7 +232,7 @@ func (u *Usecase) Handoff(ctx context.Context, in HandoffInput) (HandoffResult, 
 	return res, nil
 }
 
-func (u *Usecase) handoffOnce(ctx context.Context, in HandoffInput, plan bucketPlanResult) (HandoffResult, error) {
+func (u *Usecase) handoffOnce(ctx context.Context, in HandoffInput, plan bucketPlanResult, drained bool) (HandoffResult, error) {
 	var out HandoffResult
 	err := u.tx.InTx(ctx, func(ctx context.Context) error {
 		lo, err := u.lo.LockLockOrderForClosure(ctx, in.LockOrderID, u.quiet.Milliseconds())
@@ -202,7 +253,7 @@ func (u *Usecase) handoffOnce(ctx context.Context, in HandoffInput, plan bucketP
 			out.ToLockOrderID, out.Carried, out.Replayed = to.ID, to.LockQuantity, true
 			return nil
 		}
-		if err := notReady(lo); err != nil {
+		if err := notReady(lo, drained); err != nil {
 			return err
 		}
 
@@ -212,6 +263,19 @@ func (u *Usecase) handoffOnce(ctx context.Context, in HandoffInput, plan bucketP
 			return err
 		}
 		carry := lo.LockQuantity - settled
+		// 同一把自保（见 reclaimOnce 的注释）：没确认排空时，交接量不能超过桶里真正还剩的，
+		// 否则漏账的那几笔会跟着额度搬到新单上，变成凭空多出来的可卖量。
+		if !drained && u.buckets != nil {
+			if remaining, rerr := u.buckets.Remaining(ctx, lo.ID, lo.BucketCount); rerr != nil {
+				slog.WarnContext(ctx, "handoff: read bucket remainder failed, carrying nothing",
+					"err", rerr, "lock_order_id", in.LockOrderID)
+				carry = 0
+			} else if remaining < carry {
+				slog.WarnContext(ctx, "handoff: clamping carry by bucket remainder",
+					"lock_order_id", in.LockOrderID, "planned", carry, "remaining", remaining)
+				carry = remaining
+			}
+		}
 		if carry <= 0 {
 			if err = u.lo.FinalizeReclaim(ctx, in.LockOrderID, 0, settled); err != nil {
 				return err
@@ -328,7 +392,7 @@ func (u *Usecase) reclaimLoop(ctx context.Context, every time.Duration) {
 
 // ReclaimOnce 跑一轮回收，返回本轮成功回收数与归还总量（测试与运维都靠它）。
 func (u *Usecase) ReclaimOnce(ctx context.Context) (count int, released int64) {
-	ids, err := u.lo.ListReclaimable(ctx, u.quiet.Milliseconds(), maxReclaimPerRun)
+	ids, err := u.lo.ListReclaimable(ctx, maxReclaimPerRun)
 	if err != nil {
 		slog.WarnContext(ctx, "list reclaimable lock orders failed", "err", err)
 		return 0, 0

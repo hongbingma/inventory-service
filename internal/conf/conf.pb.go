@@ -2,7 +2,7 @@
 // versions:
 // 	protoc-gen-go v1.36.12
 // 	protoc        v5.29.3
-// source: conf.proto
+// source: internal/conf/conf.proto
 
 package conf
 
@@ -36,7 +36,7 @@ type Bootstrap struct {
 
 func (x *Bootstrap) Reset() {
 	*x = Bootstrap{}
-	mi := &file_conf_proto_msgTypes[0]
+	mi := &file_internal_conf_conf_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -48,7 +48,7 @@ func (x *Bootstrap) String() string {
 func (*Bootstrap) ProtoMessage() {}
 
 func (x *Bootstrap) ProtoReflect() protoreflect.Message {
-	mi := &file_conf_proto_msgTypes[0]
+	mi := &file_internal_conf_conf_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -61,7 +61,7 @@ func (x *Bootstrap) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Bootstrap.ProtoReflect.Descriptor instead.
 func (*Bootstrap) Descriptor() ([]byte, []int) {
-	return file_conf_proto_rawDescGZIP(), []int{0}
+	return file_internal_conf_conf_proto_rawDescGZIP(), []int{0}
 }
 
 func (x *Bootstrap) GetServer() *Server {
@@ -110,7 +110,7 @@ type Observability struct {
 
 func (x *Observability) Reset() {
 	*x = Observability{}
-	mi := &file_conf_proto_msgTypes[1]
+	mi := &file_internal_conf_conf_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -122,7 +122,7 @@ func (x *Observability) String() string {
 func (*Observability) ProtoMessage() {}
 
 func (x *Observability) ProtoReflect() protoreflect.Message {
-	mi := &file_conf_proto_msgTypes[1]
+	mi := &file_internal_conf_conf_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -135,7 +135,7 @@ func (x *Observability) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Observability.ProtoReflect.Descriptor instead.
 func (*Observability) Descriptor() ([]byte, []int) {
-	return file_conf_proto_rawDescGZIP(), []int{1}
+	return file_internal_conf_conf_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *Observability) GetMetricsAddr() string {
@@ -176,7 +176,7 @@ type Server struct {
 
 func (x *Server) Reset() {
 	*x = Server{}
-	mi := &file_conf_proto_msgTypes[2]
+	mi := &file_internal_conf_conf_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -188,7 +188,7 @@ func (x *Server) String() string {
 func (*Server) ProtoMessage() {}
 
 func (x *Server) ProtoReflect() protoreflect.Message {
-	mi := &file_conf_proto_msgTypes[2]
+	mi := &file_internal_conf_conf_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -201,7 +201,7 @@ func (x *Server) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Server.ProtoReflect.Descriptor instead.
 func (*Server) Descriptor() ([]byte, []int) {
-	return file_conf_proto_rawDescGZIP(), []int{2}
+	return file_internal_conf_conf_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *Server) GetHttp() *Server_HTTP {
@@ -228,7 +228,7 @@ type Data struct {
 
 func (x *Data) Reset() {
 	*x = Data{}
-	mi := &file_conf_proto_msgTypes[3]
+	mi := &file_internal_conf_conf_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -240,7 +240,7 @@ func (x *Data) String() string {
 func (*Data) ProtoMessage() {}
 
 func (x *Data) ProtoReflect() protoreflect.Message {
-	mi := &file_conf_proto_msgTypes[3]
+	mi := &file_internal_conf_conf_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -253,7 +253,7 @@ func (x *Data) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Data.ProtoReflect.Descriptor instead.
 func (*Data) Descriptor() ([]byte, []int) {
-	return file_conf_proto_rawDescGZIP(), []int{3}
+	return file_internal_conf_conf_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *Data) GetDatabase() *Data_Database {
@@ -273,7 +273,9 @@ func (x *Data) GetRedis() *Data_Redis {
 // App 是本服务自己的运行参数。都能用环境变量覆盖（env source 前缀 INVENTORY_）。
 type App struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// 关桶到可回收之间的静默期：≈ 一个桶路径请求的最坏预算。
+	// 在途计数疑似漂移（进程崩溃、漏减）时的强收上界：关桶后等这么久还没排空，
+	// 就认定计数是假的，照常回收并把差额记成"少卖"。
+	// 字段名沿用 quiet_period 是为了配置兼容，语义已从"静默期"变成"漂移强收阀"。
 	QuietPeriod *durationpb.Duration `protobuf:"bytes,1,opt,name=quiet_period,json=quietPeriod,proto3" json:"quiet_period,omitempty"`
 	// 批量落账：批大小与攒批窗口。size < 2 表示逐条落账（默认）。
 	BatchSize   int32                `protobuf:"varint,2,opt,name=batch_size,json=batchSize,proto3" json:"batch_size,omitempty"`
@@ -309,14 +311,20 @@ type App struct {
 	// Redis 键族的生命周期参数（控制面）。见 docs/adr/0011-redis-key-lifecycle.md
 	Bucket *Bucket `protobuf:"bytes,12,opt,name=bucket,proto3" json:"bucket,omitempty"`
 	// 桶余不足时把 DB 侧额度就地搬进**现有**锁单（不换锁单、不关桶）。见 docs/adr/0014
-	Topup         *Topup `protobuf:"bytes,15,opt,name=topup,proto3" json:"topup,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Topup *Topup `protobuf:"bytes,15,opt,name=topup,proto3" json:"topup,omitempty"`
+	// 收口前排空：关闸后等"已扣未落"的在途计数归零，最多等这么久。
+	// 等不到就放行（退回"靠栅栏 + 终态拒收"的老路径，代价是少卖几笔），并打点。
+	DrainTimeout *durationpb.Duration `protobuf:"bytes,16,opt,name=drain_timeout,json=drainTimeout,proto3" json:"drain_timeout,omitempty"`
+	// 排空轮询间隔。计数是 Redis 上的一个整数，读一次是一个 RTT，
+	// 2ms 的轮询在"通常一轮就归零"的场景里等价于立即返回。
+	DrainPollInterval *durationpb.Duration `protobuf:"bytes,17,opt,name=drain_poll_interval,json=drainPollInterval,proto3" json:"drain_poll_interval,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *App) Reset() {
 	*x = App{}
-	mi := &file_conf_proto_msgTypes[4]
+	mi := &file_internal_conf_conf_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -328,7 +336,7 @@ func (x *App) String() string {
 func (*App) ProtoMessage() {}
 
 func (x *App) ProtoReflect() protoreflect.Message {
-	mi := &file_conf_proto_msgTypes[4]
+	mi := &file_internal_conf_conf_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -341,7 +349,7 @@ func (x *App) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use App.ProtoReflect.Descriptor instead.
 func (*App) Descriptor() ([]byte, []int) {
-	return file_conf_proto_rawDescGZIP(), []int{4}
+	return file_internal_conf_conf_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *App) GetQuietPeriod() *durationpb.Duration {
@@ -449,6 +457,20 @@ func (x *App) GetTopup() *Topup {
 	return nil
 }
 
+func (x *App) GetDrainTimeout() *durationpb.Duration {
+	if x != nil {
+		return x.DrainTimeout
+	}
+	return nil
+}
+
+func (x *App) GetDrainPollInterval() *durationpb.Duration {
+	if x != nil {
+		return x.DrainPollInterval
+	}
+	return nil
+}
+
 // Topup 是"锁单额度就地补充"的参数。
 //
 // 三个参数回答三个不同的问题，任一配错都会让补量变成"一直在搬"或"永远不搬"：
@@ -472,7 +494,7 @@ type Topup struct {
 
 func (x *Topup) Reset() {
 	*x = Topup{}
-	mi := &file_conf_proto_msgTypes[5]
+	mi := &file_internal_conf_conf_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -484,7 +506,7 @@ func (x *Topup) String() string {
 func (*Topup) ProtoMessage() {}
 
 func (x *Topup) ProtoReflect() protoreflect.Message {
-	mi := &file_conf_proto_msgTypes[5]
+	mi := &file_internal_conf_conf_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -497,7 +519,7 @@ func (x *Topup) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Topup.ProtoReflect.Descriptor instead.
 func (*Topup) Descriptor() ([]byte, []int) {
-	return file_conf_proto_rawDescGZIP(), []int{5}
+	return file_internal_conf_conf_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *Topup) GetDisabled() bool {
@@ -541,6 +563,9 @@ type Bucket struct {
 	KeyTtl    *durationpb.Duration   `protobuf:"bytes,1,opt,name=key_ttl,json=keyTtl,proto3" json:"key_ttl,omitempty"`
 	MarkerTtl *durationpb.Duration   `protobuf:"bytes,2,opt,name=marker_ttl,json=markerTtl,proto3" json:"marker_ttl,omitempty"`
 	GateTtl   *durationpb.Duration   `protobuf:"bytes,3,opt,name=gate_ttl,json=gateTtl,proto3" json:"gate_ttl,omitempty"`
+	// 在途计数（inv:{ld<id>}:if）的自愈寿命：它不是"要等多久"（那是 drain_timeout），
+	// 而是"进程崩在扣减与落账之间时，这个假计数多久后自己消失"。
+	InflightTtl *durationpb.Duration `protobuf:"bytes,5,opt,name=inflight_ttl,json=inflightTtl,proto3" json:"inflight_ttl,omitempty"`
 	// 孤儿键巡检：按 lock_order 的终态回收"Drop 没删干净"的键族。
 	Orphan        *Bucket_Orphan `protobuf:"bytes,4,opt,name=orphan,proto3" json:"orphan,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -549,7 +574,7 @@ type Bucket struct {
 
 func (x *Bucket) Reset() {
 	*x = Bucket{}
-	mi := &file_conf_proto_msgTypes[6]
+	mi := &file_internal_conf_conf_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -561,7 +586,7 @@ func (x *Bucket) String() string {
 func (*Bucket) ProtoMessage() {}
 
 func (x *Bucket) ProtoReflect() protoreflect.Message {
-	mi := &file_conf_proto_msgTypes[6]
+	mi := &file_internal_conf_conf_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -574,7 +599,7 @@ func (x *Bucket) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Bucket.ProtoReflect.Descriptor instead.
 func (*Bucket) Descriptor() ([]byte, []int) {
-	return file_conf_proto_rawDescGZIP(), []int{6}
+	return file_internal_conf_conf_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *Bucket) GetKeyTtl() *durationpb.Duration {
@@ -594,6 +619,13 @@ func (x *Bucket) GetMarkerTtl() *durationpb.Duration {
 func (x *Bucket) GetGateTtl() *durationpb.Duration {
 	if x != nil {
 		return x.GateTtl
+	}
+	return nil
+}
+
+func (x *Bucket) GetInflightTtl() *durationpb.Duration {
+	if x != nil {
+		return x.InflightTtl
 	}
 	return nil
 }
@@ -626,7 +658,7 @@ type Partition struct {
 
 func (x *Partition) Reset() {
 	*x = Partition{}
-	mi := &file_conf_proto_msgTypes[7]
+	mi := &file_internal_conf_conf_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -638,7 +670,7 @@ func (x *Partition) String() string {
 func (*Partition) ProtoMessage() {}
 
 func (x *Partition) ProtoReflect() protoreflect.Message {
-	mi := &file_conf_proto_msgTypes[7]
+	mi := &file_internal_conf_conf_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -651,7 +683,7 @@ func (x *Partition) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Partition.ProtoReflect.Descriptor instead.
 func (*Partition) Descriptor() ([]byte, []int) {
-	return file_conf_proto_rawDescGZIP(), []int{7}
+	return file_internal_conf_conf_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *Partition) GetEnabled() bool {
@@ -710,7 +742,7 @@ type Observability_Trace struct {
 
 func (x *Observability_Trace) Reset() {
 	*x = Observability_Trace{}
-	mi := &file_conf_proto_msgTypes[8]
+	mi := &file_internal_conf_conf_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -722,7 +754,7 @@ func (x *Observability_Trace) String() string {
 func (*Observability_Trace) ProtoMessage() {}
 
 func (x *Observability_Trace) ProtoReflect() protoreflect.Message {
-	mi := &file_conf_proto_msgTypes[8]
+	mi := &file_internal_conf_conf_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -735,7 +767,7 @@ func (x *Observability_Trace) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Observability_Trace.ProtoReflect.Descriptor instead.
 func (*Observability_Trace) Descriptor() ([]byte, []int) {
-	return file_conf_proto_rawDescGZIP(), []int{1, 0}
+	return file_internal_conf_conf_proto_rawDescGZIP(), []int{1, 0}
 }
 
 func (x *Observability_Trace) GetEndpoint() string {
@@ -770,7 +802,7 @@ type Server_HTTP struct {
 
 func (x *Server_HTTP) Reset() {
 	*x = Server_HTTP{}
-	mi := &file_conf_proto_msgTypes[9]
+	mi := &file_internal_conf_conf_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -782,7 +814,7 @@ func (x *Server_HTTP) String() string {
 func (*Server_HTTP) ProtoMessage() {}
 
 func (x *Server_HTTP) ProtoReflect() protoreflect.Message {
-	mi := &file_conf_proto_msgTypes[9]
+	mi := &file_internal_conf_conf_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -795,7 +827,7 @@ func (x *Server_HTTP) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Server_HTTP.ProtoReflect.Descriptor instead.
 func (*Server_HTTP) Descriptor() ([]byte, []int) {
-	return file_conf_proto_rawDescGZIP(), []int{2, 0}
+	return file_internal_conf_conf_proto_rawDescGZIP(), []int{2, 0}
 }
 
 func (x *Server_HTTP) GetNetwork() string {
@@ -830,7 +862,7 @@ type Server_GRPC struct {
 
 func (x *Server_GRPC) Reset() {
 	*x = Server_GRPC{}
-	mi := &file_conf_proto_msgTypes[10]
+	mi := &file_internal_conf_conf_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -842,7 +874,7 @@ func (x *Server_GRPC) String() string {
 func (*Server_GRPC) ProtoMessage() {}
 
 func (x *Server_GRPC) ProtoReflect() protoreflect.Message {
-	mi := &file_conf_proto_msgTypes[10]
+	mi := &file_internal_conf_conf_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -855,7 +887,7 @@ func (x *Server_GRPC) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Server_GRPC.ProtoReflect.Descriptor instead.
 func (*Server_GRPC) Descriptor() ([]byte, []int) {
-	return file_conf_proto_rawDescGZIP(), []int{2, 1}
+	return file_internal_conf_conf_proto_rawDescGZIP(), []int{2, 1}
 }
 
 func (x *Server_GRPC) GetNetwork() string {
@@ -891,7 +923,7 @@ type Data_Database struct {
 
 func (x *Data_Database) Reset() {
 	*x = Data_Database{}
-	mi := &file_conf_proto_msgTypes[11]
+	mi := &file_internal_conf_conf_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -903,7 +935,7 @@ func (x *Data_Database) String() string {
 func (*Data_Database) ProtoMessage() {}
 
 func (x *Data_Database) ProtoReflect() protoreflect.Message {
-	mi := &file_conf_proto_msgTypes[11]
+	mi := &file_internal_conf_conf_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -916,7 +948,7 @@ func (x *Data_Database) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Data_Database.ProtoReflect.Descriptor instead.
 func (*Data_Database) Descriptor() ([]byte, []int) {
-	return file_conf_proto_rawDescGZIP(), []int{3, 0}
+	return file_internal_conf_conf_proto_rawDescGZIP(), []int{3, 0}
 }
 
 func (x *Data_Database) GetDriver() string {
@@ -950,7 +982,7 @@ type Data_Redis struct {
 
 func (x *Data_Redis) Reset() {
 	*x = Data_Redis{}
-	mi := &file_conf_proto_msgTypes[12]
+	mi := &file_internal_conf_conf_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -962,7 +994,7 @@ func (x *Data_Redis) String() string {
 func (*Data_Redis) ProtoMessage() {}
 
 func (x *Data_Redis) ProtoReflect() protoreflect.Message {
-	mi := &file_conf_proto_msgTypes[12]
+	mi := &file_internal_conf_conf_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -975,7 +1007,7 @@ func (x *Data_Redis) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Data_Redis.ProtoReflect.Descriptor instead.
 func (*Data_Redis) Descriptor() ([]byte, []int) {
-	return file_conf_proto_rawDescGZIP(), []int{3, 1}
+	return file_internal_conf_conf_proto_rawDescGZIP(), []int{3, 1}
 }
 
 func (x *Data_Redis) GetAddr() string {
@@ -999,7 +1031,7 @@ type Bucket_Orphan struct {
 
 func (x *Bucket_Orphan) Reset() {
 	*x = Bucket_Orphan{}
-	mi := &file_conf_proto_msgTypes[13]
+	mi := &file_internal_conf_conf_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1011,7 +1043,7 @@ func (x *Bucket_Orphan) String() string {
 func (*Bucket_Orphan) ProtoMessage() {}
 
 func (x *Bucket_Orphan) ProtoReflect() protoreflect.Message {
-	mi := &file_conf_proto_msgTypes[13]
+	mi := &file_internal_conf_conf_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1024,7 +1056,7 @@ func (x *Bucket_Orphan) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Bucket_Orphan.ProtoReflect.Descriptor instead.
 func (*Bucket_Orphan) Descriptor() ([]byte, []int) {
-	return file_conf_proto_rawDescGZIP(), []int{6, 0}
+	return file_internal_conf_conf_proto_rawDescGZIP(), []int{6, 0}
 }
 
 func (x *Bucket_Orphan) GetDisabled() bool {
@@ -1048,12 +1080,11 @@ func (x *Bucket_Orphan) GetBatch() int32 {
 	return 0
 }
 
-var File_conf_proto protoreflect.FileDescriptor
+var File_internal_conf_conf_proto protoreflect.FileDescriptor
 
-const file_conf_proto_rawDesc = "" +
+const file_internal_conf_conf_proto_rawDesc = "" +
 	"\n" +
-	"\n" +
-	"conf.proto\x12\x0einventory.conf\x1a\x1egoogle/protobuf/duration.proto\"\xd1\x01\n" +
+	"\x18internal/conf/conf.proto\x12\x0einventory.conf\x1a\x1egoogle/protobuf/duration.proto\"\xd1\x01\n" +
 	"\tBootstrap\x12.\n" +
 	"\x06server\x18\x01 \x01(\v2\x16.inventory.conf.ServerR\x06server\x12(\n" +
 	"\x04data\x18\x02 \x01(\v2\x14.inventory.conf.DataR\x04data\x12%\n" +
@@ -1087,7 +1118,7 @@ const file_conf_proto_rawDesc = "" +
 	"\x06source\x18\x02 \x01(\tR\x06source\x12\x1b\n" +
 	"\tmax_conns\x18\x03 \x01(\x05R\bmaxConns\x1a\x1b\n" +
 	"\x05Redis\x12\x12\n" +
-	"\x04addr\x18\x01 \x01(\tR\x04addr\"\xbc\x06\n" +
+	"\x04addr\x18\x01 \x01(\tR\x04addr\"\xc7\a\n" +
 	"\x03App\x12<\n" +
 	"\fquiet_period\x18\x01 \x01(\v2\x19.google.protobuf.DurationR\vquietPeriod\x12\x1d\n" +
 	"\n" +
@@ -1106,17 +1137,20 @@ const file_conf_proto_rawDesc = "" +
 	" \x01(\x05R\trateLimit\x127\n" +
 	"\tpartition\x18\v \x01(\v2\x19.inventory.conf.PartitionR\tpartition\x12.\n" +
 	"\x06bucket\x18\f \x01(\v2\x16.inventory.conf.BucketR\x06bucket\x12+\n" +
-	"\x05topup\x18\x0f \x01(\v2\x15.inventory.conf.TopupR\x05topup\"\x9b\x01\n" +
+	"\x05topup\x18\x0f \x01(\v2\x15.inventory.conf.TopupR\x05topup\x12>\n" +
+	"\rdrain_timeout\x18\x10 \x01(\v2\x19.google.protobuf.DurationR\fdrainTimeout\x12I\n" +
+	"\x13drain_poll_interval\x18\x11 \x01(\v2\x19.google.protobuf.DurationR\x11drainPollInterval\"\x9b\x01\n" +
 	"\x05Topup\x12\x1a\n" +
 	"\bdisabled\x18\x01 \x01(\bR\bdisabled\x12'\n" +
 	"\x0fthreshold_ratio\x18\x02 \x01(\x01R\x0ethresholdRatio\x12*\n" +
 	"\x11min_lock_quantity\x18\x03 \x01(\x03R\x0fminLockQuantity\x12!\n" +
-	"\fmax_quantity\x18\x04 \x01(\x03R\vmaxQuantity\"\xd6\x02\n" +
+	"\fmax_quantity\x18\x04 \x01(\x03R\vmaxQuantity\"\x94\x03\n" +
 	"\x06Bucket\x122\n" +
 	"\akey_ttl\x18\x01 \x01(\v2\x19.google.protobuf.DurationR\x06keyTtl\x128\n" +
 	"\n" +
 	"marker_ttl\x18\x02 \x01(\v2\x19.google.protobuf.DurationR\tmarkerTtl\x124\n" +
-	"\bgate_ttl\x18\x03 \x01(\v2\x19.google.protobuf.DurationR\agateTtl\x125\n" +
+	"\bgate_ttl\x18\x03 \x01(\v2\x19.google.protobuf.DurationR\agateTtl\x12<\n" +
+	"\finflight_ttl\x18\x05 \x01(\v2\x19.google.protobuf.DurationR\vinflightTtl\x125\n" +
 	"\x06orphan\x18\x04 \x01(\v2\x1d.inventory.conf.Bucket.OrphanR\x06orphan\x1aq\n" +
 	"\x06Orphan\x12\x1a\n" +
 	"\bdisabled\x18\x01 \x01(\bR\bdisabled\x125\n" +
@@ -1131,19 +1165,19 @@ const file_conf_proto_rawDesc = "" +
 	"\x06schema\x18\x06 \x01(\tR\x06schemaB<Z:github.com/hongbingma/inventory-service/internal/conf;confb\x06proto3"
 
 var (
-	file_conf_proto_rawDescOnce sync.Once
-	file_conf_proto_rawDescData []byte
+	file_internal_conf_conf_proto_rawDescOnce sync.Once
+	file_internal_conf_conf_proto_rawDescData []byte
 )
 
-func file_conf_proto_rawDescGZIP() []byte {
-	file_conf_proto_rawDescOnce.Do(func() {
-		file_conf_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_conf_proto_rawDesc), len(file_conf_proto_rawDesc)))
+func file_internal_conf_conf_proto_rawDescGZIP() []byte {
+	file_internal_conf_conf_proto_rawDescOnce.Do(func() {
+		file_internal_conf_conf_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_internal_conf_conf_proto_rawDesc), len(file_internal_conf_conf_proto_rawDesc)))
 	})
-	return file_conf_proto_rawDescData
+	return file_internal_conf_conf_proto_rawDescData
 }
 
-var file_conf_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
-var file_conf_proto_goTypes = []any{
+var file_internal_conf_conf_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
+var file_internal_conf_conf_proto_goTypes = []any{
 	(*Bootstrap)(nil),           // 0: inventory.conf.Bootstrap
 	(*Observability)(nil),       // 1: inventory.conf.Observability
 	(*Server)(nil),              // 2: inventory.conf.Server
@@ -1160,7 +1194,7 @@ var file_conf_proto_goTypes = []any{
 	(*Bucket_Orphan)(nil),       // 13: inventory.conf.Bucket.Orphan
 	(*durationpb.Duration)(nil), // 14: google.protobuf.Duration
 }
-var file_conf_proto_depIdxs = []int32{
+var file_internal_conf_conf_proto_depIdxs = []int32{
 	2,  // 0: inventory.conf.Bootstrap.server:type_name -> inventory.conf.Server
 	3,  // 1: inventory.conf.Bootstrap.data:type_name -> inventory.conf.Data
 	4,  // 2: inventory.conf.Bootstrap.app:type_name -> inventory.conf.App
@@ -1181,41 +1215,44 @@ var file_conf_proto_depIdxs = []int32{
 	7,  // 17: inventory.conf.App.partition:type_name -> inventory.conf.Partition
 	6,  // 18: inventory.conf.App.bucket:type_name -> inventory.conf.Bucket
 	5,  // 19: inventory.conf.App.topup:type_name -> inventory.conf.Topup
-	14, // 20: inventory.conf.Bucket.key_ttl:type_name -> google.protobuf.Duration
-	14, // 21: inventory.conf.Bucket.marker_ttl:type_name -> google.protobuf.Duration
-	14, // 22: inventory.conf.Bucket.gate_ttl:type_name -> google.protobuf.Duration
-	13, // 23: inventory.conf.Bucket.orphan:type_name -> inventory.conf.Bucket.Orphan
-	14, // 24: inventory.conf.Partition.interval:type_name -> google.protobuf.Duration
-	14, // 25: inventory.conf.Server.HTTP.timeout:type_name -> google.protobuf.Duration
-	14, // 26: inventory.conf.Server.GRPC.timeout:type_name -> google.protobuf.Duration
-	14, // 27: inventory.conf.Bucket.Orphan.interval:type_name -> google.protobuf.Duration
-	28, // [28:28] is the sub-list for method output_type
-	28, // [28:28] is the sub-list for method input_type
-	28, // [28:28] is the sub-list for extension type_name
-	28, // [28:28] is the sub-list for extension extendee
-	0,  // [0:28] is the sub-list for field type_name
+	14, // 20: inventory.conf.App.drain_timeout:type_name -> google.protobuf.Duration
+	14, // 21: inventory.conf.App.drain_poll_interval:type_name -> google.protobuf.Duration
+	14, // 22: inventory.conf.Bucket.key_ttl:type_name -> google.protobuf.Duration
+	14, // 23: inventory.conf.Bucket.marker_ttl:type_name -> google.protobuf.Duration
+	14, // 24: inventory.conf.Bucket.gate_ttl:type_name -> google.protobuf.Duration
+	14, // 25: inventory.conf.Bucket.inflight_ttl:type_name -> google.protobuf.Duration
+	13, // 26: inventory.conf.Bucket.orphan:type_name -> inventory.conf.Bucket.Orphan
+	14, // 27: inventory.conf.Partition.interval:type_name -> google.protobuf.Duration
+	14, // 28: inventory.conf.Server.HTTP.timeout:type_name -> google.protobuf.Duration
+	14, // 29: inventory.conf.Server.GRPC.timeout:type_name -> google.protobuf.Duration
+	14, // 30: inventory.conf.Bucket.Orphan.interval:type_name -> google.protobuf.Duration
+	31, // [31:31] is the sub-list for method output_type
+	31, // [31:31] is the sub-list for method input_type
+	31, // [31:31] is the sub-list for extension type_name
+	31, // [31:31] is the sub-list for extension extendee
+	0,  // [0:31] is the sub-list for field type_name
 }
 
-func init() { file_conf_proto_init() }
-func file_conf_proto_init() {
-	if File_conf_proto != nil {
+func init() { file_internal_conf_conf_proto_init() }
+func file_internal_conf_conf_proto_init() {
+	if File_internal_conf_conf_proto != nil {
 		return
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
-			RawDescriptor: unsafe.Slice(unsafe.StringData(file_conf_proto_rawDesc), len(file_conf_proto_rawDesc)),
+			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_conf_conf_proto_rawDesc), len(file_internal_conf_conf_proto_rawDesc)),
 			NumEnums:      0,
 			NumMessages:   14,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
-		GoTypes:           file_conf_proto_goTypes,
-		DependencyIndexes: file_conf_proto_depIdxs,
-		MessageInfos:      file_conf_proto_msgTypes,
+		GoTypes:           file_internal_conf_conf_proto_goTypes,
+		DependencyIndexes: file_internal_conf_conf_proto_depIdxs,
+		MessageInfos:      file_internal_conf_conf_proto_msgTypes,
 	}.Build()
-	File_conf_proto = out.File
-	file_conf_proto_goTypes = nil
-	file_conf_proto_depIdxs = nil
+	File_internal_conf_conf_proto = out.File
+	file_internal_conf_conf_proto_goTypes = nil
+	file_internal_conf_conf_proto_depIdxs = nil
 }

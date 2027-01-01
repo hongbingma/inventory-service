@@ -2374,163 +2374,6 @@ func (x *BatchGetInventoryReply) GetMissingIds() []int64 {
 	return nil
 }
 
-// AdjustInventoryRequest 是"把库存改成多少"，不是"在现有值上加多少"。
-//
-// 为什么只收绝对值：商家心智是"我把库存改成 100"。delta 语义在并发与在途
-// 扣减下会漂移 —— 他看到 100 是几分钟前的，他减 20，中间又卖了 3，结果变 77，
-// 他会认为库存算错了。绝对值 + 版本号（CAS）让"设成 80"这件事是确定的。
-//
-// 只允许改 sq 一个量：wq/oq/lq 是记账量，改它们等于伪造"已扣未确认"与"已预锁"，
-// 会直接破坏 sq+wq+oq=T 的守恒。需要修正记账量请走对账（Reconcile）与回收。
-type AdjustInventoryRequest struct {
-	state       protoimpl.MessageState `protogen:"open.v1"`
-	InventoryId int64                  `protobuf:"varint,1,opt,name=inventory_id,json=inventoryId,proto3" json:"inventory_id,omitempty"`
-	// 操作人（工号/邮箱），审计必填
-	Operator string `protobuf:"bytes,2,opt,name=operator,proto3" json:"operator,omitempty"`
-	// 调整原因，审计必填；对账发现差异时靠它追责
-	Reason string `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`
-	// 调整后的可售量（绝对值，必须 >= 0）
-	TargetSq int64 `protobuf:"varint,8,opt,name=target_sq,json=targetSq,proto3" json:"target_sq,omitempty"`
-	// 期望的库存版本号。0 = 不带 CAS（仅限人工应急），非 0 时与当前版本不一致返回 409。
-	ExpectedVersion int64 `protobuf:"varint,9,opt,name=expected_version,json=expectedVersion,proto3" json:"expected_version,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
-}
-
-func (x *AdjustInventoryRequest) Reset() {
-	*x = AdjustInventoryRequest{}
-	mi := &file_inventory_v1_inventory_proto_msgTypes[36]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *AdjustInventoryRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*AdjustInventoryRequest) ProtoMessage() {}
-
-func (x *AdjustInventoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_inventory_v1_inventory_proto_msgTypes[36]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use AdjustInventoryRequest.ProtoReflect.Descriptor instead.
-func (*AdjustInventoryRequest) Descriptor() ([]byte, []int) {
-	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{36}
-}
-
-func (x *AdjustInventoryRequest) GetInventoryId() int64 {
-	if x != nil {
-		return x.InventoryId
-	}
-	return 0
-}
-
-func (x *AdjustInventoryRequest) GetOperator() string {
-	if x != nil {
-		return x.Operator
-	}
-	return ""
-}
-
-func (x *AdjustInventoryRequest) GetReason() string {
-	if x != nil {
-		return x.Reason
-	}
-	return ""
-}
-
-func (x *AdjustInventoryRequest) GetTargetSq() int64 {
-	if x != nil {
-		return x.TargetSq
-	}
-	return 0
-}
-
-func (x *AdjustInventoryRequest) GetExpectedVersion() int64 {
-	if x != nil {
-		return x.ExpectedVersion
-	}
-	return 0
-}
-
-type AdjustInventoryReply struct {
-	state       protoimpl.MessageState `protogen:"open.v1"`
-	InventoryId int64                  `protobuf:"varint,1,opt,name=inventory_id,json=inventoryId,proto3" json:"inventory_id,omitempty"`
-	Sq          int64                  `protobuf:"varint,2,opt,name=sq,proto3" json:"sq,omitempty"`
-	// 实际发生的增量（服务端算的 after-before，不是调用方传的）
-	SqDelta       int64 `protobuf:"varint,6,opt,name=sq_delta,json=sqDelta,proto3" json:"sq_delta,omitempty"`
-	Version       int64 `protobuf:"varint,10,opt,name=version,proto3" json:"version,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *AdjustInventoryReply) Reset() {
-	*x = AdjustInventoryReply{}
-	mi := &file_inventory_v1_inventory_proto_msgTypes[37]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *AdjustInventoryReply) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*AdjustInventoryReply) ProtoMessage() {}
-
-func (x *AdjustInventoryReply) ProtoReflect() protoreflect.Message {
-	mi := &file_inventory_v1_inventory_proto_msgTypes[37]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use AdjustInventoryReply.ProtoReflect.Descriptor instead.
-func (*AdjustInventoryReply) Descriptor() ([]byte, []int) {
-	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{37}
-}
-
-func (x *AdjustInventoryReply) GetInventoryId() int64 {
-	if x != nil {
-		return x.InventoryId
-	}
-	return 0
-}
-
-func (x *AdjustInventoryReply) GetSq() int64 {
-	if x != nil {
-		return x.Sq
-	}
-	return 0
-}
-
-func (x *AdjustInventoryReply) GetSqDelta() int64 {
-	if x != nil {
-		return x.SqDelta
-	}
-	return 0
-}
-
-func (x *AdjustInventoryReply) GetVersion() int64 {
-	if x != nil {
-		return x.Version
-	}
-	return 0
-}
-
 // SetInventoryQuantityRequest 是"商家编辑库存"：只收目标可售量 + 版本号。
 type SetInventoryQuantityRequest struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
@@ -2547,7 +2390,7 @@ type SetInventoryQuantityRequest struct {
 
 func (x *SetInventoryQuantityRequest) Reset() {
 	*x = SetInventoryQuantityRequest{}
-	mi := &file_inventory_v1_inventory_proto_msgTypes[38]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2559,7 +2402,7 @@ func (x *SetInventoryQuantityRequest) String() string {
 func (*SetInventoryQuantityRequest) ProtoMessage() {}
 
 func (x *SetInventoryQuantityRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_inventory_v1_inventory_proto_msgTypes[38]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2572,7 +2415,7 @@ func (x *SetInventoryQuantityRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetInventoryQuantityRequest.ProtoReflect.Descriptor instead.
 func (*SetInventoryQuantityRequest) Descriptor() ([]byte, []int) {
-	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{38}
+	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *SetInventoryQuantityRequest) GetInventoryId() int64 {
@@ -2627,7 +2470,7 @@ type SetInventoryQuantityReply struct {
 
 func (x *SetInventoryQuantityReply) Reset() {
 	*x = SetInventoryQuantityReply{}
-	mi := &file_inventory_v1_inventory_proto_msgTypes[39]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2639,7 +2482,7 @@ func (x *SetInventoryQuantityReply) String() string {
 func (*SetInventoryQuantityReply) ProtoMessage() {}
 
 func (x *SetInventoryQuantityReply) ProtoReflect() protoreflect.Message {
-	mi := &file_inventory_v1_inventory_proto_msgTypes[39]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2652,7 +2495,7 @@ func (x *SetInventoryQuantityReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetInventoryQuantityReply.ProtoReflect.Descriptor instead.
 func (*SetInventoryQuantityReply) Descriptor() ([]byte, []int) {
-	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{39}
+	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *SetInventoryQuantityReply) GetInventoryId() int64 {
@@ -2713,7 +2556,7 @@ type MergeInventoryRequest struct {
 
 func (x *MergeInventoryRequest) Reset() {
 	*x = MergeInventoryRequest{}
-	mi := &file_inventory_v1_inventory_proto_msgTypes[40]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2725,7 +2568,7 @@ func (x *MergeInventoryRequest) String() string {
 func (*MergeInventoryRequest) ProtoMessage() {}
 
 func (x *MergeInventoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_inventory_v1_inventory_proto_msgTypes[40]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2738,7 +2581,7 @@ func (x *MergeInventoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MergeInventoryRequest.ProtoReflect.Descriptor instead.
 func (*MergeInventoryRequest) Descriptor() ([]byte, []int) {
-	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{40}
+	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *MergeInventoryRequest) GetInventoryId() int64 {
@@ -2759,7 +2602,7 @@ type MergeOutcome struct {
 
 func (x *MergeOutcome) Reset() {
 	*x = MergeOutcome{}
-	mi := &file_inventory_v1_inventory_proto_msgTypes[41]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2771,7 +2614,7 @@ func (x *MergeOutcome) String() string {
 func (*MergeOutcome) ProtoMessage() {}
 
 func (x *MergeOutcome) ProtoReflect() protoreflect.Message {
-	mi := &file_inventory_v1_inventory_proto_msgTypes[41]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2784,7 +2627,7 @@ func (x *MergeOutcome) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MergeOutcome.ProtoReflect.Descriptor instead.
 func (*MergeOutcome) Descriptor() ([]byte, []int) {
-	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{41}
+	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *MergeOutcome) GetLockOrderId() int64 {
@@ -2820,7 +2663,7 @@ type MergeInventoryReply struct {
 
 func (x *MergeInventoryReply) Reset() {
 	*x = MergeInventoryReply{}
-	mi := &file_inventory_v1_inventory_proto_msgTypes[42]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2832,7 +2675,7 @@ func (x *MergeInventoryReply) String() string {
 func (*MergeInventoryReply) ProtoMessage() {}
 
 func (x *MergeInventoryReply) ProtoReflect() protoreflect.Message {
-	mi := &file_inventory_v1_inventory_proto_msgTypes[42]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2845,7 +2688,7 @@ func (x *MergeInventoryReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MergeInventoryReply.ProtoReflect.Descriptor instead.
 func (*MergeInventoryReply) Descriptor() ([]byte, []int) {
-	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{42}
+	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *MergeInventoryReply) GetInventoryId() int64 {
@@ -2887,7 +2730,7 @@ type RecycleInventoryRequest struct {
 
 func (x *RecycleInventoryRequest) Reset() {
 	*x = RecycleInventoryRequest{}
-	mi := &file_inventory_v1_inventory_proto_msgTypes[43]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2899,7 +2742,7 @@ func (x *RecycleInventoryRequest) String() string {
 func (*RecycleInventoryRequest) ProtoMessage() {}
 
 func (x *RecycleInventoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_inventory_v1_inventory_proto_msgTypes[43]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2912,7 +2755,7 @@ func (x *RecycleInventoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecycleInventoryRequest.ProtoReflect.Descriptor instead.
 func (*RecycleInventoryRequest) Descriptor() ([]byte, []int) {
-	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{43}
+	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *RecycleInventoryRequest) GetInventoryId() int64 {
@@ -2941,7 +2784,7 @@ type RecycleOutcome struct {
 
 func (x *RecycleOutcome) Reset() {
 	*x = RecycleOutcome{}
-	mi := &file_inventory_v1_inventory_proto_msgTypes[44]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2953,7 +2796,7 @@ func (x *RecycleOutcome) String() string {
 func (*RecycleOutcome) ProtoMessage() {}
 
 func (x *RecycleOutcome) ProtoReflect() protoreflect.Message {
-	mi := &file_inventory_v1_inventory_proto_msgTypes[44]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2966,7 +2809,7 @@ func (x *RecycleOutcome) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecycleOutcome.ProtoReflect.Descriptor instead.
 func (*RecycleOutcome) Descriptor() ([]byte, []int) {
-	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{44}
+	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *RecycleOutcome) GetLockOrderId() int64 {
@@ -3009,7 +2852,7 @@ type RecycleInventoryReply struct {
 
 func (x *RecycleInventoryReply) Reset() {
 	*x = RecycleInventoryReply{}
-	mi := &file_inventory_v1_inventory_proto_msgTypes[45]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3021,7 +2864,7 @@ func (x *RecycleInventoryReply) String() string {
 func (*RecycleInventoryReply) ProtoMessage() {}
 
 func (x *RecycleInventoryReply) ProtoReflect() protoreflect.Message {
-	mi := &file_inventory_v1_inventory_proto_msgTypes[45]
+	mi := &file_inventory_v1_inventory_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3034,7 +2877,7 @@ func (x *RecycleInventoryReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecycleInventoryReply.ProtoReflect.Descriptor instead.
 func (*RecycleInventoryReply) Descriptor() ([]byte, []int) {
-	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{45}
+	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *RecycleInventoryReply) GetInventoryId() int64 {
@@ -3227,22 +3070,7 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\x16BatchGetInventoryReply\x128\n" +
 	"\vinventories\x18\x01 \x03(\v2\x16.inventory.v1.GetReplyR\vinventories\x12\x1f\n" +
 	"\vmissing_ids\x18\x02 \x03(\x03R\n" +
-	"missingIds\"\xb6\x02\n" +
-	"\x16AdjustInventoryRequest\x12*\n" +
-	"\finventory_id\x18\x01 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\vinventoryId\x12%\n" +
-	"\boperator\x18\x02 \x01(\tB\t\xbaH\x06r\x04\x10\x01\x18@R\boperator\x12\"\n" +
-	"\x06reason\x18\x03 \x01(\tB\n" +
-	"\xbaH\ar\x05\x10\x01\x18\xc8\x01R\x06reason\x12*\n" +
-	"\ttarget_sq\x18\b \x01(\x03B\r\xbaH\n" +
-	"\"\b\x18\x80\x94\xeb\xdc\x03(\x00R\btargetSq\x129\n" +
-	"\x10expected_version\x18\t \x01(\x03B\x0e\xbaH\v\"\t\x18\x80\x80\x80\x80\x80 (\x00R\x0fexpectedVersionJ\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\x06\x10\aJ\x04\b\a\x10\bR\bsq_deltaR\bwq_deltaR\boq_deltaR\blq_delta\"\xcc\x01\n" +
-	"\x14AdjustInventoryReply\x12!\n" +
-	"\finventory_id\x18\x01 \x01(\x03R\vinventoryId\x12\x0e\n" +
-	"\x02sq\x18\x02 \x01(\x03R\x02sq\x12\x19\n" +
-	"\bsq_delta\x18\x06 \x01(\x03R\asqDelta\x12\x18\n" +
-	"\aversion\x18\n" +
-	" \x01(\x03R\aversionJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\a\x10\bJ\x04\b\b\x10\tJ\x04\b\t\x10\n" +
-	"R\x02wqR\x02oqR\x02lqR\bwq_deltaR\boq_deltaR\blq_delta\"\xfb\x01\n" +
+	"missingIds\"\xfb\x01\n" +
 	"\x1bSetInventoryQuantityRequest\x12*\n" +
 	"\finventory_id\x18\x01 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\vinventoryId\x12*\n" +
 	"\ttarget_sq\x18\x02 \x01(\x03B\r\xbaH\n" +
@@ -3296,7 +3124,7 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\x0fSetQuantityMode\x12!\n" +
 	"\x1dSET_QUANTITY_MODE_UNSPECIFIED\x10\x00\x12\x1c\n" +
 	"\x18SET_QUANTITY_MODE_DIRECT\x10\x01\x12%\n" +
-	"!SET_QUANTITY_MODE_SETTLE_THEN_SET\x10\x022\xe0l\n" +
+	"!SET_QUANTITY_MODE_SETTLE_THEN_SET\x10\x022\xedf\n" +
 	"\tInventory\x12\xd5\x05\n" +
 	"\x06Deduct\x12\x1b.inventory.v1.DeductRequest\x1a\x19.inventory.v1.DeductReply\"\x92\x05\x92A\xeb\x04\n" +
 	"\x06扣减JO\n" +
@@ -3654,32 +3482,7 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\x15\x1a\x13.inventory.v1.ErrorJd\n" +
 	"\x03503\x12]\n" +
 	"B结果未知：写库超时，必须用同一幂等键重放核对\x12\x17\n" +
-	"\x15\x1a\x13.inventory.v1.Error\x82\xd3\xe4\x93\x02 :\x01*\"\x1b/api/v1/inventory/batch-get\x12\xf0\x05\n" +
-	"\x0fAdjustInventory\x12$.inventory.v1.AdjustInventoryRequest\x1a\".inventory.v1.AdjustInventoryReply\"\x92\x05\x92A\xeb\x04\n" +
-	"\x06库存JO\n" +
-	"\x03400\x12H\n" +
-	"-参数校验失败 / 幂等键缺失或非法\x12\x17\n" +
-	"\x15\x1a\x13.inventory.v1.ErrorJ:\n" +
-	"\x03404\x123\n" +
-	"\x18库存或锁单不存在\x12\x17\n" +
-	"\x15\x1a\x13.inventory.v1.ErrorJ\x7f\n" +
-	"\x03409\x12x\n" +
-	"]状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）\x12\x17\n" +
-	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
-	"\x03412\x12'\n" +
-	"\f可售不足\x12\x17\n" +
-	"\x15\x1a\x13.inventory.v1.ErrorJ+\n" +
-	"\x03429\x12$\n" +
-	"\t被限流\x12\x17\n" +
-	"\x15\x1a\x13.inventory.v1.ErrorJ.\n" +
-	"\x03500\x12'\n" +
-	"\f内部错误\x12\x17\n" +
-	"\x15\x1a\x13.inventory.v1.ErrorJd\n" +
-	"\x03503\x12]\n" +
-	"B结果未知：写库超时，必须用同一幂等键重放核对\x12\x17\n" +
-	"\x15\x1a\x13.inventory.v1.Errorr`\n" +
-	"^\n" +
-	"\fx-request-no\x12J幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。\x18\x01(\x01\x82\xd3\xe4\x93\x02\x1d:\x01*\"\x18/api/v1/inventory/adjust\x12\xb4\x05\n" +
+	"\x15\x1a\x13.inventory.v1.Error\x82\xd3\xe4\x93\x02 :\x01*\"\x1b/api/v1/inventory/batch-get\x12\xb4\x05\n" +
 	"\x14SetInventoryQuantity\x12).inventory.v1.SetInventoryQuantityRequest\x1a'.inventory.v1.SetInventoryQuantityReply\"\xc7\x04\x92A\x8f\x04\n" +
 	"\x06库存JO\n" +
 	"\x03400\x12H\n" +
@@ -3808,7 +3611,7 @@ func file_inventory_v1_inventory_proto_rawDescGZIP() []byte {
 }
 
 var file_inventory_v1_inventory_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_inventory_v1_inventory_proto_msgTypes = make([]protoimpl.MessageInfo, 46)
+var file_inventory_v1_inventory_proto_msgTypes = make([]protoimpl.MessageInfo, 44)
 var file_inventory_v1_inventory_proto_goTypes = []any{
 	(DeductionPath)(0),                  // 0: inventory.v1.DeductionPath
 	(LockOrderStatus)(0),                // 1: inventory.v1.LockOrderStatus
@@ -3849,16 +3652,14 @@ var file_inventory_v1_inventory_proto_goTypes = []any{
 	(*BatchAddInventoryReply)(nil),      // 36: inventory.v1.BatchAddInventoryReply
 	(*BatchGetInventoryRequest)(nil),    // 37: inventory.v1.BatchGetInventoryRequest
 	(*BatchGetInventoryReply)(nil),      // 38: inventory.v1.BatchGetInventoryReply
-	(*AdjustInventoryRequest)(nil),      // 39: inventory.v1.AdjustInventoryRequest
-	(*AdjustInventoryReply)(nil),        // 40: inventory.v1.AdjustInventoryReply
-	(*SetInventoryQuantityRequest)(nil), // 41: inventory.v1.SetInventoryQuantityRequest
-	(*SetInventoryQuantityReply)(nil),   // 42: inventory.v1.SetInventoryQuantityReply
-	(*MergeInventoryRequest)(nil),       // 43: inventory.v1.MergeInventoryRequest
-	(*MergeOutcome)(nil),                // 44: inventory.v1.MergeOutcome
-	(*MergeInventoryReply)(nil),         // 45: inventory.v1.MergeInventoryReply
-	(*RecycleInventoryRequest)(nil),     // 46: inventory.v1.RecycleInventoryRequest
-	(*RecycleOutcome)(nil),              // 47: inventory.v1.RecycleOutcome
-	(*RecycleInventoryReply)(nil),       // 48: inventory.v1.RecycleInventoryReply
+	(*SetInventoryQuantityRequest)(nil), // 39: inventory.v1.SetInventoryQuantityRequest
+	(*SetInventoryQuantityReply)(nil),   // 40: inventory.v1.SetInventoryQuantityReply
+	(*MergeInventoryRequest)(nil),       // 41: inventory.v1.MergeInventoryRequest
+	(*MergeOutcome)(nil),                // 42: inventory.v1.MergeOutcome
+	(*MergeInventoryReply)(nil),         // 43: inventory.v1.MergeInventoryReply
+	(*RecycleInventoryRequest)(nil),     // 44: inventory.v1.RecycleInventoryRequest
+	(*RecycleOutcome)(nil),              // 45: inventory.v1.RecycleOutcome
+	(*RecycleInventoryReply)(nil),       // 46: inventory.v1.RecycleInventoryReply
 }
 var file_inventory_v1_inventory_proto_depIdxs = []int32{
 	1,  // 0: inventory.v1.CloseLockOrderReply.status:type_name -> inventory.v1.LockOrderStatus
@@ -3870,8 +3671,8 @@ var file_inventory_v1_inventory_proto_depIdxs = []int32{
 	35, // 6: inventory.v1.BatchAddInventoryReply.outcomes:type_name -> inventory.v1.BatchAddOutcome
 	20, // 7: inventory.v1.BatchGetInventoryReply.inventories:type_name -> inventory.v1.GetReply
 	2,  // 8: inventory.v1.SetInventoryQuantityReply.mode:type_name -> inventory.v1.SetQuantityMode
-	44, // 9: inventory.v1.MergeInventoryReply.outcomes:type_name -> inventory.v1.MergeOutcome
-	47, // 10: inventory.v1.RecycleInventoryReply.outcomes:type_name -> inventory.v1.RecycleOutcome
+	42, // 9: inventory.v1.MergeInventoryReply.outcomes:type_name -> inventory.v1.MergeOutcome
+	45, // 10: inventory.v1.RecycleInventoryReply.outcomes:type_name -> inventory.v1.RecycleOutcome
 	3,  // 11: inventory.v1.Inventory.Deduct:input_type -> inventory.v1.DeductRequest
 	5,  // 12: inventory.v1.Inventory.Confirm:input_type -> inventory.v1.ConfirmRequest
 	7,  // 13: inventory.v1.Inventory.Rollback:input_type -> inventory.v1.RollbackRequest
@@ -3887,33 +3688,31 @@ var file_inventory_v1_inventory_proto_depIdxs = []int32{
 	32, // 23: inventory.v1.Inventory.AddInventory:input_type -> inventory.v1.AddInventoryRequest
 	34, // 24: inventory.v1.Inventory.BatchAddInventory:input_type -> inventory.v1.BatchAddInventoryRequest
 	37, // 25: inventory.v1.Inventory.BatchGetInventory:input_type -> inventory.v1.BatchGetInventoryRequest
-	39, // 26: inventory.v1.Inventory.AdjustInventory:input_type -> inventory.v1.AdjustInventoryRequest
-	41, // 27: inventory.v1.Inventory.SetInventoryQuantity:input_type -> inventory.v1.SetInventoryQuantityRequest
-	43, // 28: inventory.v1.Inventory.MergeInventory:input_type -> inventory.v1.MergeInventoryRequest
-	46, // 29: inventory.v1.Inventory.RecycleInventory:input_type -> inventory.v1.RecycleInventoryRequest
-	29, // 30: inventory.v1.Inventory.ListAutoLockPlans:input_type -> inventory.v1.ListAutoLockPlansRequest
-	4,  // 31: inventory.v1.Inventory.Deduct:output_type -> inventory.v1.DeductReply
-	6,  // 32: inventory.v1.Inventory.Confirm:output_type -> inventory.v1.ConfirmReply
-	8,  // 33: inventory.v1.Inventory.Rollback:output_type -> inventory.v1.RollbackReply
-	10, // 34: inventory.v1.Inventory.Lock:output_type -> inventory.v1.LockReply
-	20, // 35: inventory.v1.Inventory.Get:output_type -> inventory.v1.GetReply
-	13, // 36: inventory.v1.Inventory.CloseLockOrder:output_type -> inventory.v1.CloseLockOrderReply
-	15, // 37: inventory.v1.Inventory.ReclaimLockOrder:output_type -> inventory.v1.ReclaimLockOrderReply
-	17, // 38: inventory.v1.Inventory.HandoffLockOrder:output_type -> inventory.v1.HandoffLockOrderReply
-	19, // 39: inventory.v1.Inventory.RebuildBuckets:output_type -> inventory.v1.RebuildBucketsReply
-	23, // 40: inventory.v1.Inventory.ReconcileLockOrder:output_type -> inventory.v1.ReconcileLockOrderReply
-	25, // 41: inventory.v1.Inventory.ReconcileInventory:output_type -> inventory.v1.ReconcileInventoryReply
-	28, // 42: inventory.v1.Inventory.CreateAutoLockPlan:output_type -> inventory.v1.CreateAutoLockPlanReply
-	33, // 43: inventory.v1.Inventory.AddInventory:output_type -> inventory.v1.AddInventoryReply
-	36, // 44: inventory.v1.Inventory.BatchAddInventory:output_type -> inventory.v1.BatchAddInventoryReply
-	38, // 45: inventory.v1.Inventory.BatchGetInventory:output_type -> inventory.v1.BatchGetInventoryReply
-	40, // 46: inventory.v1.Inventory.AdjustInventory:output_type -> inventory.v1.AdjustInventoryReply
-	42, // 47: inventory.v1.Inventory.SetInventoryQuantity:output_type -> inventory.v1.SetInventoryQuantityReply
-	45, // 48: inventory.v1.Inventory.MergeInventory:output_type -> inventory.v1.MergeInventoryReply
-	48, // 49: inventory.v1.Inventory.RecycleInventory:output_type -> inventory.v1.RecycleInventoryReply
-	30, // 50: inventory.v1.Inventory.ListAutoLockPlans:output_type -> inventory.v1.ListAutoLockPlansReply
-	31, // [31:51] is the sub-list for method output_type
-	11, // [11:31] is the sub-list for method input_type
+	39, // 26: inventory.v1.Inventory.SetInventoryQuantity:input_type -> inventory.v1.SetInventoryQuantityRequest
+	41, // 27: inventory.v1.Inventory.MergeInventory:input_type -> inventory.v1.MergeInventoryRequest
+	44, // 28: inventory.v1.Inventory.RecycleInventory:input_type -> inventory.v1.RecycleInventoryRequest
+	29, // 29: inventory.v1.Inventory.ListAutoLockPlans:input_type -> inventory.v1.ListAutoLockPlansRequest
+	4,  // 30: inventory.v1.Inventory.Deduct:output_type -> inventory.v1.DeductReply
+	6,  // 31: inventory.v1.Inventory.Confirm:output_type -> inventory.v1.ConfirmReply
+	8,  // 32: inventory.v1.Inventory.Rollback:output_type -> inventory.v1.RollbackReply
+	10, // 33: inventory.v1.Inventory.Lock:output_type -> inventory.v1.LockReply
+	20, // 34: inventory.v1.Inventory.Get:output_type -> inventory.v1.GetReply
+	13, // 35: inventory.v1.Inventory.CloseLockOrder:output_type -> inventory.v1.CloseLockOrderReply
+	15, // 36: inventory.v1.Inventory.ReclaimLockOrder:output_type -> inventory.v1.ReclaimLockOrderReply
+	17, // 37: inventory.v1.Inventory.HandoffLockOrder:output_type -> inventory.v1.HandoffLockOrderReply
+	19, // 38: inventory.v1.Inventory.RebuildBuckets:output_type -> inventory.v1.RebuildBucketsReply
+	23, // 39: inventory.v1.Inventory.ReconcileLockOrder:output_type -> inventory.v1.ReconcileLockOrderReply
+	25, // 40: inventory.v1.Inventory.ReconcileInventory:output_type -> inventory.v1.ReconcileInventoryReply
+	28, // 41: inventory.v1.Inventory.CreateAutoLockPlan:output_type -> inventory.v1.CreateAutoLockPlanReply
+	33, // 42: inventory.v1.Inventory.AddInventory:output_type -> inventory.v1.AddInventoryReply
+	36, // 43: inventory.v1.Inventory.BatchAddInventory:output_type -> inventory.v1.BatchAddInventoryReply
+	38, // 44: inventory.v1.Inventory.BatchGetInventory:output_type -> inventory.v1.BatchGetInventoryReply
+	40, // 45: inventory.v1.Inventory.SetInventoryQuantity:output_type -> inventory.v1.SetInventoryQuantityReply
+	43, // 46: inventory.v1.Inventory.MergeInventory:output_type -> inventory.v1.MergeInventoryReply
+	46, // 47: inventory.v1.Inventory.RecycleInventory:output_type -> inventory.v1.RecycleInventoryReply
+	30, // 48: inventory.v1.Inventory.ListAutoLockPlans:output_type -> inventory.v1.ListAutoLockPlansReply
+	30, // [30:49] is the sub-list for method output_type
+	11, // [11:30] is the sub-list for method input_type
 	11, // [11:11] is the sub-list for extension type_name
 	11, // [11:11] is the sub-list for extension extendee
 	0,  // [0:11] is the sub-list for field type_name
@@ -3930,7 +3729,7 @@ func file_inventory_v1_inventory_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_inventory_v1_inventory_proto_rawDesc), len(file_inventory_v1_inventory_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   46,
+			NumMessages:   44,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

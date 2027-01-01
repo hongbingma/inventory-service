@@ -1,4 +1,4 @@
-# ADR-0011 Redis 键族的生命周期：三个 TTL + 终态巡检
+# ADR-0011 Redis 键族的生命周期：四个 TTL + 终态巡检
 
 - 状态：已采纳
 - 日期：2027-01-01
@@ -13,6 +13,7 @@
 | `inv:{ldN}:db` DB 可卖快照 | 24h |
 | `inv:{ldN}:gate` 闸门 | 24h（与 marker 共用一个常量） |
 | `inv:{ldN}:r:<reqNo>` 幂等标记 | 24h |
+| `inv:{ldN}:if` 在途计数（v0.0.11 新增） | — |
 
 三个问题，按严重程度：
 
@@ -31,7 +32,7 @@
 
 ## 决定
 
-### 1. 三个 TTL 分开配，因为它们回答三个不同问题
+### 1. 四个 TTL 分开配，因为它们回答四个不同问题
 
 `conf.App.Bucket`：
 
@@ -40,6 +41,11 @@
 | `key_ttl` | 604800s（7 天） | 桶键 + db 快照的兜底寿命，**每次扣减滑动续期** | 太短：活跃锁单被误删（会触发重建，代价是抖动）；太长：孤儿清理变慢 |
 | `marker_ttl` | 300s | 幂等标记寿命，**必须 ≥ 调用方最长重试窗口** | 太短：同键重放二次扣桶额度（不超卖，但少卖） |
 | `gate_ttl` | 60s | 闸门 deadman | 太长：误留闸门 = 该锁单长期 `BUCKET_CLOSED` |
+| `inflight_ttl` | 30s | 在途计数 `:if` 的自愈窗口（见 [ADR-0015](0015-inflight-drain-instead-of-quiet-period.md)） | 太短：正常在途被当成漂移（少卖）；太长：崩在"扣减与落账之间"的计数把收口堵更久 |
+
+`:if` 是唯一一个"配错必须偏向短"的键：漏减的计数会让收口方永远等不到排空，
+所以宁可让它过期（代价是少卖几笔）。它用 `PEXPIRE`（毫秒）而不是 `EXPIRE`：
+这个量级是几十毫秒到几十秒，按秒取整会把 `0.2s` 变成"立刻过期"。
 
 `bucket.Options.Warnings()` 在启动时对"能配但会变坏"的组合打 WARN，**不拒绝启动**：
 这三项是运维可调参数，把自己变成启动门槛的收益小于代价。但 `marker_ttl < 300s` 是**语义级错误**，
@@ -59,7 +65,8 @@
 
 新增 `internal/maintenance/orphan.go`：
 
-- 以 `lock_order` 的真实状态为准：`status=2`（reclaimed）或**查不到该行**的键族 → 删；`0`（closed，等静默期）与 `1`（active）→ 留。
+- 以 `lock_order` 的真实状态为准：`status=2`（reclaimed）或**查不到该行**的键族 → 删；`0`（closed，等排空/回收）与 `1`（active）→ 留。
+  键族按 `inv:{ldN}:*` 通配删（`DropFamily`），所以新增的 `:if`、`:db`、`:gate` 自动被覆盖，不需要单独维护清单。
 - 单实例：事务级 `pg_try_advisory_xact_lock(hashtext('inventory_redis_orphan'))` 选主，拿不到就跳过本轮。
   与分区 janitor 用不同键空间，两者互不阻塞。
 - 有界：每轮最多 `batch` 个键族，扫不完下一轮继续 —— 巡检不该为了"扫干净"长时间占住 SCAN 游标。

@@ -75,6 +75,12 @@ type Usecase struct {
 	topupMetrics  TopUpMetrics
 	// topupInflight 保证同一个锁单同时只有一个补量在跑（进程内，跨实例靠 lock_quantity 的 CAS）。
 	topupInflight *inflightSet
+
+	// -- 收口前的排空（见 drain.go 与 docs/adr/0015）--
+	// 关闸之后等"已扣未落"的在途计数归零，最多等 drainTimeout；它是"等事实"，不是"等时间"。
+	drainTimeout time.Duration
+	drainPoll    time.Duration
+	drainMetrics DrainMetrics
 }
 
 // NewUsecase 是唯一的构造入口。依赖全部是接口，由 internal/app 显式装配。
@@ -88,6 +94,7 @@ func NewUsecase(
 	c *conf.App,
 	m SettleMetrics,
 	tm TopUpMetrics,
+	dm DrainMetrics,
 ) *Usecase {
 	u := &Usecase{
 		inv: inv, ded: ded, lo: lo, plans: plans, tx: tx, buckets: buckets,
@@ -99,6 +106,9 @@ func NewUsecase(
 		soldout:       newSoldOutMark(),
 		topupMetrics:  tm,
 		topupInflight: newInflightSet(),
+		drainMetrics:  dm,
+		drainTimeout:  durationOr(c.GetDrainTimeout(), 200*time.Millisecond),
+		drainPoll:     durationOr(c.GetDrainPollInterval(), 2*time.Millisecond),
 	}
 	// topup 配错不该变成启动门槛（它只影响"补得勤不勤"），所以这里就地兜默认值 + 打日志。
 	if tc := c.GetTopup(); tc != nil {

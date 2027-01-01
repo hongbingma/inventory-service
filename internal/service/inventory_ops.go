@@ -92,28 +92,8 @@ func (s *Service) BatchGetInventory(ctx context.Context, in *v1.BatchGetInventor
 	return reply, nil
 }
 
-func (s *Service) AdjustInventory(ctx context.Context, in *v1.AdjustInventoryRequest) (*v1.AdjustInventoryReply, error) {
-	// 绝对值语义：非负 + 上限、operator/reason 必填与限长、version 上限，全在 proto 注解里。
-	res, err := s.uc.AdjustInventory(ctx, biz.AdjustCmd{
-		InventoryID:     in.InventoryId,
-		Operator:        in.Operator,
-		Reason:          in.Reason,
-		TargetSq:        in.TargetSq,
-		ExpectedVersion: in.ExpectedVersion,
-	})
-	if err != nil {
-		return nil, mapError(err)
-	}
-	return &v1.AdjustInventoryReply{
-		InventoryId: res.InventoryID,
-		Sq:          res.After.Sq,
-		SqDelta:     res.After.Sq - res.Before.Sq,
-		Version:     res.After.Version,
-	}, nil
-}
-
 // SetInventoryQuantity 是"商家编辑库存"：把可售改成给定值，并先把预锁收干净。
-// 参数校验与 Adjust 同口径（绝对值 + 版本），差别在 biz 的收口动作。
+// 绝对值 + 版本 CAS 的形状校验在 proto 注解里（ADR-0010）；差别全在 biz 的收口动作。
 func (s *Service) SetInventoryQuantity(ctx context.Context, in *v1.SetInventoryQuantityRequest) (*v1.SetInventoryQuantityReply, error) {
 	// 这是一次重操作（要收口锁单、结清在途明细），全局 request_timeout（默认 1s）
 	// 对它太紧：压测 30 并发时实测会 504 TIMEOUT。给它自己的预算，并且脱离上游取消 ——

@@ -33,10 +33,10 @@ enum ErrorReason {
   // 属于暂时不可用（服务端正在重建桶）；metadata.retry_after 给出建议退避秒数。
   ERROR_REASON_BUCKET_CLOSED = 1002 [(errors.code) = 503];
 
-  // 幂等键重复但请求体不一致 | 换新的 x-request-no，或复用原请求参数 | Deduct, Confirm, Rollback, Lock, AddInventory, BatchAddInventory, AdjustInventory
+  // 幂等键重复但请求体不一致 | 换新的 x-request-no，或复用原请求参数 | Deduct, Confirm, Rollback, Lock, AddInventory, BatchAddInventory, SetInventoryQuantity
   ERROR_REASON_DUPLICATE_CONFLICT = 1003 [(errors.code) = 400];
 
-  // 结局未知（事务提交结果无法判定） | 必须用同一 x-request-no 重试，不要换键 | Deduct, Confirm, Rollback, Lock, AdjustInventory, BatchAddInventory
+  // 结局未知（事务提交结果无法判定） | 必须用同一 x-request-no 重试，不要换键 | Deduct, Confirm, Rollback, Lock, SetInventoryQuantity, BatchAddInventory
   ERROR_REASON_OUTCOME_UNKNOWN = 1004 [(errors.code) = 503];
 
   // 库存/锁单不存在 | 不要重试，检查 id | Get, ReconcileLockOrder, ReconcileInventory, MergeInventory, RecycleInventory
@@ -48,10 +48,10 @@ enum ErrorReason {
   // 请求参数不合法（metadata.field 给出字段名） | 修正参数后重试 | *
   ERROR_REASON_INVALID_ARGUMENT = 1007 [(errors.code) = 400];
 
-  // 静默期未过，锁单还不到可回收时刻 | 按 metadata.retry_after 秒退避后重试 | ReclaimLockOrder, HandoffLockOrder
+  // 在途还没排空（有已从桶里扣掉、还没落账的请求），此刻收口会把它们的额度误退回可售区 | 按 metadata.retry_after 秒退避后重试 —— 落账完成后同一个请求就会通过 | ReclaimLockOrder, HandoffLockOrder
   ERROR_REASON_LOCK_NOT_READY = 1008 [(errors.code) = 409];
 
-  // 库存行正忙（锁等待超时或死锁被回滚） | 用同一 x-request-no 重试 | Deduct, Lock, AdjustInventory, MergeInventory, RecycleInventory
+  // 库存行正忙（锁等待超时或死锁被回滚） | 用同一 x-request-no 重试 | Deduct, Lock, MergeInventory, RecycleInventory
   ERROR_REASON_LOCK_BUSY = 1009 [(errors.code) = 409];
 
   // 缺少幂等键 x-request-no | 补上请求头后重试 | 写接口
@@ -76,7 +76,7 @@ enum ErrorReason {
   // 这类失败发生在等待阶段，写盘结果由幂等键收敛，不是一个不知道坏在哪的内部错误。
   ERROR_REASON_TIMEOUT = 1015 [(errors.code) = 504];
 
-  // 版本号已过期（expected_version 与当前 version 不一致） | 重新读一次库存再决定改什么，不要盲目重试 | AdjustInventory
+  // 版本号已过期（expected_version 与当前 version 不一致） | 重新读一次库存再决定改什么，不要盲目重试 | SetInventoryQuantity
   // 与 LOCK_BUSY 的区别：LOCK_BUSY 是"等会儿再来"，这里是"你看到的数据过期了"。
   // 盲目重试会把别人刚做的修改覆盖掉，所以必须让调用方先重新读。
   ERROR_REASON_STALE_VERSION = 1016 [(errors.code) = 409];

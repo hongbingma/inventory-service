@@ -425,18 +425,17 @@ select lock_order_id
  where status = 0
    and closed_at is not null
    and not hold_for_handoff
-   and now() - closed_at >= ($1::bigint * interval '1 millisecond')
  order by closed_at
- limit $2
+ limit $1
 `
 
-type ListReclaimableLockOrdersParams struct {
-	Column1 int64
-	Limit   int32
-}
-
-func (q *Queries) ListReclaimableLockOrders(ctx context.Context, arg ListReclaimableLockOrdersParams) ([]int64, error) {
-	rows, err := q.db.Query(ctx, listReclaimableLockOrders, arg.Column1, arg.Limit)
+// 只筛"已关桶、不交接"的单，**不再按静默期筛**（ADR-0015）。
+// 为什么：静默期是"等一个桶路径请求的最坏耗时"的猜测值，它既拖慢回收（默认 10s），
+// 又挡不住真正的在途（攒批写可能慢过它）。排空判据改成 Redis 在途计数之后，
+// 这个查询只负责"有哪些单子想收"，"现在能不能收"由 biz 看计数决定；
+// 收不动就下一轮再来，代价只是一次空转。
+func (q *Queries) ListReclaimableLockOrders(ctx context.Context, limit int32) ([]int64, error) {
+	rows, err := q.db.Query(ctx, listReclaimableLockOrders, limit)
 	if err != nil {
 		return nil, err
 	}

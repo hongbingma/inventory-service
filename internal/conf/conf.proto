@@ -69,7 +69,9 @@ message Data {
 
 // App 是本服务自己的运行参数。都能用环境变量覆盖（env source 前缀 INVENTORY_）。
 message App {
-  // 关桶到可回收之间的静默期：≈ 一个桶路径请求的最坏预算。
+  // 在途计数疑似漂移（进程崩溃、漏减）时的强收上界：关桶后等这么久还没排空，
+  // 就认定计数是假的，照常回收并把差额记成"少卖"。
+  // 字段名沿用 quiet_period 是为了配置兼容，语义已从"静默期"变成"漂移强收阀"。
   google.protobuf.Duration quiet_period = 1;
   // 批量落账：批大小与攒批窗口。size < 2 表示逐条落账（默认）。
   int32 batch_size = 2;
@@ -106,6 +108,12 @@ message App {
   Bucket bucket = 12;
   // 桶余不足时把 DB 侧额度就地搬进**现有**锁单（不换锁单、不关桶）。见 docs/adr/0014
   Topup topup = 15;
+  // 收口前排空：关闸后等"已扣未落"的在途计数归零，最多等这么久。
+  // 等不到就放行（退回"靠栅栏 + 终态拒收"的老路径，代价是少卖几笔），并打点。
+  google.protobuf.Duration drain_timeout = 16;
+  // 排空轮询间隔。计数是 Redis 上的一个整数，读一次是一个 RTT，
+  // 2ms 的轮询在"通常一轮就归零"的场景里等价于立即返回。
+  google.protobuf.Duration drain_poll_interval = 17;
 }
 
 // Topup 是"锁单额度就地补充"的参数。
@@ -138,6 +146,9 @@ message Bucket {
   google.protobuf.Duration key_ttl = 1;
   google.protobuf.Duration marker_ttl = 2;
   google.protobuf.Duration gate_ttl = 3;
+  // 在途计数（inv:{ld<id>}:if）的自愈寿命：它不是"要等多久"（那是 drain_timeout），
+  // 而是"进程崩在扣减与落账之间时，这个假计数多久后自己消失"。
+  google.protobuf.Duration inflight_ttl = 5;
   // 孤儿键巡检：按 lock_order 的终态回收"Drop 没删干净"的键族。
   Orphan orphan = 4;
 

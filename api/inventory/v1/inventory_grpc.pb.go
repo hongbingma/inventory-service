@@ -34,7 +34,6 @@ const (
 	Inventory_AddInventory_FullMethodName         = "/inventory.v1.Inventory/AddInventory"
 	Inventory_BatchAddInventory_FullMethodName    = "/inventory.v1.Inventory/BatchAddInventory"
 	Inventory_BatchGetInventory_FullMethodName    = "/inventory.v1.Inventory/BatchGetInventory"
-	Inventory_AdjustInventory_FullMethodName      = "/inventory.v1.Inventory/AdjustInventory"
 	Inventory_SetInventoryQuantity_FullMethodName = "/inventory.v1.Inventory/SetInventoryQuantity"
 	Inventory_MergeInventory_FullMethodName       = "/inventory.v1.Inventory/MergeInventory"
 	Inventory_RecycleInventory_FullMethodName     = "/inventory.v1.Inventory/RecycleInventory"
@@ -81,23 +80,24 @@ type InventoryClient interface {
 	Get(ctx context.Context, in *GetRequest, opts ...grpc.CallOption) (*GetReply, error)
 	// 关桶
 	//
-	// 停止往桶里放新额度并进入静默期；静默期内仍允许落账。
+	// 停止往桶里放新额度；已经过了闸门的请求仍然可以落账。
 	//
-	// 关桶：此后不再有新请求走这个锁单的桶路径，静默期内仍允许在途落账。
+	// 关桶：此后不再有新请求走这个锁单的桶路径；在途那批继续落账，直到排空（由 Redis 在途计数判定）。
 	// 幂等：已关/已回收都返回当前状态，不报错。
 	CloseLockOrder(ctx context.Context, in *CloseLockOrderRequest, opts ...grpc.CallOption) (*CloseLockOrderReply, error)
 	// 回收
 	//
-	// 静默期后把桶里剩余额度归还库存：只减 lq，sq 不动。
+	// 排空后把桶里剩余额度归还库存：只减 lq，sq 不动。
 	//
-	// 回收：静默期后结算最后一批，把未售出的额度从 lq 摘掉。
-	// 静默期未过返回 409 LOCK_NOT_READY（语义是"稍后重试"，不是失败）。
+	// 回收：先结算最后一批，再把未售出的额度从 lq 摘掉。
+	// 在途未排空返回 409 LOCK_NOT_READY（语义是"稍后重试"，不是失败）：落账完成后同一个请求就会通过。
+	// 关桶很久仍在途视为计数漂移，按桶余为上限收口 —— 差额留在 lq 里（宁可少卖，不可超卖）。
 	ReclaimLockOrder(ctx context.Context, in *ReclaimLockOrderRequest, opts ...grpc.CallOption) (*ReclaimLockOrderReply, error)
 	// 交接
 	//
 	// 把未结算量继承给一个新锁单，旧锁单直接置回收态。
 	//
-	// 交接：把已关桶锁单的剩余额度转给新锁单，lq 不动。前置同回收（已关桶 + 静默期已过）。
+	// 交接：把已关桶锁单的剩余额度转给新锁单，lq 不动。前置同回收（已关桶 + 在途已排空）。
 	HandoffLockOrder(ctx context.Context, in *HandoffLockOrderRequest, opts ...grpc.CallOption) (*HandoffLockOrderReply, error)
 	// 重建桶
 	//
@@ -145,14 +145,6 @@ type InventoryClient interface {
 	//
 	// 批量查询（按 id）
 	BatchGetInventory(ctx context.Context, in *BatchGetInventoryRequest, opts ...grpc.CallOption) (*BatchGetInventoryReply, error)
-	// 人工调整（修账）
-	//
-	// 只改 sq，且必须提交绝对值 target_sq + expected_version（CAS）。不改锁单、不动预锁——
-	// 要动预锁请用 SetInventoryQuantity：那是"商家编辑库存"的语义，和运营修账不是一回事。
-	// 行锁 + 版本校验 + 审计表留痕在同一事务里。
-	//
-	// 人工调整（只改 sq 的绝对值；不同步锁单，强制审计）
-	AdjustInventory(ctx context.Context, in *AdjustInventoryRequest, opts ...grpc.CallOption) (*AdjustInventoryReply, error)
 	// 编辑库存（商家语义：把可售改成给定量）
 	//
 	// 与 AdjustInventory 的区别：这里是"我现在只想要 N 件可卖"，所以必须先把预锁清干净，
@@ -178,9 +170,9 @@ type InventoryClient interface {
 	MergeInventory(ctx context.Context, in *MergeInventoryRequest, opts ...grpc.CallOption) (*MergeInventoryReply, error)
 	// 批量回收
 	//
-	// 静默期已过的锁单现在收掉；inventory_id=0 表示全部。
+	// 已关桶且已排空的锁单现在收掉；inventory_id=0 表示全部。
 	//
-	// 批量回收：静默期已过的锁单现在收掉（inventory_id=0 表示全部）
+	// 批量回收：已关桶且已排空的锁单现在收掉（inventory_id=0 表示全部）
 	RecycleInventory(ctx context.Context, in *RecycleInventoryRequest, opts ...grpc.CallOption) (*RecycleInventoryReply, error)
 	// 列出排期
 	//
@@ -350,16 +342,6 @@ func (c *inventoryClient) BatchGetInventory(ctx context.Context, in *BatchGetInv
 	return out, nil
 }
 
-func (c *inventoryClient) AdjustInventory(ctx context.Context, in *AdjustInventoryRequest, opts ...grpc.CallOption) (*AdjustInventoryReply, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(AdjustInventoryReply)
-	err := c.cc.Invoke(ctx, Inventory_AdjustInventory_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 func (c *inventoryClient) SetInventoryQuantity(ctx context.Context, in *SetInventoryQuantityRequest, opts ...grpc.CallOption) (*SetInventoryQuantityReply, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SetInventoryQuantityReply)
@@ -440,23 +422,24 @@ type InventoryServer interface {
 	Get(context.Context, *GetRequest) (*GetReply, error)
 	// 关桶
 	//
-	// 停止往桶里放新额度并进入静默期；静默期内仍允许落账。
+	// 停止往桶里放新额度；已经过了闸门的请求仍然可以落账。
 	//
-	// 关桶：此后不再有新请求走这个锁单的桶路径，静默期内仍允许在途落账。
+	// 关桶：此后不再有新请求走这个锁单的桶路径；在途那批继续落账，直到排空（由 Redis 在途计数判定）。
 	// 幂等：已关/已回收都返回当前状态，不报错。
 	CloseLockOrder(context.Context, *CloseLockOrderRequest) (*CloseLockOrderReply, error)
 	// 回收
 	//
-	// 静默期后把桶里剩余额度归还库存：只减 lq，sq 不动。
+	// 排空后把桶里剩余额度归还库存：只减 lq，sq 不动。
 	//
-	// 回收：静默期后结算最后一批，把未售出的额度从 lq 摘掉。
-	// 静默期未过返回 409 LOCK_NOT_READY（语义是"稍后重试"，不是失败）。
+	// 回收：先结算最后一批，再把未售出的额度从 lq 摘掉。
+	// 在途未排空返回 409 LOCK_NOT_READY（语义是"稍后重试"，不是失败）：落账完成后同一个请求就会通过。
+	// 关桶很久仍在途视为计数漂移，按桶余为上限收口 —— 差额留在 lq 里（宁可少卖，不可超卖）。
 	ReclaimLockOrder(context.Context, *ReclaimLockOrderRequest) (*ReclaimLockOrderReply, error)
 	// 交接
 	//
 	// 把未结算量继承给一个新锁单，旧锁单直接置回收态。
 	//
-	// 交接：把已关桶锁单的剩余额度转给新锁单，lq 不动。前置同回收（已关桶 + 静默期已过）。
+	// 交接：把已关桶锁单的剩余额度转给新锁单，lq 不动。前置同回收（已关桶 + 在途已排空）。
 	HandoffLockOrder(context.Context, *HandoffLockOrderRequest) (*HandoffLockOrderReply, error)
 	// 重建桶
 	//
@@ -504,14 +487,6 @@ type InventoryServer interface {
 	//
 	// 批量查询（按 id）
 	BatchGetInventory(context.Context, *BatchGetInventoryRequest) (*BatchGetInventoryReply, error)
-	// 人工调整（修账）
-	//
-	// 只改 sq，且必须提交绝对值 target_sq + expected_version（CAS）。不改锁单、不动预锁——
-	// 要动预锁请用 SetInventoryQuantity：那是"商家编辑库存"的语义，和运营修账不是一回事。
-	// 行锁 + 版本校验 + 审计表留痕在同一事务里。
-	//
-	// 人工调整（只改 sq 的绝对值；不同步锁单，强制审计）
-	AdjustInventory(context.Context, *AdjustInventoryRequest) (*AdjustInventoryReply, error)
 	// 编辑库存（商家语义：把可售改成给定量）
 	//
 	// 与 AdjustInventory 的区别：这里是"我现在只想要 N 件可卖"，所以必须先把预锁清干净，
@@ -537,9 +512,9 @@ type InventoryServer interface {
 	MergeInventory(context.Context, *MergeInventoryRequest) (*MergeInventoryReply, error)
 	// 批量回收
 	//
-	// 静默期已过的锁单现在收掉；inventory_id=0 表示全部。
+	// 已关桶且已排空的锁单现在收掉；inventory_id=0 表示全部。
 	//
-	// 批量回收：静默期已过的锁单现在收掉（inventory_id=0 表示全部）
+	// 批量回收：已关桶且已排空的锁单现在收掉（inventory_id=0 表示全部）
 	RecycleInventory(context.Context, *RecycleInventoryRequest) (*RecycleInventoryReply, error)
 	// 列出排期
 	//
@@ -602,9 +577,6 @@ func (UnimplementedInventoryServer) BatchAddInventory(context.Context, *BatchAdd
 }
 func (UnimplementedInventoryServer) BatchGetInventory(context.Context, *BatchGetInventoryRequest) (*BatchGetInventoryReply, error) {
 	return nil, status.Error(codes.Unimplemented, "method BatchGetInventory not implemented")
-}
-func (UnimplementedInventoryServer) AdjustInventory(context.Context, *AdjustInventoryRequest) (*AdjustInventoryReply, error) {
-	return nil, status.Error(codes.Unimplemented, "method AdjustInventory not implemented")
 }
 func (UnimplementedInventoryServer) SetInventoryQuantity(context.Context, *SetInventoryQuantityRequest) (*SetInventoryQuantityReply, error) {
 	return nil, status.Error(codes.Unimplemented, "method SetInventoryQuantity not implemented")
@@ -908,24 +880,6 @@ func _Inventory_BatchGetInventory_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
-func _Inventory_AdjustInventory_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(AdjustInventoryRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(InventoryServer).AdjustInventory(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: Inventory_AdjustInventory_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(InventoryServer).AdjustInventory(ctx, req.(*AdjustInventoryRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
 func _Inventory_SetInventoryQuantity_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(SetInventoryQuantityRequest)
 	if err := dec(in); err != nil {
@@ -1064,10 +1018,6 @@ var Inventory_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "BatchGetInventory",
 			Handler:    _Inventory_BatchGetInventory_Handler,
-		},
-		{
-			MethodName: "AdjustInventory",
-			Handler:    _Inventory_AdjustInventory_Handler,
 		},
 		{
 			MethodName: "SetInventoryQuantity",

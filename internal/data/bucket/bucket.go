@@ -6,6 +6,7 @@
 //	inv:{ld<id>}:r:<reqNo>   幂等标记，值 "bucket|totalAfter|dbSellable"，带 TTL
 //	inv:{ld<id>}:db          db 可卖量快照（sq-lq），用于把"桶余"折成全局剩余
 //	inv:{ld<id>}:gate        存在即拒绝新扣减（收口/编辑库存时用，见 SetGate）
+//	inv:{ld<id>}:if          在途计数：已从桶里扣掉、还没落账的笔数（收口方等它归零）
 //
 // 为什么是"一个锁单一个 slot"：跨桶 all-or-nothing 只能在同一个 Lua 脚本、
 // 同一 slot 里原子完成。代价是单锁单 TPS 被单 slot 限制（约 2–4 万/s），
@@ -15,6 +16,7 @@ package bucket
 import (
 	"context"
 	"embed"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"strconv"
@@ -26,7 +28,7 @@ import (
 	"github.com/hongbingma/inventory-service/internal/biz"
 )
 
-//go:embed init.lua deduct.lua rebuild.lua topup.lua
+//go:embed init.lua deduct.lua rebuild.lua topup.lua ack.lua
 var scriptFS embed.FS
 
 const (
@@ -40,15 +42,20 @@ const (
 	// defaultGateTTL 是闸门的兜底寿命。闸门只该存在"一次编辑的时长"（edit_budget 15s），
 	// 误留一道闸门 = 这个锁单在 gate_ttl 内全部 503，所以它是三者里最短的。
 	defaultGateTTL = 60 * time.Second
+	// defaultInflightTTL 是在途计数的自愈寿命。它不是"要等多久"（那是 drain_timeout 的事），
+	// 而是"进程崩在半路时，这个假计数多久后自己消失"。必须长于一次扣减的最坏耗时
+	// （EVAL + 落账，秒级），否则正常的慢请求会被误判成漂移。
+	defaultInflightTTL = 30 * time.Second
 
 	keyPrefix = "inv:"
 )
 
 // Options 是三个 TTL，分开配是因为它们回答三个不同的问题（见 docs/adr/0011）。
 type Options struct {
-	KeyTTL    time.Duration // 桶键与 db 快照：滑动续期，防孤儿
-	MarkerTTL time.Duration // 幂等标记：必须 ≥ 调用方最长重试窗口
-	GateTTL   time.Duration // 闸门：deadman，必须短
+	KeyTTL      time.Duration // 桶键与 db 快照：滑动续期，防孤儿
+	MarkerTTL   time.Duration // 幂等标记：必须 ≥ 调用方最长重试窗口
+	GateTTL     time.Duration // 闸门：deadman，必须短
+	InflightTTL time.Duration // 在途计数：漂移自愈阀，必须长于一次扣减的最坏耗时
 }
 
 func (o Options) withDefaults() Options {
@@ -60,6 +67,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.GateTTL <= 0 {
 		o.GateTTL = defaultGateTTL
+	}
+	if o.InflightTTL <= 0 {
+		o.InflightTTL = defaultInflightTTL
 	}
 	return o
 }
@@ -79,6 +89,10 @@ func (o Options) Warnings() []string {
 	if o.GateTTL > 5*time.Minute {
 		out = append(out, "gate_ttl("+o.GateTTL.String()+") 过长：误留一道闸门会让该锁单在这段时间内全部 BUCKET_CLOSED")
 	}
+	if o.InflightTTL < 5*time.Second {
+		out = append(out, "inflight_ttl("+o.InflightTTL.String()+") 过短：一次慢扣减还没落账计数就过期了，"+
+			"收口方会以为已经排空（后果是少卖，不是超卖，但账面上会丢几笔额度）")
+	}
 	if o.KeyTTL < o.MarkerTTL {
 		out = append(out, "key_ttl("+o.KeyTTL.String()+") 短于 marker_ttl("+o.MarkerTTL.String()+"）：桶已过期而标记还在，重放会拿到重建前的旧余量")
 	}
@@ -93,9 +107,11 @@ type Bucket struct {
 	deduct    *redis.Script
 	rebuild   *redis.Script
 	topup     *redis.Script
+	ack       *redis.Script
 	keyTTL    time.Duration
 	markerTTL time.Duration
 	gateTTL   time.Duration
+	inflight  time.Duration
 }
 
 // NewStore 返回 biz.BucketStore 接口形式。
@@ -139,15 +155,21 @@ func NewBucket(rdb redis.UniversalClient, opt Options) (*Bucket, error) {
 	if err != nil {
 		return nil, err
 	}
+	ackSrc, err := read("ack.lua")
+	if err != nil {
+		return nil, err
+	}
 	return &Bucket{
 		rdb:       rdb,
 		init:      redis.NewScript(initSrc),
 		deduct:    redis.NewScript(deductSrc),
 		rebuild:   redis.NewScript(rebuildSrc),
 		topup:     redis.NewScript(topupSrc),
+		ack:       redis.NewScript(ackSrc),
 		keyTTL:    opt.KeyTTL,
 		markerTTL: opt.MarkerTTL,
 		gateTTL:   opt.GateTTL,
+		inflight:  opt.InflightTTL,
 	}, nil
 }
 
@@ -178,6 +200,15 @@ func dbKey(lockOrderID int64) string {
 // gateKey 是"停止流入"的开关：存在时 Admit 直接返回 BucketGated，不扣任何额度。
 func gateKey(lockOrderID int64) string {
 	return keyPrefix + tag(lockOrderID) + ":gate"
+}
+
+// inflightKey 是"已从桶里扣掉、还没落账"的笔数。
+//
+// 它回答的问题是"能不能现在收尾"：闸门只挡新请求，挡不住已经进了 deduct.lua 的；
+// 而那个脚本和闸门在同一个原子单元里，所以"通过闸门"⇒"已计数"。
+// 收口方等它归零，就是在等真实排空，而不是等一段拍出来的静默时间。
+func inflightKey(lockOrderID int64) string {
+	return keyPrefix + tag(lockOrderID) + ":if"
 }
 
 // SetGate 关上闸门（编辑库存/强制收口前调用）。新请求立刻被挡回去，
@@ -319,17 +350,19 @@ func (b *Bucket) Admit(ctx context.Context, req biz.BucketRequest) (biz.BucketRe
 	n := int(req.BucketCount)
 	start := startIndex(req.RequestNo, req.BucketCount)
 
-	keys := make([]string, 0, n+3)
+	keys := make([]string, 0, n+4)
 	keys = append(keys, markerKey(req.LockOrderID, req.RequestNo))
 	for i := 0; i < n; i++ {
 		keys = append(keys, bucketKey(req.LockOrderID, (start+i)%n))
 	}
-	// db 快照必须是倒数第二个、gate 是最后一个：Lua 里用 KEYS[#KEYS] 判 gate、
-	// 用 KEYS[#KEYS-1] 取快照，顺序写死。
-	keys = append(keys, dbKey(req.LockOrderID), gateKey(req.LockOrderID))
+	// 末尾四个键的顺序写死：Lua 里用 KEYS[#KEYS-2] 取 db 快照、KEYS[#KEYS-1] 判 gate、
+	// KEYS[#KEYS] 作在途计数。计数必须在同一个脚本里 +1，见 deduct.lua 顶部说明。
+	keys = append(keys, dbKey(req.LockOrderID), gateKey(req.LockOrderID), inflightKey(req.LockOrderID))
 
-	// ARGV: 1=数量, 2=标记 TTL, 3=桶键 TTL（每次扣减都续期，活跃锁单永不过期）
-	raw, err := b.deduct.Run(ctx, b.rdb, keys, req.Quantity, int(b.markerTTL.Seconds()), int(b.keyTTL.Seconds())).Result()
+	// ARGV: 1=数量, 2=标记 TTL（秒）, 3=桶键 TTL（秒，每次扣减都续期，活跃锁单永不过期）,
+	//       4=在途计数 TTL（**毫秒**）：它是毫秒级的量，按秒取整会把 200ms 变成 0。
+	raw, err := b.deduct.Run(ctx, b.rdb, keys, req.Quantity, int(b.markerTTL.Seconds()),
+		int(b.keyTTL.Seconds()), b.inflight.Milliseconds()).Result()
 	if err != nil {
 		// Redis 超时/断连：脚本可能已经执行、回执丢了 —— 这是"结局未知"，
 		// 绝不能当失败（调用方会用同一个 request-no 重试，标记保证不会多扣）。
@@ -380,13 +413,45 @@ func (b *Bucket) Remaining(ctx context.Context, lockOrderID int64, bucketCount i
 	return total, nil
 }
 
-// Drop 只删桶键与 db 快照，保留 :r: 幂等标记：桶里的余量已经作废，
+// Drop 只删桶键、db 快照、闸门与在途计数，保留 :r: 幂等标记：桶里的余量已经作废，
 // 但"哪些 request-no 已经扣过"必须还记得（否则回收后同键重试会再扣一次额度）。
+//
+// 在途计数在这里删是安全的：能走到 Drop 说明收尾已经成功（要么是等计数归零之后，
+// 要么是 stale_grace 强收），此时残留的计数只可能是漂移值。
 func (b *Bucket) Drop(ctx context.Context, lockOrderID int64) error {
-	if err := b.rdb.Del(ctx, dbKey(lockOrderID), gateKey(lockOrderID)).Err(); err != nil {
-		return fmt.Errorf("%w: del db snapshot/gate: %v", biz.ErrBucketUnavailable, err)
+	if err := b.rdb.Del(ctx, dbKey(lockOrderID), gateKey(lockOrderID), inflightKey(lockOrderID)).Err(); err != nil {
+		return fmt.Errorf("%w: del db snapshot/gate/inflight: %v", biz.ErrBucketUnavailable, err)
 	}
 	return scanDel(ctx, b.rdb, keyPrefix+tag(lockOrderID)+":b*")
+}
+
+// Inflight 读当前在途笔数。键不存在就是 0（没有在途，或者 TTL 已经把漂移清掉了）。
+func (b *Bucket) Inflight(ctx context.Context, lockOrderID int64) (int64, error) {
+	v, err := b.rdb.Get(ctx, inflightKey(lockOrderID)).Int64()
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("%w: get inflight: %v", biz.ErrBucketUnavailable, err)
+	}
+	if v < 0 {
+		return 0, nil
+	}
+	return v, nil
+}
+
+// AckInflight 把 n 笔在途减掉（这批已经落完账，或确定不会再落账）。
+//
+// 出错时只返回 error 让调用方打日志：漏减的后果是收口方多等一会儿，
+// 而且 TTL 会兜住，不值得让落账路径为它失败。
+func (b *Bucket) AckInflight(ctx context.Context, lockOrderID, n int64) error {
+	if n <= 0 {
+		return nil
+	}
+	if _, err := b.ack.Run(ctx, b.rdb, []string{inflightKey(lockOrderID)}, n).Result(); err != nil {
+		return fmt.Errorf("%w: ack inflight: %v", biz.ErrBucketUnavailable, err)
+	}
+	return nil
 }
 
 // scanDel 是 SCAN+DEL 的通用实现（Drop 用它删桶，DropFamily 用它删整族）。
