@@ -229,24 +229,28 @@ eq "重新上架后扣 1 = 200" "$(status_of "$r")" 200
 r=$(http POST "/api/v1/inventory/$EID/reconcile" '{}')
 has "桶已删所以直接走 DB：db_sellable 只剩 49" "$(body_of "$r")" '"db_sellable":"49"'
 
-echo "== 8c. 收拢回落：桶 1 件 + DB 1 件，下单 2 件照样卖得出去"
+echo "== 8c. 临界：桶 1 件 + DB 1 件，下单 2 件照样卖得出去（就地补量，不关桶）"
 C_SKU=$((SKU + 2))
 r=$(http POST /api/v1/inventory "{\"tenantId\":$TID,\"skuId\":$C_SKU,\"warehouseId\":1,\"sq\":2}" -H "x-request-no: c-add-$RUN")
-eq "collapse 备料 add=200" "$(status_of "$r")" 200
+eq "临界(1+1) 备料 add=200" "$(status_of "$r")" 200
 CID=$(body_of "$r" | sed -n 's/.*"inventory_id":"\([0-9]*\)".*/\1/p')
 r=$(http POST /api/v1/inventory/lock "{\"inventoryId\":$CID,\"lockQuantity\":1,\"bucketSize\":1}" -H "x-request-no: c-lock-$RUN")
-eq "collapse 备料 lock=200" "$(status_of "$r")" 200
+eq "临界(1+1) 备料 lock=200" "$(status_of "$r")" 200
 CLID=$(body_of "$r" | sed -n 's/.*"lock_order_id":"\([0-9]*\)".*/\1/p')
 r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$C_SKU,\"warehouseId\":1,\"quantity\":2,\"orderNo\":\"C-$RUN\"}" -H "x-request-no: c-ded-$RUN")
 eq "临界（1+1 下单 2）=200" "$(status_of "$r")" 200
 has "成功只回 request_no" "$(body_of "$r")" "\"request_no\":\"c-ded-$RUN\""
 no_has "回包不含 path（实现细节不进契约）" "$(body_of "$r")" path
+sleep 1
 r=$(http POST "/api/v1/inventory/$CID/reconcile" '{}')
-has "收拢后 lq=0（桶余已还回）" "$(body_of "$r")" '"lq":"0"'
-has "收拢后 sq=0" "$(body_of "$r")" '"sq":"0"'
-has "两件都进 wq" "$(body_of "$r")" '"wq":"2"'
+has "结算后两件都进 wq" "$(body_of "$r")" '"wq":"2"'
+has "结算后 sq=0" "$(body_of "$r")" '"sq":"0"'
+has "结算后 lq=0（补的 1 件随结算一起退掉）" "$(body_of "$r")" '"lq":"0"'
 r=$(http POST "/api/v1/inventory/lock/$CLID/reconcile" '{}')
-has "锁单已进终态（status=2 Reclaimed）" "$(body_of "$r")" '"status":2'
+has "桶已清空（bucket_remaining=0）" "$(body_of "$r")" '"bucket_remaining":"0"'
+has "锁单仍 active（就地补量不换锁单、不关桶）" "$(body_of "$r")" '"status":1'
+has "划拨量被补到 2" "$(body_of "$r")" '"lock_quantity":"2"'
+has "累计补量 1（基准量仍是 1）" "$(body_of "$r")" '"topped_up_quantity":"1"'
 
 echo "== 8d. 全局售完短路：桶空 + DB 空 -> 409 SOLD_OUT，不再开事务"
 S_SKU=$((SKU + 3))
@@ -274,25 +278,29 @@ eq "回填后立刻能卖=200" "$(status_of "$r")" 200
 r=$(http GET "/api/v1/inventory/$SID")
 has "回填 10 卖 1 剩 9" "$(body_of "$r")" '"sq":"9"'
 
-echo "== 8e. 临界：DB 剩 10 + 桶剩 10，扣 15 必须成功"
+echo "== 8e. 临界：DB 剩 10 + 桶剩 10，扣 15 必须成功（把 DB 额度搬进桶）"
 # 两个口袋单看都不够（桶 10、sq-lq 10），加起来 20 >= 15。
-# 收拢把桶余 10 还给 lq → db 可卖变 20 → 一次性扣 15 → sq 剩 5、lq 归零。
+# 新实现把 DB 侧那 10 件全部搬进桶（lq 10→20、lock_quantity 10→20、桶 10→20），
+# 然后在桶里扣 15 —— 锁单 id 不变、桶没有一刻停服务，走 DB 的路径完全不涉及。
 T_SKU=$((SKU + 4))
 r=$(http POST /api/v1/inventory "{\"tenantId\":$TID,\"skuId\":$T_SKU,\"warehouseId\":1,\"sq\":20}" -H "x-request-no: t-add-$RUN")
 eq "临界(15) 备料 add=200" "$(status_of "$r")" 200
 TID2=$(body_of "$r" | sed -n 's/.*"inventory_id":"\([0-9]*\)".*/\1/p')
 r=$(http POST /api/v1/inventory/lock "{\"inventoryId\":$TID2,\"lockQuantity\":10,\"bucketSize\":10}" -H "x-request-no: t-lock-$RUN")
 eq "临界(15) 备料 lock=200" "$(status_of "$r")" 200
+TLID=$(body_of "$r" | sed -n 's/.*"lock_order_id":"\([0-9]*\)".*/\1/p')
 r=$(http POST "/api/v1/inventory/$TID2/reconcile" '{}')
 has "备料后 db 可卖 10" "$(body_of "$r")" '"db_sellable":"10"'
 r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$T_SKU,\"warehouseId\":1,\"quantity\":15,\"orderNo\":\"T-$RUN\"}" -H "x-request-no: t-ded-$RUN")
 eq "15 件（10 桶 + 10 DB）=200" "$(status_of "$r")" 200
-r=$(http GET "/api/v1/inventory/$TID2")
-has "扣完 sq 剩 5" "$(body_of "$r")" '"sq":"5"'
+r=$(http POST "/api/v1/inventory/lock/$TLID/reconcile" '{}')
+has "补量后桶里剩 5（补 10 扣 15）" "$(body_of "$r")" '"bucket_remaining":"5"'
+sleep 1
 r=$(http POST "/api/v1/inventory/$TID2/reconcile" '{}')
-has "收拢后 lq=0" "$(body_of "$r")" '"lq":"0"'
+has "结算后 sq=5" "$(body_of "$r")" '"sq":"5"'
+has "结算后 lq=5（补的 10 件里 15 件已结，剩 5 待结算）" "$(body_of "$r")" '"lq":"5"'
 has "15 件都进 wq" "$(body_of "$r")" '"wq":"15"'
-has "db 可卖剩 5" "$(body_of "$r")" '"db_sellable":"5"'
+has "db 可卖 0（额度已全搬进桶，剩量都在桶里）" "$(body_of "$r")" '"db_sellable":"0"'
 r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$T_SKU,\"warehouseId\":1,\"quantity\":6,\"orderNo\":\"T2-$RUN\"}" -H "x-request-no: t-ded2-$RUN")
 eq "再扣 6（只剩 5）-> 412" "$(status_of "$r")" 412
 

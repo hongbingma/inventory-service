@@ -1327,8 +1327,11 @@ type ReconcileLockOrderReply struct {
 	LockQuantity    int64                  `protobuf:"varint,6,opt,name=lock_quantity,json=lockQuantity,proto3" json:"lock_quantity,omitempty"`
 	BucketRemaining int64                  `protobuf:"varint,7,opt,name=bucket_remaining,json=bucketRemaining,proto3" json:"bucket_remaining,omitempty"`
 	Status          int32                  `protobuf:"varint,8,opt,name=status,proto3" json:"status,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// 累计就地补量。基准量 = lock_quantity - topped_up_quantity（见 docs/adr/0014）。
+	// 它只出现在运维面回执里：补量是控制面动作，调用方不需要知道额度是怎么搬的。
+	ToppedUpQuantity int64 `protobuf:"varint,9,opt,name=topped_up_quantity,json=toppedUpQuantity,proto3" json:"topped_up_quantity,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *ReconcileLockOrderReply) Reset() {
@@ -1413,6 +1416,13 @@ func (x *ReconcileLockOrderReply) GetBucketRemaining() int64 {
 func (x *ReconcileLockOrderReply) GetStatus() int32 {
 	if x != nil {
 		return x.Status
+	}
+	return 0
+}
+
+func (x *ReconcileLockOrderReply) GetToppedUpQuantity() int64 {
+	if x != nil {
+		return x.ToppedUpQuantity
 	}
 	return 0
 }
@@ -3134,7 +3144,7 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\bexpected\x18\x03 \x01(\x03R\bexpected\x12\x16\n" +
 	"\x06actual\x18\x04 \x01(\x03R\x06actual\"H\n" +
 	"\x19ReconcileLockOrderRequest\x12+\n" +
-	"\rlock_order_id\x18\x01 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\vlockOrderId\"\xc5\x02\n" +
+	"\rlock_order_id\x18\x01 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\vlockOrderId\"\xf3\x02\n" +
 	"\x17ReconcileLockOrderReply\x12\"\n" +
 	"\rlock_order_id\x18\x01 \x01(\x03R\vlockOrderId\x12\x0e\n" +
 	"\x02ok\x18\x02 \x01(\bR\x02ok\x12:\n" +
@@ -3143,7 +3153,8 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\x10settled_quantity\x18\x05 \x01(\x03R\x0fsettledQuantity\x12#\n" +
 	"\rlock_quantity\x18\x06 \x01(\x03R\flockQuantity\x12)\n" +
 	"\x10bucket_remaining\x18\a \x01(\x03R\x0fbucketRemaining\x12\x16\n" +
-	"\x06status\x18\b \x01(\x05R\x06status\"G\n" +
+	"\x06status\x18\b \x01(\x05R\x06status\x12,\n" +
+	"\x12topped_up_quantity\x18\t \x01(\x03R\x10toppedUpQuantity\"G\n" +
 	"\x19ReconcileInventoryRequest\x12*\n" +
 	"\finventory_id\x18\x01 \x01(\x03B\a\xbaH\x04\"\x02 \x00R\vinventoryId\"\x8a\x02\n" +
 	"\x17ReconcileInventoryReply\x12!\n" +

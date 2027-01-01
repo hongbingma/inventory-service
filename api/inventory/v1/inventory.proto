@@ -1533,6 +1533,9 @@ message ReconcileLockOrderReply {
   int64 lock_quantity = 6;
   int64 bucket_remaining = 7;
   int32 status = 8;
+  // 累计就地补量。基准量 = lock_quantity - topped_up_quantity（见 docs/adr/0014）。
+  // 它只出现在运维面回执里：补量是控制面动作，调用方不需要知道额度是怎么搬的。
+  int64 topped_up_quantity = 9;
 }
 
 message ReconcileInventoryRequest {

@@ -2256,6 +2256,11 @@
         "status": {
           "type": "integer",
           "format": "int32"
+        },
+        "topped_up_quantity": {
+          "type": "string",
+          "format": "int64",
+          "title": "累计就地补量。基准量 = lock_quantity - topped_up_quantity（见 docs/adr/0014）。\n它只出现在运维面回执里：补量是控制面动作，调用方不需要知道额度是怎么搬的。"
         }
       }
     },

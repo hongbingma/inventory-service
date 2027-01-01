@@ -31,14 +31,15 @@ func (s *Service) ReconcileLockOrder(ctx context.Context, in *v1.ReconcileLockOr
 		return nil, mapError(err)
 	}
 	return &v1.ReconcileLockOrderReply{
-		LockOrderId:     rep.ID,
-		Ok:              rep.OK,
-		Findings:        toProtoFindings(rep.Findings),
-		DetailQuantity:  rep.DetailQuantity,
-		SettledQuantity: rep.SettledQuantity,
-		LockQuantity:    rep.LockQuantity,
-		BucketRemaining: rep.BucketRemaining,
-		Status:          int32(rep.Status),
+		LockOrderId:      rep.ID,
+		Ok:               rep.OK,
+		Findings:         toProtoFindings(rep.Findings),
+		DetailQuantity:   rep.DetailQuantity,
+		SettledQuantity:  rep.SettledQuantity,
+		LockQuantity:     rep.LockQuantity,
+		BucketRemaining:  rep.BucketRemaining,
+		Status:           int32(rep.Status),
+		ToppedUpQuantity: rep.ToppedUpQuantity,
 	}, nil
 }
 
