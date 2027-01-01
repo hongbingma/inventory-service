@@ -246,26 +246,14 @@ func (u *Usecase) deductViaBucket(ctx context.Context, in DeductInput, invID int
 		return DeductResult{}, ErrBucketClosed
 	}
 	if adm.Code == BucketInsufficient {
-		// 桶卖空了。这里不能一律当"库存不足"：桶余和 DB 侧可卖是**两个口袋**，
-		// 单看任何一个都不够、加起来够，是很常见的临界场景（桶 1 件 + DB 1 件、下单 2 件）。
-		avail := adm.Remaining + adm.DBSellable
-		if avail <= 0 {
-			// 两个口袋都空了：全局售完。不碰 DB —— 这时候唯一能给的答案就是"没货"，
-			// 再开一次事务只会把 DB 打热、顺便给收银台加几十毫秒。
-			u.soldout.mark(invID)
-			return DeductResult{}, ErrSoldOut
+		next, done, serr := u.resolveBucketShortage(ctx, in, invID, lo, req, adm)
+		if serr != nil {
+			return DeductResult{}, serr
 		}
-		if avail >= in.Quantity {
-			// 收拢：把桶余还给 lq（sq 不动），锁单关掉，再走 DB 一次性全额扣。
-			ok, cerr := u.collapseIfPossible(ctx, lo, adm.Remaining, adm.DBSellable, in.Quantity)
-			if cerr != nil {
-				return DeductResult{}, cerr
-			}
-			if ok {
-				return retry(ctx, func() (DeductResult, error) { return u.deductDBOnce(ctx, in, invID) })
-			}
+		if done != nil {
+			return *done, nil
 		}
-		return DeductResult{}, ErrInsufficientStock
+		adm = next
 	}
 
 	// 落账：RemainingAfter 直接用 Lua 的返回值，保证"首次响应"与"重放响应"一致。
@@ -275,10 +263,85 @@ func (u *Usecase) deductViaBucket(ctx context.Context, in DeductInput, invID int
 		OrderNo: in.OrderNo, Quantity: in.Quantity,
 		LockOrderID: lo.ID, RemainingAfter: remaining}
 
+	res, err := u.submitBucketLedger(ctx, cmd)
+	if err != nil {
+		return DeductResult{}, err
+	}
+	// 扣成功之后再判定要不要补量：这里读到的桶余已经是扣完之后的（Lua 返回值），
+	// 不需要再读一次 Redis。补量是旁路动作，不阻塞本次响应。
+	u.maybeTopUp(ctx, lo, adm.Remaining, adm.DBSellable)
+	return res, nil
+}
+
+// submitBucketLedger 是桶路径的落账出口：配了批量写就走批，否则同步写。
+func (u *Usecase) submitBucketLedger(ctx context.Context, cmd BatchDeductCmd) (DeductResult, error) {
 	if u.batcher != nil {
 		return u.batcher.Submit(ctx, cmd)
 	}
 	return retry(ctx, func() (DeductResult, error) { return u.writeBucketLedger(ctx, cmd) })
+}
+
+// resolveBucketShortage 处理"桶余不够这一笔"（Lua 返回 -2）。共三种情况，
+// 判据全部来自 Lua 的返回值（桶余是精确值，db 可卖是快照，后者只会偏大、不会偏小）。
+//
+//	① 两个口袋加起来都不够 → 真的没货：一件都没有报 409 售完，只是这单要太多报 412
+//	② DB 侧自己就够这一笔  → 直接走 DB 扣减，桶余原样留给小单继续走 Redis
+//	③ DB 侧不够、加起来够  → 把 DB 侧额度**全部**搬进桶（top-up）再扣，不再关桶
+//
+// 第③种就是这次改动的核心，它同时替掉了老 collapse 的两个用途：
+// 临界场景（桶 1 + DB 1、下单 2）与大单（桶 5 + DB 100、下单 20）。
+// 之所以"搬完必够"是有保证的：能走到③就意味着 桶余 + (sq-lq) >= qty，
+// 而 plan 取的是全部 sq-lq，所以搬完必然 >= qty。唯一失败面是并发的小单
+// 抢在前面把新额度扣走 —— 那时返回 503，调用方用同一个 request-no 重试即可（幂等标记兜着）。
+//
+// 返回值语义：done != nil 表示"这一笔已经扣完"（情况②），调用方直接返回；
+// done == nil 时 next 是重新 Admit 之后的回执，调用方继续走落账。
+func (u *Usecase) resolveBucketShortage(ctx context.Context, in DeductInput, invID int64,
+	lo LockOrder, req BucketRequest, adm BucketResult) (BucketResult, *DeductResult, error) {
+
+	avail := adm.Remaining + adm.DBSellable
+	if avail <= 0 {
+		// 两个口袋都空了：不碰 DB —— 这时候唯一能给的答案就是"没货"，
+		// 再开一次事务只会把 DB 打热、顺便给收银台加几十毫秒。
+		u.soldout.mark(invID)
+		return adm, nil, ErrSoldOut
+	}
+	if avail < in.Quantity {
+		return adm, nil, ErrInsufficientStock
+	}
+
+	// ② DB 侧够：直接扣，桶余保留。少一次"搬额度 + 二次 Admit"的往返，
+	// 而桶余还能继续服务后面的小单，不会因为一笔大单被搬空。
+	if adm.DBSellable >= in.Quantity {
+		res, err := retry(ctx, func() (DeductResult, error) { return u.deductDBOnce(ctx, in, invID) })
+		if err != nil {
+			return adm, nil, u.classifyShortage(ctx, invID, err)
+		}
+		// sq 变小了，桶的 db 快照必须跟上：否则下一次"桶余 + 快照"会把可售量报多，
+		// 连情况①的判据都会跟着偏乐观。
+		u.refreshDBSnapshot(ctx, invID)
+		return adm, &res, nil
+	}
+
+	// ③ DB 侧不够这一笔，但两个口袋加起来够 → 全部搬进桶。
+	if _, _, terr := u.topUpLockOrder(ctx, lo, TopUpBigOrder); terr != nil {
+		if errors.Is(terr, ErrBusy) || errors.Is(terr, ErrInvalidState) {
+			// 别的实例刚补过 / 这张单刚落终态：用同一个键重来一次就会落在正确路径上。
+			return adm, nil, ErrBucketClosed
+		}
+		return adm, nil, terr
+	}
+
+	next, aerr := u.buckets.Admit(ctx, req)
+	if aerr != nil {
+		// 补完之后的这次准入结局未知：额度可能已经扣了，必须让调用方用同一个键重试。
+		return adm, nil, ErrUnknownOutcome
+	}
+	if next.Code != BucketOK && next.Code != BucketReplayed {
+		// 补完还不够（并发抢走了）、或闸门在这中间被关上：都不是"没货"，是同键重试语义。
+		return adm, nil, ErrBucketClosed
+	}
+	return next, nil, nil
 }
 
 // reseedDBSnapshot 用 DB 事实回填桶的"db 可卖量"快照（sq-lq）。

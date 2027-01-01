@@ -30,9 +30,12 @@ const (
 	// （它同时就是"新明细最长等多久"，见 settlePacer）。
 	defaultSettleInterval   = 200 * time.Millisecond
 	defaultSettleBackoffMax = 30 * time.Second
-	maxReclaimPerRun        = 50
-	maxPlansPerRun          = 20
-	maxMergeLockOrders      = 100
+	// topupRatioDefault 是"桶余跌破基准量的多少就开始补"的默认值。
+	// 0.5 的含义：桶里还剩一半时就补满，补完的量和消耗掉的量同阶，锯齿周期稳定。
+	topupRatioDefault  = 0.5
+	maxReclaimPerRun   = 50
+	maxPlansPerRun     = 20
+	maxMergeLockOrders = 100
 )
 
 // Usecase 是编排层：选路（桶 or DB）、事务边界、重试预算、后台 loop。
@@ -61,6 +64,17 @@ type Usecase struct {
 	sweep settleSweep
 	// settleMetrics 是结算循环的观测出口，可为 nil（测试与纯 DB 路径）。
 	settleMetrics SettleMetrics
+
+	// -- 锁单额度就地补充（top-up，见 topup.go 与 docs/adr/0014）--
+	// 这三个参数只在"要不要补、补多少"上用，不参与任何账务判断：
+	// 账的正确答案永远是 DB 的 sq/lq，配错了最坏结果是补得不够勤或补得太勤。
+	topupDisabled bool
+	topupRatio    float64
+	topupMin      int64
+	topupMax      int64
+	topupMetrics  TopUpMetrics
+	// topupInflight 保证同一个锁单同时只有一个补量在跑（进程内，跨实例靠 lock_quantity 的 CAS）。
+	topupInflight *inflightSet
 }
 
 // NewUsecase 是唯一的构造入口。依赖全部是接口，由 internal/app 显式装配。
@@ -73,6 +87,7 @@ func NewUsecase(
 	buckets BucketStore,
 	c *conf.App,
 	m SettleMetrics,
+	tm TopUpMetrics,
 ) *Usecase {
 	u := &Usecase{
 		inv: inv, ded: ded, lo: lo, plans: plans, tx: tx, buckets: buckets,
@@ -82,6 +97,20 @@ func NewUsecase(
 		autoRebuild:   c.GetAutoRebuild(),
 		healer:        newHealer(),
 		soldout:       newSoldOutMark(),
+		topupMetrics:  tm,
+		topupInflight: newInflightSet(),
+	}
+	// topup 配错不该变成启动门槛（它只影响"补得勤不勤"），所以这里就地兜默认值 + 打日志。
+	if tc := c.GetTopup(); tc != nil {
+		u.topupDisabled = tc.GetDisabled()
+		if r := tc.GetThresholdRatio(); r > 0 && r < 1 {
+			u.topupRatio = r
+		}
+		u.topupMin = tc.GetMinLockQuantity()
+		u.topupMax = tc.GetMaxQuantity()
+	}
+	if u.topupRatio <= 0 || u.topupRatio >= 1 {
+		u.topupRatio = topupRatioDefault
 	}
 	if c.GetBatchSize() >= 2 {
 		u.batcher = newBatchWriter(u, int(c.GetBatchSize()),

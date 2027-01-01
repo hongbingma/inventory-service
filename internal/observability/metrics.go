@@ -41,6 +41,13 @@ type Metrics struct {
 	settleCycleInflight prometheus.Gauge
 	settleInterval      prometheus.Gauge
 
+	// 锁单额度就地补充（top-up）。为什么必须单独一片指标：它是"桶路径没塌"的唯一解释变量 ——
+	// 吞吐掉下来时，看 topup 的成败比看 QPS 更早定位到"额度搬不动了"。
+	//   topup_total     按触发源（auto/big_order）× 结果切分
+	//   topup_quantity  单次搬多少（分位数掉到 1 附近说明阈值算出来的量已经不够用了）
+	topupTotal    *prometheus.CounterVec
+	topupQuantity *prometheus.HistogramVec
+
 	// registry 留着给 RegisterDBPool：连接池的指标必须从 pool.Stat() 现读，
 	// 没法在构造时定值（池子是启动之后才建的）。
 	reg *prometheus.Registry
@@ -143,8 +150,23 @@ func newMetrics(reg *prometheus.Registry, version string) *Metrics {
 		Help:      "当前生效的轮询间隔（空闲退避会让它逐轮翻倍）；它是 wq 滞后的解释变量，不是目标值",
 	})
 
+	m.topupTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "inventory",
+		Subsystem: "lock",
+		Name:      "topup_total",
+		Help:      "锁单额度就地补充的次数，按 trigger(auto/big_order) × result(ok/skipped/rebuilt/no_bucket/unknown/error) 切分",
+	}, []string{"trigger", "result"})
+	m.topupQuantity = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: "inventory",
+		Subsystem: "lock",
+		Name:      "topup_quantity",
+		Help:      "单次补量搬进桶的额度；分位数长期贴着 1 说明阈值算出来的量已经跟不上消耗速度",
+		Buckets:   prometheus.ExponentialBuckets(1, 4, 10),
+	}, []string{"trigger"})
+
 	reg.MustRegister(m.handled, m.duration, m.inflight, m.buildInfo, m.dbDuration, m.redisDuration,
-		m.settleRounds, m.settleBatch, m.settleCycle, m.settleCycleInflight, m.settleInterval)
+		m.settleRounds, m.settleBatch, m.settleCycle, m.settleCycleInflight, m.settleInterval,
+		m.topupTotal, m.topupQuantity)
 
 	// Go 运行时 + 进程指标：goroutine 数、heap、GC、fd、RSS。
 	// 这是"服务自己在干什么"的最便宜一路信号 —— 比 cadvisor 更贴近进程，
@@ -201,6 +223,23 @@ func (m *Metrics) SetSettleCycleInflight(seconds float64) {
 //
 // 为什么必须暴露它：结算"变慢"时有两个完全不同的原因 —— 活太多（cycle 变长）
 // 和没活（退避到 30s）。没有这条 gauge，两者在指标上长得一模一样。
+// ObserveTopUp 记录一次额度就地补充（biz.TopUpMetrics 的实现）。
+//
+// result 的六种取值，只有后两种需要报警：
+//
+//	ok        补成功
+//	skipped   判定到了但没得补 / 单子已终态 / 别的实例刚补过（正常现象，尤其多 pod 时）
+//	rebuilt   桶族缺失，已按 DB 事实重建（自愈路径生效，属于"有问题但已修好"）
+//	no_bucket 桶族缺失且重建也失败（要查 Redis 可用性）
+//	unknown   Redis 结局未知，按约定不重试（要查 Redis 抖动；额度不会丢，会在回收时还给 sq）
+//	error     事务侧失败（要查 DB）
+func (m *Metrics) ObserveTopUp(trigger, result string, quantity float64) {
+	m.topupTotal.WithLabelValues(trigger, result).Inc()
+	if quantity > 0 {
+		m.topupQuantity.WithLabelValues(trigger).Observe(quantity)
+	}
+}
+
 func (m *Metrics) SetSettleInterval(seconds float64) {
 	if m == nil {
 		return

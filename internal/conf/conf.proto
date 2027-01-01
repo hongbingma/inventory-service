@@ -104,6 +104,26 @@ message App {
   Partition partition = 11;
   // Redis 键族的生命周期参数（控制面）。见 docs/adr/0011-redis-key-lifecycle.md
   Bucket bucket = 12;
+  // 桶余不足时把 DB 侧额度就地搬进**现有**锁单（不换锁单、不关桶）。见 docs/adr/0014
+  Topup topup = 15;
+}
+
+// Topup 是"锁单额度就地补充"的参数。
+//
+// 三个参数回答三个不同的问题，任一配错都会让补量变成"一直在搬"或"永远不搬"：
+//   - threshold_ratio：桶余跌破**基准量**的这个比例就补。分母必须是基准量
+//     （建桶时的量 = lock_quantity - topped_up_quantity），不能用当前 lock_quantity，
+//     否则每补一次分母就变大一次，同样的比例会越补越勤。
+//   - min_lock_quantity：DB 侧可卖只剩这么点时不再按比例补，直接全部搬进桶（尾部收口）。
+//     留一小截在 DB 侧没有价值：它每次都要多走一次 DB 事务，还容易让桶停在一个卖不动的余量上。
+//     0 = 关闭这条规则。
+//   - max_quantity：单次**自动**补量的上限，防一次搬太多把 DB 侧额度全占住。0 = 不限制。
+//     它不约束大单兜底 —— 那个分支必须全部搬，否则"搬完必够"不成立、扣不动。
+message Topup {
+  bool disabled = 1;
+  double threshold_ratio = 2;
+  int64 min_lock_quantity = 3;
+  int64 max_quantity = 4;
 }
 
 // Bucket 是分桶键族的生命周期参数。
