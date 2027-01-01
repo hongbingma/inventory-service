@@ -290,7 +290,9 @@ type App struct {
 	// 每秒请求上限（DB 降级流量保护），0 取默认 200。
 	RateLimit int32 `protobuf:"varint,10,opt,name=rate_limit,json=rateLimit,proto3" json:"rate_limit,omitempty"`
 	// 明细表分区的滚动（控制面任务，不参与请求路径）。
-	Partition     *Partition `protobuf:"bytes,11,opt,name=partition,proto3" json:"partition,omitempty"`
+	Partition *Partition `protobuf:"bytes,11,opt,name=partition,proto3" json:"partition,omitempty"`
+	// Redis 键族的生命周期参数（控制面）。见 docs/adr/0011-redis-key-lifecycle.md
+	Bucket        *Bucket `protobuf:"bytes,12,opt,name=bucket,proto3" json:"bucket,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -402,6 +404,90 @@ func (x *App) GetPartition() *Partition {
 	return nil
 }
 
+func (x *App) GetBucket() *Bucket {
+	if x != nil {
+		return x.Bucket
+	}
+	return nil
+}
+
+// Bucket 是分桶键族的生命周期参数。
+//
+// 三个 TTL 分开配，因为它们回答三个不同的问题，且有一个是**正确性参数**：
+//   - key_ttl：桶键与 db 快照的兜底寿命（滑动续期），防的是"Drop 失败留下孤儿键"。
+//   - marker_ttl：幂等标记的寿命。**必须 ≥ 调用方最长重试窗口**，否则同键重放会
+//     二次扣桶额度（不超卖，但少卖，靠回收时 lq 挡）。这是唯一一个"配错会变语义"的。
+//   - gate_ttl：闸门的兜底寿命。gate 只该存在"一次编辑的时长"（edit_budget 15s），
+//     误留一道闸门等于这个锁单在 gate_ttl 内全部 503，所以它必须短。
+type Bucket struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	KeyTtl    *durationpb.Duration   `protobuf:"bytes,1,opt,name=key_ttl,json=keyTtl,proto3" json:"key_ttl,omitempty"`
+	MarkerTtl *durationpb.Duration   `protobuf:"bytes,2,opt,name=marker_ttl,json=markerTtl,proto3" json:"marker_ttl,omitempty"`
+	GateTtl   *durationpb.Duration   `protobuf:"bytes,3,opt,name=gate_ttl,json=gateTtl,proto3" json:"gate_ttl,omitempty"`
+	// 孤儿键巡检：按 lock_order 的终态回收"Drop 没删干净"的键族。
+	Orphan        *Bucket_Orphan `protobuf:"bytes,4,opt,name=orphan,proto3" json:"orphan,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Bucket) Reset() {
+	*x = Bucket{}
+	mi := &file_conf_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Bucket) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Bucket) ProtoMessage() {}
+
+func (x *Bucket) ProtoReflect() protoreflect.Message {
+	mi := &file_conf_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Bucket.ProtoReflect.Descriptor instead.
+func (*Bucket) Descriptor() ([]byte, []int) {
+	return file_conf_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *Bucket) GetKeyTtl() *durationpb.Duration {
+	if x != nil {
+		return x.KeyTtl
+	}
+	return nil
+}
+
+func (x *Bucket) GetMarkerTtl() *durationpb.Duration {
+	if x != nil {
+		return x.MarkerTtl
+	}
+	return nil
+}
+
+func (x *Bucket) GetGateTtl() *durationpb.Duration {
+	if x != nil {
+		return x.GateTtl
+	}
+	return nil
+}
+
+func (x *Bucket) GetOrphan() *Bucket_Orphan {
+	if x != nil {
+		return x.Orphan
+	}
+	return nil
+}
+
 // Partition 是"明细表月分区自动滚动"的配置。
 // 之所以放在 app 下而不是 data 下：它是一段后台 loop（控制面），不是存储配置。
 type Partition struct {
@@ -423,7 +509,7 @@ type Partition struct {
 
 func (x *Partition) Reset() {
 	*x = Partition{}
-	mi := &file_conf_proto_msgTypes[5]
+	mi := &file_conf_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -435,7 +521,7 @@ func (x *Partition) String() string {
 func (*Partition) ProtoMessage() {}
 
 func (x *Partition) ProtoReflect() protoreflect.Message {
-	mi := &file_conf_proto_msgTypes[5]
+	mi := &file_conf_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -448,7 +534,7 @@ func (x *Partition) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Partition.ProtoReflect.Descriptor instead.
 func (*Partition) Descriptor() ([]byte, []int) {
-	return file_conf_proto_rawDescGZIP(), []int{5}
+	return file_conf_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *Partition) GetEnabled() bool {
@@ -507,7 +593,7 @@ type Observability_Trace struct {
 
 func (x *Observability_Trace) Reset() {
 	*x = Observability_Trace{}
-	mi := &file_conf_proto_msgTypes[6]
+	mi := &file_conf_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -519,7 +605,7 @@ func (x *Observability_Trace) String() string {
 func (*Observability_Trace) ProtoMessage() {}
 
 func (x *Observability_Trace) ProtoReflect() protoreflect.Message {
-	mi := &file_conf_proto_msgTypes[6]
+	mi := &file_conf_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -567,7 +653,7 @@ type Server_HTTP struct {
 
 func (x *Server_HTTP) Reset() {
 	*x = Server_HTTP{}
-	mi := &file_conf_proto_msgTypes[7]
+	mi := &file_conf_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -579,7 +665,7 @@ func (x *Server_HTTP) String() string {
 func (*Server_HTTP) ProtoMessage() {}
 
 func (x *Server_HTTP) ProtoReflect() protoreflect.Message {
-	mi := &file_conf_proto_msgTypes[7]
+	mi := &file_conf_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -627,7 +713,7 @@ type Server_GRPC struct {
 
 func (x *Server_GRPC) Reset() {
 	*x = Server_GRPC{}
-	mi := &file_conf_proto_msgTypes[8]
+	mi := &file_conf_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -639,7 +725,7 @@ func (x *Server_GRPC) String() string {
 func (*Server_GRPC) ProtoMessage() {}
 
 func (x *Server_GRPC) ProtoReflect() protoreflect.Message {
-	mi := &file_conf_proto_msgTypes[8]
+	mi := &file_conf_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -688,7 +774,7 @@ type Data_Database struct {
 
 func (x *Data_Database) Reset() {
 	*x = Data_Database{}
-	mi := &file_conf_proto_msgTypes[9]
+	mi := &file_conf_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -700,7 +786,7 @@ func (x *Data_Database) String() string {
 func (*Data_Database) ProtoMessage() {}
 
 func (x *Data_Database) ProtoReflect() protoreflect.Message {
-	mi := &file_conf_proto_msgTypes[9]
+	mi := &file_conf_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -747,7 +833,7 @@ type Data_Redis struct {
 
 func (x *Data_Redis) Reset() {
 	*x = Data_Redis{}
-	mi := &file_conf_proto_msgTypes[10]
+	mi := &file_conf_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -759,7 +845,7 @@ func (x *Data_Redis) String() string {
 func (*Data_Redis) ProtoMessage() {}
 
 func (x *Data_Redis) ProtoReflect() protoreflect.Message {
-	mi := &file_conf_proto_msgTypes[10]
+	mi := &file_conf_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -780,6 +866,69 @@ func (x *Data_Redis) GetAddr() string {
 		return x.Addr
 	}
 	return ""
+}
+
+type Bucket_Orphan struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// 默认开：它是"Drop 失败"的唯一止损手段，关掉等于让键只增不减。
+	// 用 disabled 而不是 enabled 就是为了让"没配"= 开（与本文件 disable_request_log 同一个理由）。
+	Disabled bool                 `protobuf:"varint,1,opt,name=disabled,proto3" json:"disabled,omitempty"`
+	Interval *durationpb.Duration `protobuf:"bytes,2,opt,name=interval,proto3" json:"interval,omitempty"`
+	// 每轮最多处理的键族数：巡检是后台任务，不该为了清干净而长时间占住 SCAN 游标。
+	Batch         int32 `protobuf:"varint,3,opt,name=batch,proto3" json:"batch,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Bucket_Orphan) Reset() {
+	*x = Bucket_Orphan{}
+	mi := &file_conf_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Bucket_Orphan) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Bucket_Orphan) ProtoMessage() {}
+
+func (x *Bucket_Orphan) ProtoReflect() protoreflect.Message {
+	mi := &file_conf_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Bucket_Orphan.ProtoReflect.Descriptor instead.
+func (*Bucket_Orphan) Descriptor() ([]byte, []int) {
+	return file_conf_proto_rawDescGZIP(), []int{5, 0}
+}
+
+func (x *Bucket_Orphan) GetDisabled() bool {
+	if x != nil {
+		return x.Disabled
+	}
+	return false
+}
+
+func (x *Bucket_Orphan) GetInterval() *durationpb.Duration {
+	if x != nil {
+		return x.Interval
+	}
+	return nil
+}
+
+func (x *Bucket_Orphan) GetBatch() int32 {
+	if x != nil {
+		return x.Batch
+	}
+	return 0
 }
 
 var File_conf_proto protoreflect.FileDescriptor
@@ -821,7 +970,7 @@ const file_conf_proto_rawDesc = "" +
 	"\x06source\x18\x02 \x01(\tR\x06source\x12\x1b\n" +
 	"\tmax_conns\x18\x03 \x01(\x05R\bmaxConns\x1a\x1b\n" +
 	"\x05Redis\x12\x12\n" +
-	"\x04addr\x18\x01 \x01(\tR\x04addr\"\xf3\x04\n" +
+	"\x04addr\x18\x01 \x01(\tR\x04addr\"\xa3\x05\n" +
 	"\x03App\x12<\n" +
 	"\fquiet_period\x18\x01 \x01(\v2\x19.google.protobuf.DurationR\vquietPeriod\x12\x1d\n" +
 	"\n" +
@@ -836,7 +985,18 @@ const file_conf_proto_rawDesc = "" +
 	"\n" +
 	"rate_limit\x18\n" +
 	" \x01(\x05R\trateLimit\x127\n" +
-	"\tpartition\x18\v \x01(\v2\x19.inventory.conf.PartitionR\tpartition\"\xd2\x01\n" +
+	"\tpartition\x18\v \x01(\v2\x19.inventory.conf.PartitionR\tpartition\x12.\n" +
+	"\x06bucket\x18\f \x01(\v2\x16.inventory.conf.BucketR\x06bucket\"\xd6\x02\n" +
+	"\x06Bucket\x122\n" +
+	"\akey_ttl\x18\x01 \x01(\v2\x19.google.protobuf.DurationR\x06keyTtl\x128\n" +
+	"\n" +
+	"marker_ttl\x18\x02 \x01(\v2\x19.google.protobuf.DurationR\tmarkerTtl\x124\n" +
+	"\bgate_ttl\x18\x03 \x01(\v2\x19.google.protobuf.DurationR\agateTtl\x125\n" +
+	"\x06orphan\x18\x04 \x01(\v2\x1d.inventory.conf.Bucket.OrphanR\x06orphan\x1aq\n" +
+	"\x06Orphan\x12\x1a\n" +
+	"\bdisabled\x18\x01 \x01(\bR\bdisabled\x125\n" +
+	"\binterval\x18\x02 \x01(\v2\x19.google.protobuf.DurationR\binterval\x12\x14\n" +
+	"\x05batch\x18\x03 \x01(\x05R\x05batch\"\xd2\x01\n" +
 	"\tPartition\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12!\n" +
 	"\fahead_months\x18\x02 \x01(\x05R\vaheadMonths\x12#\n" +
@@ -857,47 +1017,55 @@ func file_conf_proto_rawDescGZIP() []byte {
 	return file_conf_proto_rawDescData
 }
 
-var file_conf_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
+var file_conf_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_conf_proto_goTypes = []any{
 	(*Bootstrap)(nil),           // 0: inventory.conf.Bootstrap
 	(*Observability)(nil),       // 1: inventory.conf.Observability
 	(*Server)(nil),              // 2: inventory.conf.Server
 	(*Data)(nil),                // 3: inventory.conf.Data
 	(*App)(nil),                 // 4: inventory.conf.App
-	(*Partition)(nil),           // 5: inventory.conf.Partition
-	(*Observability_Trace)(nil), // 6: inventory.conf.Observability.Trace
-	(*Server_HTTP)(nil),         // 7: inventory.conf.Server.HTTP
-	(*Server_GRPC)(nil),         // 8: inventory.conf.Server.GRPC
-	(*Data_Database)(nil),       // 9: inventory.conf.Data.Database
-	(*Data_Redis)(nil),          // 10: inventory.conf.Data.Redis
-	(*durationpb.Duration)(nil), // 11: google.protobuf.Duration
+	(*Bucket)(nil),              // 5: inventory.conf.Bucket
+	(*Partition)(nil),           // 6: inventory.conf.Partition
+	(*Observability_Trace)(nil), // 7: inventory.conf.Observability.Trace
+	(*Server_HTTP)(nil),         // 8: inventory.conf.Server.HTTP
+	(*Server_GRPC)(nil),         // 9: inventory.conf.Server.GRPC
+	(*Data_Database)(nil),       // 10: inventory.conf.Data.Database
+	(*Data_Redis)(nil),          // 11: inventory.conf.Data.Redis
+	(*Bucket_Orphan)(nil),       // 12: inventory.conf.Bucket.Orphan
+	(*durationpb.Duration)(nil), // 13: google.protobuf.Duration
 }
 var file_conf_proto_depIdxs = []int32{
 	2,  // 0: inventory.conf.Bootstrap.server:type_name -> inventory.conf.Server
 	3,  // 1: inventory.conf.Bootstrap.data:type_name -> inventory.conf.Data
 	4,  // 2: inventory.conf.Bootstrap.app:type_name -> inventory.conf.App
 	1,  // 3: inventory.conf.Bootstrap.observability:type_name -> inventory.conf.Observability
-	6,  // 4: inventory.conf.Observability.trace:type_name -> inventory.conf.Observability.Trace
-	7,  // 5: inventory.conf.Server.http:type_name -> inventory.conf.Server.HTTP
-	8,  // 6: inventory.conf.Server.grpc:type_name -> inventory.conf.Server.GRPC
-	9,  // 7: inventory.conf.Data.database:type_name -> inventory.conf.Data.Database
-	10, // 8: inventory.conf.Data.redis:type_name -> inventory.conf.Data.Redis
-	11, // 9: inventory.conf.App.quiet_period:type_name -> google.protobuf.Duration
-	11, // 10: inventory.conf.App.batch_window:type_name -> google.protobuf.Duration
-	11, // 11: inventory.conf.App.settle_interval:type_name -> google.protobuf.Duration
-	11, // 12: inventory.conf.App.plan_interval:type_name -> google.protobuf.Duration
-	11, // 13: inventory.conf.App.reconcile_interval:type_name -> google.protobuf.Duration
-	11, // 14: inventory.conf.App.reclaim_interval:type_name -> google.protobuf.Duration
-	11, // 15: inventory.conf.App.request_timeout:type_name -> google.protobuf.Duration
-	5,  // 16: inventory.conf.App.partition:type_name -> inventory.conf.Partition
-	11, // 17: inventory.conf.Partition.interval:type_name -> google.protobuf.Duration
-	11, // 18: inventory.conf.Server.HTTP.timeout:type_name -> google.protobuf.Duration
-	11, // 19: inventory.conf.Server.GRPC.timeout:type_name -> google.protobuf.Duration
-	20, // [20:20] is the sub-list for method output_type
-	20, // [20:20] is the sub-list for method input_type
-	20, // [20:20] is the sub-list for extension type_name
-	20, // [20:20] is the sub-list for extension extendee
-	0,  // [0:20] is the sub-list for field type_name
+	7,  // 4: inventory.conf.Observability.trace:type_name -> inventory.conf.Observability.Trace
+	8,  // 5: inventory.conf.Server.http:type_name -> inventory.conf.Server.HTTP
+	9,  // 6: inventory.conf.Server.grpc:type_name -> inventory.conf.Server.GRPC
+	10, // 7: inventory.conf.Data.database:type_name -> inventory.conf.Data.Database
+	11, // 8: inventory.conf.Data.redis:type_name -> inventory.conf.Data.Redis
+	13, // 9: inventory.conf.App.quiet_period:type_name -> google.protobuf.Duration
+	13, // 10: inventory.conf.App.batch_window:type_name -> google.protobuf.Duration
+	13, // 11: inventory.conf.App.settle_interval:type_name -> google.protobuf.Duration
+	13, // 12: inventory.conf.App.plan_interval:type_name -> google.protobuf.Duration
+	13, // 13: inventory.conf.App.reconcile_interval:type_name -> google.protobuf.Duration
+	13, // 14: inventory.conf.App.reclaim_interval:type_name -> google.protobuf.Duration
+	13, // 15: inventory.conf.App.request_timeout:type_name -> google.protobuf.Duration
+	6,  // 16: inventory.conf.App.partition:type_name -> inventory.conf.Partition
+	5,  // 17: inventory.conf.App.bucket:type_name -> inventory.conf.Bucket
+	13, // 18: inventory.conf.Bucket.key_ttl:type_name -> google.protobuf.Duration
+	13, // 19: inventory.conf.Bucket.marker_ttl:type_name -> google.protobuf.Duration
+	13, // 20: inventory.conf.Bucket.gate_ttl:type_name -> google.protobuf.Duration
+	12, // 21: inventory.conf.Bucket.orphan:type_name -> inventory.conf.Bucket.Orphan
+	13, // 22: inventory.conf.Partition.interval:type_name -> google.protobuf.Duration
+	13, // 23: inventory.conf.Server.HTTP.timeout:type_name -> google.protobuf.Duration
+	13, // 24: inventory.conf.Server.GRPC.timeout:type_name -> google.protobuf.Duration
+	13, // 25: inventory.conf.Bucket.Orphan.interval:type_name -> google.protobuf.Duration
+	26, // [26:26] is the sub-list for method output_type
+	26, // [26:26] is the sub-list for method input_type
+	26, // [26:26] is the sub-list for extension type_name
+	26, // [26:26] is the sub-list for extension extendee
+	0,  // [0:26] is the sub-list for field type_name
 }
 
 func init() { file_conf_proto_init() }
@@ -911,7 +1079,7 @@ func file_conf_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_conf_proto_rawDesc), len(file_conf_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   11,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

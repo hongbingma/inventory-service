@@ -87,6 +87,33 @@ message App {
   int32 rate_limit = 10;
   // 明细表分区的滚动（控制面任务，不参与请求路径）。
   Partition partition = 11;
+  // Redis 键族的生命周期参数（控制面）。见 docs/adr/0011-redis-key-lifecycle.md
+  Bucket bucket = 12;
+}
+
+// Bucket 是分桶键族的生命周期参数。
+//
+// 三个 TTL 分开配，因为它们回答三个不同的问题，且有一个是**正确性参数**：
+//   - key_ttl：桶键与 db 快照的兜底寿命（滑动续期），防的是"Drop 失败留下孤儿键"。
+//   - marker_ttl：幂等标记的寿命。**必须 ≥ 调用方最长重试窗口**，否则同键重放会
+//     二次扣桶额度（不超卖，但少卖，靠回收时 lq 挡）。这是唯一一个"配错会变语义"的。
+//   - gate_ttl：闸门的兜底寿命。gate 只该存在"一次编辑的时长"（edit_budget 15s），
+//     误留一道闸门等于这个锁单在 gate_ttl 内全部 503，所以它必须短。
+message Bucket {
+  google.protobuf.Duration key_ttl = 1;
+  google.protobuf.Duration marker_ttl = 2;
+  google.protobuf.Duration gate_ttl = 3;
+  // 孤儿键巡检：按 lock_order 的终态回收"Drop 没删干净"的键族。
+  Orphan orphan = 4;
+
+  message Orphan {
+    // 默认开：它是"Drop 失败"的唯一止损手段，关掉等于让键只增不减。
+    // 用 disabled 而不是 enabled 就是为了让"没配"= 开（与本文件 disable_request_log 同一个理由）。
+    bool disabled = 1;
+    google.protobuf.Duration interval = 2;
+    // 每轮最多处理的键族数：巡检是后台任务，不该为了清干净而长时间占住 SCAN 游标。
+    int32 batch = 3;
+  }
 }
 
 // Partition 是"明细表月分区自动滚动"的配置。

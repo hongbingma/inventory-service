@@ -40,8 +40,9 @@ test: ## 单元测试（无需外部依赖的部分）
 
 # 分区 janitor 需要真库（它做 DDL）。缺 DSN 时集成用例自动 skip，所以 CI 的单元层不受影响。
 DSN ?=
-test-integration: ## 需要真库的集成测试（分区 janitor + 事务 savepoint）：make test-integration DSN=postgresql://postgres@/inventory_test?host=/tmp/invpg
-	INVENTORY_TEST_DSN="$(DSN)" $(GO) test -tags $(TAGS) -count=1 -v ./internal/maintenance/ ./internal/data/
+REDIS ?=
+test-integration: ## 需要真依赖的集成测试（分区 janitor / 事务 savepoint / Redis 键 TTL 与孤儿巡检）：make test-integration DSN=postgresql://... REDIS=127.0.0.1:6379
+	INVENTORY_TEST_DSN="$(DSN)" INVENTORY_TEST_REDIS="$(REDIS)" $(GO) test -tags $(TAGS) -count=1 -v ./internal/maintenance/ ./internal/data/...
 
 test-http: ## HTTP 契约冒烟（需要 PG + Redis + 已启动的服务）
 	./test/http/smoke.sh

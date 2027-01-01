@@ -30,9 +30,60 @@ import (
 var scriptFS embed.FS
 
 const (
-	defaultMarkerTTL = 24 * time.Hour
-	keyPrefix        = "inv:"
+	// defaultKeyTTL 是桶键与 db 快照的兜底寿命。它远长于一个锁单的实际存活时间
+	// （分钟到小时级），存在的唯一目的是"Drop 失败时不要留下永久键"——
+	// 之前这套键没有 TTL，所有 Drop 失败分支都只是 WARN 一句就继续，孤儿键只增不减。
+	defaultKeyTTL = 168 * time.Hour
+	// defaultMarkerTTL 是幂等标记的寿命，**必须 ≥ 调用方最长重试窗口**。
+	// 它同时是 Redis 键数量的主要来源：10k TPS 下 24h 是 8.6 亿个键，300s 是 300 万。
+	defaultMarkerTTL = 300 * time.Second
+	// defaultGateTTL 是闸门的兜底寿命。闸门只该存在"一次编辑的时长"（edit_budget 15s），
+	// 误留一道闸门 = 这个锁单在 gate_ttl 内全部 503，所以它是三者里最短的。
+	defaultGateTTL = 60 * time.Second
+
+	keyPrefix = "inv:"
 )
+
+// Options 是三个 TTL，分开配是因为它们回答三个不同的问题（见 docs/adr/0011）。
+type Options struct {
+	KeyTTL    time.Duration // 桶键与 db 快照：滑动续期，防孤儿
+	MarkerTTL time.Duration // 幂等标记：必须 ≥ 调用方最长重试窗口
+	GateTTL   time.Duration // 闸门：deadman，必须短
+}
+
+func (o Options) withDefaults() Options {
+	if o.KeyTTL <= 0 {
+		o.KeyTTL = defaultKeyTTL
+	}
+	if o.MarkerTTL <= 0 {
+		o.MarkerTTL = defaultMarkerTTL
+	}
+	if o.GateTTL <= 0 {
+		o.GateTTL = defaultGateTTL
+	}
+	return o
+}
+
+// Warnings 返回"能配但会变坏"的组合，由调用方在启动时打成日志。
+//
+// 不直接拒绝启动：这三项都是运维可调参数，把自己变成启动门槛的代价大于收益；
+// 但 marker_ttl 配短是**语义级错误**（不只是性能），必须让它响一声。
+func (o Options) Warnings() []string {
+	// 先补默认值再判：调用方把 marker_ttl 留空（= 用默认）不该被报成"配短了"。
+	o = o.withDefaults()
+	var out []string
+	if o.MarkerTTL < 300*time.Second {
+		out = append(out, "marker_ttl("+o.MarkerTTL.String()+") 短于调用方最长重试窗口(5m0s)："+
+			"同一 request-no 的重放可能二次扣桶额度（不超卖，但少卖）")
+	}
+	if o.GateTTL > 5*time.Minute {
+		out = append(out, "gate_ttl("+o.GateTTL.String()+") 过长：误留一道闸门会让该锁单在这段时间内全部 BUCKET_CLOSED")
+	}
+	if o.KeyTTL < o.MarkerTTL {
+		out = append(out, "key_ttl("+o.KeyTTL.String()+") 短于 marker_ttl("+o.MarkerTTL.String()+"）：桶已过期而标记还在，重放会拿到重建前的旧余量")
+	}
+	return out
+}
 
 // Bucket 实现 biz.BucketStore。rdb 为 nil 时表示"只用 DB 路径"，
 // 所有方法都退化成"不可用"，由 biz 决定是否走 DB。
@@ -41,7 +92,9 @@ type Bucket struct {
 	init      *redis.Script
 	deduct    *redis.Script
 	rebuild   *redis.Script
+	keyTTL    time.Duration
 	markerTTL time.Duration
+	gateTTL   time.Duration
 }
 
 // NewStore 返回 biz.BucketStore 接口形式。
@@ -49,18 +102,19 @@ type Bucket struct {
 // rdb 为 nil（未配置 Redis，只走 DB 路径）时必须返回 **nil 接口**，
 // 而不是 typed-nil：后者装进接口后 u.buckets != nil 成立，
 // 请求会打到 nil 指针上 panic。这是接口判空最容易被踩穿的地方。
-func NewStore(rdb redis.UniversalClient) (biz.BucketStore, error) {
-	b, err := NewBucket(rdb)
+func NewStore(rdb redis.UniversalClient, opt Options) (biz.BucketStore, error) {
+	b, err := NewBucket(rdb, opt)
 	if err != nil || b == nil {
 		return nil, err
 	}
 	return b, nil
 }
 
-func NewBucket(rdb redis.UniversalClient) (*Bucket, error) {
+func NewBucket(rdb redis.UniversalClient, opt Options) (*Bucket, error) {
 	if rdb == nil {
 		return nil, nil
 	}
+	opt = opt.withDefaults()
 	read := func(name string) (string, error) {
 		src, err := scriptFS.ReadFile(name)
 		if err != nil {
@@ -85,7 +139,9 @@ func NewBucket(rdb redis.UniversalClient) (*Bucket, error) {
 		init:      redis.NewScript(initSrc),
 		deduct:    redis.NewScript(deductSrc),
 		rebuild:   redis.NewScript(rebuildSrc),
-		markerTTL: defaultMarkerTTL,
+		keyTTL:    opt.KeyTTL,
+		markerTTL: opt.MarkerTTL,
+		gateTTL:   opt.GateTTL,
 	}, nil
 }
 
@@ -121,7 +177,7 @@ func gateKey(lockOrderID int64) string {
 // SetGate 关上闸门（编辑库存/强制收口前调用）。新请求立刻被挡回去，
 // 已经进了批次或在途的插入不受影响，仍由 DB 侧的 FOR UPDATE 收口。
 func (b *Bucket) SetGate(ctx context.Context, lockOrderID int64) error {
-	if err := b.rdb.Set(ctx, gateKey(lockOrderID), 1, b.markerTTL).Err(); err != nil {
+	if err := b.rdb.Set(ctx, gateKey(lockOrderID), 1, b.gateTTL).Err(); err != nil {
 		return fmt.Errorf("%w: set gate: %v", biz.ErrBucketUnavailable, err)
 	}
 	return nil
@@ -147,7 +203,8 @@ func (b *Bucket) Init(ctx context.Context, lockOrderID int64, caps []int64, dbSe
 		args[i] = c
 	}
 	keys = append(keys, dbKey(lockOrderID), gateKey(lockOrderID))
-	args = append(args, dbSellable)
+	// 最后一个 ARGV 固定是桶键 TTL（秒）：两个脚本都用 ARGV[#ARGV] 取它。
+	args = append(args, dbSellable, int(b.keyTTL.Seconds()))
 	n, err := b.init.Run(ctx, b.rdb, keys, args...).Int()
 	if err != nil {
 		return 0, fmt.Errorf("%w: init: %v", biz.ErrBucketUnavailable, err)
@@ -166,7 +223,7 @@ func (b *Bucket) Rebuild(ctx context.Context, lockOrderID int64, caps []int64, d
 		args[i] = c
 	}
 	keys = append(keys, dbKey(lockOrderID), gateKey(lockOrderID))
-	args = append(args, dbSellable)
+	args = append(args, dbSellable, int(b.keyTTL.Seconds()))
 	n, err := b.rebuild.Run(ctx, b.rdb, keys, args...).Int()
 	if err != nil {
 		return 0, fmt.Errorf("%w: rebuild: %v", biz.ErrBucketUnavailable, err)
@@ -177,7 +234,7 @@ func (b *Bucket) Rebuild(ctx context.Context, lockOrderID int64, caps []int64, d
 // SetDBSellable 刷新 db 可卖量快照。任何改动 sq 或 lq 的管理动作在提交后调它，
 // 保证桶路径算出的"全局剩余"不落后于 DB 事实。
 func (b *Bucket) SetDBSellable(ctx context.Context, lockOrderID int64, dbSellable int64) error {
-	if err := b.rdb.Set(ctx, dbKey(lockOrderID), dbSellable, b.markerTTL).Err(); err != nil {
+	if err := b.rdb.Set(ctx, dbKey(lockOrderID), dbSellable, b.keyTTL).Err(); err != nil {
 		return fmt.Errorf("%w: set db snapshot: %v", biz.ErrBucketUnavailable, err)
 	}
 	return nil
@@ -210,7 +267,8 @@ func (b *Bucket) Admit(ctx context.Context, req biz.BucketRequest) (biz.BucketRe
 	// 用 KEYS[#KEYS-1] 取快照，顺序写死。
 	keys = append(keys, dbKey(req.LockOrderID), gateKey(req.LockOrderID))
 
-	raw, err := b.deduct.Run(ctx, b.rdb, keys, req.Quantity, int(b.markerTTL.Seconds())).Result()
+	// ARGV: 1=数量, 2=标记 TTL, 3=桶键 TTL（每次扣减都续期，活跃锁单永不过期）
+	raw, err := b.deduct.Run(ctx, b.rdb, keys, req.Quantity, int(b.markerTTL.Seconds()), int(b.keyTTL.Seconds())).Result()
 	if err != nil {
 		// Redis 超时/断连：脚本可能已经执行、回执丢了 —— 这是"结局未知"，
 		// 绝不能当失败（调用方会用同一个 request-no 重试，标记保证不会多扣）。
@@ -267,19 +325,20 @@ func (b *Bucket) Drop(ctx context.Context, lockOrderID int64) error {
 	if err := b.rdb.Del(ctx, dbKey(lockOrderID), gateKey(lockOrderID)).Err(); err != nil {
 		return fmt.Errorf("%w: del db snapshot/gate: %v", biz.ErrBucketUnavailable, err)
 	}
-	return b.scanDel(ctx, keyPrefix+tag(lockOrderID)+":b*")
+	return scanDel(ctx, b.rdb, keyPrefix+tag(lockOrderID)+":b*")
 }
 
-func (b *Bucket) scanDel(ctx context.Context, pattern string) error {
+// scanDel 是 SCAN+DEL 的通用实现（Drop 用它删桶，DropFamily 用它删整族）。
+func scanDel(ctx context.Context, rdb redis.UniversalClient, pattern string) error {
 	var cursor uint64
 	for {
-		keys, next, err := b.rdb.Scan(ctx, cursor, pattern, 100).Result()
+		keys, next, err := rdb.Scan(ctx, cursor, pattern, 100).Result()
 		if err != nil {
-			return fmt.Errorf("%w: scan: %v", biz.ErrBucketUnavailable, err)
+			return scanError("scan "+pattern, err)
 		}
 		if len(keys) > 0 {
-			if err = b.rdb.Del(ctx, keys...).Err(); err != nil {
-				return fmt.Errorf("%w: del: %v", biz.ErrBucketUnavailable, err)
+			if err = rdb.Del(ctx, keys...).Err(); err != nil {
+				return scanError("del "+pattern, err)
 			}
 		}
 		if next == 0 {

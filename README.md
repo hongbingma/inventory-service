@@ -36,15 +36,43 @@
 
 ### 3.1 分桶原子扣减
 
-一份 200 万的库存切成 10 个桶，每桶 20 万额度落在 Redis：
+一次划拨（`lock_order`）把额度切成 N 个桶，每桶一份余量落在 Redis。一个锁单的四类键带**同一个
+hash tag** `{ld<id>}`，保证跨桶原子扣减能在单条 Lua、单 slot 内完成：
 
 ```
-inventory:{id}:bucket:{i}      → lq（本桶剩余可扣）
-inventory:{id}:closed_buckets  → set（已关闭、不再接收新扣减的桶）
+inv:{ld<id>}:b<idx>     → 本桶剩余可扣
+inv:{ld<id>}:db         → DB 可卖量快照（sq-lq），把"桶余"折成对外全局剩余
+inv:{ld<id>}:gate       → 存在即拒新扣减（编辑库存/收拢时先关闸）
+inv:{ld<id>}:r:<reqNo>  → 幂等标记 "bucketIdx|totalAfter|dbSellable"
 ```
 
-扣减走一段 Lua：判断桶是否关闭 → 判断余额是否够 → 扣减 → 写明细队列，全部在脚本内完成，
+扣减走一段 Lua：判闸门 → 查幂等标记 → 取 db 快照 → 跨桶求和 → 逐个扣减 → 写标记，全部在脚本内完成，
 因此"读到的余额"与"扣掉的余额"之间没有任何窗口。DB 侧行锁竞争被彻底绕开。
+
+代价是**单锁单的 TPS 被单 slot 限住**（约 2–4 万/s）；但热点在 SKU 维度，不同 SKU 的锁单落到不同 slot，
+横向仍可扩。
+
+### 3.1.1 键族的生命周期：三个 TTL + 终态巡检
+
+Redis 里唯一会"只增不减"的东西是键，所以每一族都给了明确终点（[ADR-0011](docs/adr/0011-redis-key-lifecycle.md)）：
+
+| 键 | TTL | 死亡方式 |
+| --- | --- | --- |
+| `b<idx>` / `db` | `key_ttl`（默认 7 天，**每次扣减滑动续期**） | `Drop`（回收/编辑/交接/收拢）或过期 |
+| `r:<reqNo>` | `marker_ttl`（默认 **300s**） | 过期（`Drop` 故意不删：桶没了，但"谁扣过"必须记得） |
+| `gate` | `gate_ttl`（默认 **60s**） | 过期、`OpenGate`、建桶/重建、`Drop` |
+
+两个数字的选择值得单独说：
+
+- **`marker_ttl` = 300s，因为标记的约束是"≥ 调用方最长重试窗口"，不是"越长越安全"。** 它同时是键数的大头：
+  10k TPS × 24h = 8.6 亿个键（Redis 直接爆），× 300s = 300 万个。短于窗口的重放会二次扣桶额度 ——
+  不超卖，但少卖，最终被回收时的 `lq` 挡掉。
+- **`gate_ttl` 必须短。** 闸门的语义寿命是"一次编辑的时长"（15s 预算）；之前它和标记共用 24h，
+  一次"忘了开闸"就变成这个锁单 24 小时全部 `BUCKET_CLOSED`。
+
+TTL 是安全网（"最终会消失"），**终态巡检是止损**：进程内每轮按 `lock_order.status` 判定，
+`reclaimed(2)` 或查不到的键族直接清掉，`active(1)`/`closed(0)` 原样保留；用事务级 advisory lock 选主，
+每轮有界（`batch`），扫不完下一轮继续。`DropFamily` 比 `Drop` 多删幂等标记 —— 终态锁单的键是纯垃圾。
 
 ### 3.2 同步扣减 + 异步记账
 
@@ -322,8 +350,8 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
 
 | 层 | 命令 | 覆盖 |
 | --- | --- | --- |
-| 单元 | `make test` | 合批、桶脚本参数、错误映射、日志脱敏、参数校验（注解生效 + 20 个 RPC 零值必拒 + 嵌套路径）、压测工具解析与泄漏判定、分区边界解析与滚动计划 |
-| 集成 | `make test-integration` | 分区 janitor 连真库：边界接续、幂等、default 告警、DETACH、单实例互斥、无空洞路由；事务 savepoint：坏的一条只回滚自己 |
+| 单元 | `make test` | 合批、桶脚本参数、错误映射、日志脱敏、参数校验（注解生效 + 20 个 RPC 零值必拒 + 嵌套路径）、压测工具解析与泄漏判定、分区边界解析与滚动计划、孤儿巡检判断逻辑（只删终态/不存在、batch 截断、SCAN 重复、单条失败不中断） |
+| 集成 | `make test-integration` | 分区 janitor 连真库：边界接续、幂等、default 告警、DETACH、单实例互斥、无空洞路由；事务 savepoint：坏的一条只回滚自己；Redis 连真实例：建桶带 TTL、扣减滑动续期、标记/闸门各用自己的 TTL、`Drop` 保标记而 `DropFamily` 删干净；锁单状态查询 SQL |
 | 静态 | `make check` | 文档与 proto 一致性（错误码目录 + openapi 生成物未漂）、gofmt、`go vet` |
 | 契约 | `make test-http` | 159 项 HTTP 断言：主链路、幂等、锁单生命周期、静默期、错误码、查询、参数校验（`VALIDATOR` 的 `field`/`hint`） |
 | 容量 | `make load` / `make soak` | 吞吐/分位、reason 分布、收尾对账、泄漏判定（退出码 2/3 可进 CI） |
@@ -337,6 +365,10 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
   不选社区 AOT 生成器（`protoc-gen-easyvalidate`）的理由不是性能，而是"生成器进构建链"的耦合风险与 v0.2.x 的成熟度；
   注解是两家共同资产，将来要换只改适配器一个函数。见 [ADR-0010](docs/adr/0010-validation-in-proto.md)。
 - **不引入 grpc-gateway**：kratos 自带 protojson HTTP 编解码，少一层转换。
+- **Redis 键用"三个 TTL + 终态巡检"两套机制收尾**（v0.0.8 起）：TTL 保证"最终会消失"，巡检保证"收敛得快"。
+  之前桶键永久、`Drop` 失败只 WARN 一句，孤儿键只增不减；`marker_ttl` 从 24h 收到 300s 不是省内存的顺手之劳，
+  而是"10k TPS × 24h = 8.6 亿个键"这个算术逼出来的。代价是"`marker_ttl` 必须 ≥ 调用方重试窗口"变成一条
+  无法由代码强制的运维约束（启动只 WARN）。见 [ADR-0011](docs/adr/0011-redis-key-lifecycle.md)。
 - **单机验证口径**：服务、PG、Redis、压测工具同机，容量数字偏保守；未做多机、跨 AZ 验证。
 - **观测栈边界**：未含 cAdvisor / node_exporter，宿主与容器资源指标不在看板内；Promtail 可由 Grafana Alloy 接替。
 - **对外只暴露一个数量 `sq`**：`wq / oq / lq` 是内部记账结构，商户接口一个都不吐，`AdjustInventory` 也只收绝对值。

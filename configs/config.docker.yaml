@@ -56,6 +56,26 @@ app:
     # 注意：protojson 的 Duration 只接受 "s" 结尾的秒数（"1h" 会解析失败），1 小时写 3600s。
     interval: "3600s"
 
+  # Redis 键族的生命周期（控制面）。三个 TTL 分开配，因为它们回答三个不同问题：
+  # 见 docs/adr/0011-redis-key-lifecycle.md
+  bucket:
+    # 桶键与 db 快照的兜底寿命（滑动续期：扣一次续一次）。
+    # 它不是"锁单寿命"，而是"Drop 失败了也别变成永久孤儿"的安全网。
+    key_ttl: "604800s"     # 7 天（protojson 的 Duration 只认秒，写 "168h" 会解析失败）
+    # 幂等标记寿命。**必须 ≥ 调用方最长重试窗口**（本项目定为 300s），否则同键重放
+    # 会二次扣桶额度（不超卖，但少卖）。它也是 Redis 键数量的大头：
+    # 10k TPS 下 24h≈8.6 亿个键，300s≈300 万个。
+    marker_ttl: "300s"
+    # 闸门 deadman。gate 只该存在"一次编辑的时长"（edit_budget 15s），
+    # 误留一道闸门 = 该锁单在这段时间内全部 BUCKET_CLOSED，所以它必须短。
+    gate_ttl: "60s"
+    # 孤儿巡检：以 lock_order 终态为准，回收 Drop 失败留下的键族。
+    orphan:
+      disabled: false
+      interval: "3600s"
+      # 每轮最多处理多少个键族：扫不完下一轮继续，TTL 也在兜。
+      batch: 200
+
 # 可观测性：诊断端口在容器内监听 0.0.0.0，由 compose 只 publish 到宿主 127.0.0.1。
 observability:
   metrics_addr: "0.0.0.0:6060"

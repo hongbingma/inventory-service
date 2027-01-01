@@ -43,6 +43,7 @@
 | [0009](adr/0009-deduct-reply-200-only.md) | 扣减成功只回 200 + request_no | 删掉 `remaining`（易变值 + 诱导错误用法）、`path`（内部选路，焊进契约就是破坏性变更）、`quantity`（请求里已有）；幂等重放同样 200；要看剩余只能 `Get` |
 | [0008](adr/0008-collapse-when-buckets-dry.md) | 桶卖空后的收拢回落与售完短路 | 精确可售 = Σ桶余 + (sq-lq)；售完 409 `SOLD_OUT` 且不碰 DB；够卖则收拢（只动 `lq`）关单后走 DB 全额扣；`rebuildOnce` 只接受 Active |
 | [0010](adr/0010-validation-in-proto.md) | 请求形状校验进 proto | 规则写在 `(buf.validate.field)`，新增 `400 VALIDATOR` + `metadata.hint`，与 `INVALID_ARGUMENT` 分工；不用 kratos 的 validate 中间件（会吞 metadata），也不用社区 AOT 生成器（构建链耦合） |
+| [0011](adr/0011-redis-key-lifecycle.md) | Redis 键族的生命周期：三个 TTL + 终态巡检 | `key_ttl`（桶/快照，滑动续期）/`marker_ttl`（幂等标记，必须 ≥ 调用方 300s 重试窗口）/`gate_ttl`（闸门 60s）分开配；桶键不再永久，终态键族由 `lock_order.status` 驱动的巡检回收（advisory lock 选主、有界 batch）；`Drop` 保标记、`DropFamily` 删干净 |
 | [0007](adr/0007-merchant-edit-inventory.md) | 商家改库存：关闸、屏障、结清、再写绝对值 | 新增 `SetInventoryQuantity` 与运营修账分开；顺序是关闸 → flush → 抢行锁 → 结算/摘额度/收尾 → CAS 写 `sq` → 删桶；收口失败必须开闸，否则锁单永久 503；编辑另立 15s 预算 |
 
 ## 生成与校验链路

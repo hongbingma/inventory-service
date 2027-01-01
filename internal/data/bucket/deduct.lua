@@ -5,7 +5,8 @@
 -- KEYS[N+2]    = db 可卖量快照 key（值 = 建桶时的 sq-lq）
 -- KEYS[N+3]    = gate key（存在即"这个锁单正在被收口"，一律拒绝新扣减）
 -- ARGV[1]      = 数量
--- ARGV[2]      = 标记 TTL（秒）
+-- ARGV[2]      = 标记 TTL（秒）：必须 ≥ 调用方最长重试窗口
+-- ARGV[3]      = 桶键 TTL（秒）：每次成功扣减都续期，所以活跃锁单的键永不过期
 --
 -- 返回 {code, totalAfter, bucketIndex, dbSellable}
 --   code  0 = 成功，2 = 同键重放，3 = db 快照缺失（需调用方回填），
@@ -51,6 +52,7 @@ if dbv == nil then
   return {3, 0, 0, 0}
 end
 
+local keyTTL = tonumber(ARGV[3])
 local qty = tonumber(ARGV[1])
 if qty == nil or qty <= 0 then
   return {-2, 0, 0, dbv}
@@ -88,7 +90,8 @@ for i = 1, n do
     take = need
   end
   if take > 0 then
-    redis.call('SET', KEYS[i + 1], per[i] - take)
+    -- 滑动续期：扣一次续一次，所以"没人再动的锁单"才会在 key_ttl 后消失
+    redis.call('SET', KEYS[i + 1], per[i] - take, 'EX', keyTTL)
     need = need - take
     last = i - 1
   end

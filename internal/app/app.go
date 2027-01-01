@@ -21,6 +21,7 @@ import (
 	"github.com/go-kratos/kratos/v3"
 	kgrpc "github.com/go-kratos/kratos/v3/transport/grpc"
 	khttp "github.com/go-kratos/kratos/v3/transport/http"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/hongbingma/inventory-service/internal/biz"
 	"github.com/hongbingma/inventory-service/internal/conf"
@@ -63,8 +64,19 @@ func New(cServer *conf.Server, cData *conf.Data, cApp *conf.App, cObs *conf.Obse
 		return nil, nil, err
 	}
 
+	// 键族 TTL 是运维参数（conf.App.Bucket），三个分开配：key/marker/gate
+	// 回答三个不同的问题，其中一个（marker）配错会改语义。见 docs/adr/0011。
+	bopt := bucket.Options{
+		KeyTTL:    durOf(cApp.GetBucket().GetKeyTtl()),
+		MarkerTTL: durOf(cApp.GetBucket().GetMarkerTtl()),
+		GateTTL:   durOf(cApp.GetBucket().GetGateTtl()),
+	}
+	for _, w := range bopt.Warnings() {
+		logger.Warn("bucket ttl config: " + w)
+	}
+
 	// rdb 为 nil 时返回 nil 接口（而非 typed-nil），biz 靠它判空走纯 DB 路径。
-	store, err := bucket.NewStore(rdb)
+	store, err := bucket.NewStore(rdb, bopt)
 	if err != nil {
 		cleanupData()
 		cleanupRedis()
@@ -93,6 +105,25 @@ func New(cServer *conf.Server, cData *conf.Data, cApp *conf.App, cObs *conf.Obse
 		}, logger, obs.Registry)
 		stopJanitor = jan.Start(context.Background())
 	}
+	// 孤儿键巡检：TTL 是安全网，巡检是止损。以 lock_order 的终态为准，
+	// 回收"Drop 失败"留下的键族；单实例（advisory lock）+ 有界（batch）。
+	var stopReaper func()
+	oc := cApp.GetBucket().GetOrphan()
+	if rdb != nil && !oc.GetDisabled() {
+		rp := maintenance.NewReaper(pool,
+			func(ctx context.Context, cursor uint64, count int64) ([]int64, uint64, error) {
+				return bucket.ScanFamilies(ctx, rdb, cursor, count)
+			},
+			func(ctx context.Context, lockOrderID int64) error {
+				return bucket.DropFamily(ctx, rdb, lockOrderID)
+			},
+			maintenance.OrphanConfig{
+				Interval: durOf(oc.GetInterval()),
+				Batch:    int(oc.GetBatch()),
+			}, logger, obs.Registry)
+		stopReaper = rp.Start(context.Background())
+	}
+
 	svc := service.New(uc)
 	mws := server.NewMiddlewareSet(cApp, cObs, obs, logger)
 
@@ -113,10 +144,22 @@ func New(cServer *conf.Server, cData *conf.Data, cApp *conf.App, cObs *conf.Obse
 		if stopJanitor != nil {
 			stopJanitor()
 		}
+		if stopReaper != nil {
+			stopReaper()
+		}
 		cleanupData() // 内部会 pool.Close()
 		cleanupRedis()
 	}
 	return kapp, cleanup, nil
+}
+
+// durOf 把 proto 的 Duration 折成 time.Duration；nil 返回 0，由下游各自取默认值
+// （默认值只在 data/bucket 与 maintenance 的 withDefaults 里定义一次，避免两处不一致）。
+func durOf(d *durationpb.Duration) time.Duration {
+	if d == nil {
+		return 0
+	}
+	return d.AsDuration()
 }
 
 func newKratosApp(logger *slog.Logger, version string, hs *khttp.Server, gs *kgrpc.Server, diag *observability.DiagServer, stopLoops func()) *kratos.App {
