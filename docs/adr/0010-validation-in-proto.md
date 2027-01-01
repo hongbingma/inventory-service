@@ -110,3 +110,52 @@ kratos 那个中间件的实现是 `errors.BadRequest("VALIDATOR", err.Error()).
   校验器用 `sync.Once` 懒初始化，不拖 readiness。
 - **service 层的 `requireX` 全部删除**，`internal/service/validate.go` 只剩 `editBudget` 一个常量。
   以后想加"形状校验"，写 proto，不要写回 Go。
+
+## v0.0.10 的收尾：biz 层那批同名的也删了
+
+v0.0.7 只清了 service 层那 42 处。**biz 层还留着 23 处同名的形状校验**，长得像这样：
+
+```go
+if cmd.InventoryID <= 0 {
+    return AdjustResult{}, Invalid("inventory_id", "库存 id 必须为正")
+}
+```
+
+它们是死代码，三条理由叠起来：
+
+1. proto 注解是它的超集（`inventory_id` 有 `gt = 0`、`operator` 有 `min_len = 1, max_len = 64`、
+   `target_sq` 有 `gte = 0, lte = 1e9`，`interval_seconds` 有 `gte = 60`）；
+2. `validate.Middleware` 在 handler 之前（`internal/server/chain.go`），非法请求进不了 handler；
+3. 这些 usecase 方法只有 service 那一个调用方（`AdjustInventory`、`SetInventoryQuantity`、`Lock`、
+   `Close`、`Reclaim`、`Reconcile*`、`Merge`、`CreatePlan`、`Deduct`、`Confirm`、`Rollback` 都是）。
+
+它们的代价不是"多几行"，而是**两套真相**：同一个字段非法，走中间件报 `VALIDATOR` + `metadata.hint`，
+走 biz 报 `INVALID_ARGUMENT` 且没有 `hint`；哪天 proto 的规则改了，biz 这边不会跟着变。
+而 `VALIDATOR` 独立成 reason 的全部意义就是"能统计出调用方违约的比例"—— 一旦分裂，统计就不再是单一来源。
+
+### 判据（以后加校验时按这条分）
+
+| 规则类型 | 归谁 | 例子 |
+| --- | --- | --- |
+| 形状：必填、范围、长度、批量条数 | **proto 注解**，中间件拒绝，reason `VALIDATOR` | `quantity` 在 `1..1000000` |
+| 要读库才知道的 | **biz**，`biz.Invalid` → `INVALID_ARGUMENT` | `target_sq` 不能低于已划拨未结算的 `lq` |
+| 跨字段 / 跨单据一致性 | **biz** | `order_no` 与扣减单据不一致；Handoff 的 `id` 与 `request-no` 必须成对 |
+| 内部 API 的入参（没有对应的 proto 规则） | 留在原处当兜底 | batcher 里 `quantity <= 0`（防的是未来新增内部入口，不与 proto 竞争） |
+
+最后一行要解释清楚：**判据不是"可不可达"，而是"会不会和 proto 形成竞争的第二真相"**。
+batcher 是内部攒批入口，它没有 proto 消息对应，那条校验不会顶掉任何 `VALIDATOR`，
+留着是为将来有人从队列/内部任务直接塞入参时有个下限。
+
+### 顺带清掉的三处零引用
+
+用引用计数扫了一遍 `internal/` 与 `cmd/` 的导出符号（740 个定义，零引用 15 个，
+其中 12 个是生成物或接口实现），真正属于代码残留的是三个：
+
+- `Usecase.SettleOnce`：唯一的"结算一次"对外包装，没人调用（对外入口是 `Merge`，它逐单走 `Settle`）。
+- `Usecase.HasBuckets`：它的语义已经被 `Start` 里的 `if u.buckets != nil` 内联，那份"为什么没有 Redis 就不起结算 loop"的解释搬到了调用点。
+- `Usecase.QuietPeriod`：注释写"运维视图用"，但没有任何调用点。
+
+外加一条没人用的 sqlc 查询 `AddInventoryDeltas`（`sqlc/queries/inventory.sql`，会连带把生成物里的方法删掉）。
+
+接口实现不算：`redisHook.DialHook` / `ProcessPipelineHook`（`redis.Hook`）、`pgxTracer` 的几个 hook、
+`codedError.Unwrap`（`errors` 包按接口取）看着零引用，实际都被接口调用，删了会编译不过或功能失效。

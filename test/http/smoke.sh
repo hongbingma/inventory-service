@@ -422,6 +422,32 @@ eq "recycle inventory_id<0 -> 400" "$(status_of "$r")" 400
 has "metadata.field=inventory_id" "$(body_of "$r")" '"field":"inventory_id"'
 has "metadata.hint=int64.gte" "$(body_of "$r")" '"hint":"int64.gte"'
 
+# 编辑库存/调整这两条的形状规则从 biz 挪到了 proto（v0.0.10 删掉 biz 那 23 处重复校验），
+# 这里钉住"挪走之后仍然挡得住"，而且挡下来的 reason 只有一种。
+r=$(http POST "/api/v1/inventory/$EID/quantity" '{"targetSq":-1,"operator":"smoke","reason":"负数"}' -H "x-request-no: v-sq-$RUN")
+eq "set quantity 负数 -> 400" "$(status_of "$r")" 400
+has "reason=VALIDATOR（不是 INVALID_ARGUMENT）" "$(body_of "$r")" VALIDATOR
+has "metadata.field=target_sq" "$(body_of "$r")" '"field":"target_sq"'
+no_has "没有第二种 reason 冒出来" "$(body_of "$r")" INVALID_ARGUMENT
+
+r=$(http POST "/api/v1/inventory/$EID/quantity" '{"targetSq":1,"operator":"","reason":"空操作人"}' -H "x-request-no: v-op-$RUN")
+eq "set quantity 空 operator -> 400" "$(status_of "$r")" 400
+has "metadata.field=operator" "$(body_of "$r")" '"field":"operator"'
+has "metadata.hint=string.min_len" "$(body_of "$r")" '"hint":"string.min_len"'
+
+r=$(http POST /api/v1/inventory/adjust "{\"inventoryId\":$EID,\"targetSq\":-1,\"operator\":\"smoke\",\"reason\":\"负数\"}" -H "x-request-no: v-adj-$RUN")
+eq "adjust 负数 -> 400" "$(status_of "$r")" 400
+has "reason=VALIDATOR" "$(body_of "$r")" VALIDATOR
+has "metadata.field=target_sq" "$(body_of "$r")" '"field":"target_sq"'
+
+r=$(http POST /api/v1/inventory/lock "{\"inventoryId\":$EID,\"lockQuantity\":0,\"bucketSize\":5}" -H "x-request-no: v-lock-$RUN")
+eq "lock 划拨 0 件 -> 400" "$(status_of "$r")" 400
+has "metadata.field=lock_quantity" "$(body_of "$r")" '"field":"lock_quantity"'
+
+r=$(http POST "/api/v1/inventory/0/reconcile" '{}')
+eq "reconcile 库存 0 -> 400" "$(status_of "$r")" 400
+has "metadata.field=inventory_id" "$(body_of "$r")" '"field":"inventory_id"'
+
 # 不能错杀：边界内的合法请求照旧放行（这一条比上面几条更重要）
 r=$(http POST /api/v1/inventory "{\"tenantId\":$TID,\"skuId\":$((SKU+1)),\"warehouseId\":1,\"sq\":0}" -H "x-request-no: v-ok-$RUN")
 eq "sq=0 是合法值（下架）-> 200" "$(status_of "$r")" 200

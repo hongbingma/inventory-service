@@ -469,6 +469,9 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
   `inventory_lock_topup_quantity`；删除 `collapse.go`；大单收敛成三种情况（不够 / DB 够走 DB / 全搬再走桶）。
   补 4 个端到端用例（真 PG + 真 Redis）：10+10 扣 15、1+1 扣 2、连扣 5 笔验恒等式、自动补量补满回水位。
   热路径 A/B（20 并发 8s，桶余充足不触发补量）：2170/2103（v0.0.8）对 2080/2049（本版），组内差 2~4% 属数据膨胀漂移。
+- `v0.0.10` — 校验收尾：删掉 biz 层 23 处与 proto 注解重复的形状校验（v0.0.7 只清了 service 层那 42 处），
+  同一个字段非法不再出现 `VALIDATOR` / `INVALID_ARGUMENT` 两种 reason；顺带删三个零引用导出方法
+  （`SettleOnce` / `HasBuckets` / `QuietPeriod`）与一条没人用的 sqlc 查询。判据写进 ADR-0010。
 
 ## 文档
 
