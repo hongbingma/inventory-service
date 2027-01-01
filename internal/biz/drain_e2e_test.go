@@ -45,7 +45,9 @@ func drainHarness(t *testing.T) (*biz.Usecase, redis.UniversalClient, *pgxpool.P
 	}
 	t.Cleanup(cleanup)
 
-	rdb := redis.NewClient(&redis.Options{Addr: addr})
+	// 与 topup 用例同一个库（DB 1）：bucket 包的键族用例在 DB 0 上 FlushDB，
+	// 两个包并行跑时会把这里写的在途计数清掉。见 topup_e2e_test.go 的 testRedisDB。
+	rdb := redis.NewClient(&redis.Options{Addr: addr, DB: testRedisDB})
 	t.Cleanup(func() { _ = rdb.Close() })
 	store, err := bucket.NewStore(rdb, bucket.Options{InflightTTL: 90 * time.Second})
 	if err != nil {

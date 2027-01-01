@@ -26,6 +26,14 @@ import (
 // 自动补量在这里被关掉（Topup.Disabled=true），只留大单兜底：
 // 旁路补量是异步 goroutine，断言它会让用例变脆；它的判定逻辑由 topup_test.go 的单测钉住。
 
+// testRedisDB 让 biz 的端到端用例独占一个 Redis 库。
+//
+// 为什么必须分开：`internal/data/bucket` 的键族用例每条都 `FlushDB`（它测的就是键生命周期，
+// 没有更细的清理方式），而 `go test ./...` 是**按包并行**的 —— 两个包落在同一个库上时，
+// bucket 包的 FlushDB 会把 biz 用例刚写进去的在途计数 / 桶值清掉。
+// 症状很隐蔽：`TestReclaimWaitsWhileInflight` 偶发地拿到"已排空"，只有在 -race 变慢时才稳定复现。
+var testRedisDB = 1
+
 var skuSeq int64
 
 func uniq() int64 { return time.Now().UnixNano()%1e9 + atomic.AddInt64(&skuSeq, 1) }
@@ -50,7 +58,7 @@ func harness(t *testing.T, disabled bool) *biz.Usecase {
 	}
 	t.Cleanup(cleanup)
 
-	rdb := redis.NewClient(&redis.Options{Addr: addr})
+	rdb := redis.NewClient(&redis.Options{Addr: addr, DB: testRedisDB})
 	t.Cleanup(func() { _ = rdb.Close() })
 	store, err := bucket.NewStore(rdb, bucket.Options{})
 	if err != nil {

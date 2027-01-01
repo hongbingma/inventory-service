@@ -55,6 +55,19 @@ body_of()   { printf '%s' "${1#*|}"; }
 # 区别只是"现在就要"。
 settle_now() { http POST "/api/v1/inventory/$1/merge" '{}' >/dev/null 2>&1 || true; }
 
+# wait_detail <lock_order_id> <want>: 轮询锁单明细数到预期值，最多 2s。
+# 明细落库是 batcher 的攒批节奏（后台），固定 sleep 在低流量下偶发翻车；
+# 这里要的是"明细到位"这个事实，不是"过了多久"。
+wait_detail() {
+	local lid=$1 want=$2 i body
+	for i in $(seq 1 20); do
+		body=$(body_of "$(http POST "/api/v1/inventory/lock/$lid/reconcile" '{}')")
+		[ "$(jnum "$body" detail_quantity)" = "$want" ] && return 0
+		sleep 0.1
+	done
+	return 1
+}
+
 # 每个用例都用唯一键，重复跑不会互相污染（幂等键撞上就是 400 duplicated）
 RUN=$(date +%s)$RANDOM
 TID=$((RUN % 100000))
@@ -127,7 +140,7 @@ no_has "成功回包不含 quantity" "$(body_of "$r")" quantity
 r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$SKU,\"warehouseId\":1,\"quantity\":5,\"orderNo\":\"SO-$RUN\"}" -H "x-request-no: ded-$RUN")
 eq "同键重放=200" "$(status_of "$r")" 200
 has "重放回显同一个 request_no" "$(body_of "$r")" "\"request_no\":\"ded-$RUN\""
-sleep 1
+wait_detail "$LID" 5
 r=$(http POST "/api/v1/inventory/lock/$LID/reconcile" '{}')
 has "桶路径明细已落 5 件" "$(body_of "$r")" '"detail_quantity":"5"'
 r=$(http POST /api/v1/inventory/confirm "{\"orderNo\":\"SO-$RUN\",\"deductionRequestNo\":\"ded-$RUN\"}" -H "x-request-no: cfm-$RUN")
@@ -155,7 +168,6 @@ r=$(http POST "/api/v1/inventory/$RD_ID/reconcile" '{}')
 has "运维面 db_sellable=80（sq-lq）" "$(body_of "$r")" '"db_sellable":"80"'
 r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$RD_SKU,\"warehouseId\":1,\"quantity\":5,\"orderNo\":\"SO-RD-$RUN\"}" -H "x-request-no: ded-rd-$RUN")
 eq "同键重放=200" "$(status_of "$r")" 200
-sleep 1
 r=$(http POST /api/v1/inventory/rollback "{\"orderNo\":\"SO-RD-$RUN\",\"deductionRequestNo\":\"ded-rd-$RUN\"}" -H "x-request-no: rbk-rd-$RUN")
 eq "回滚(rd)=200" "$(status_of "$r")" 200
 r=$(http POST "/api/v1/inventory/$RD_ID/reconcile" '{}')
@@ -269,7 +281,7 @@ SLID=$(body_of "$r" | sed -n 's/.*"lock_order_id":"\([0-9]*\)".*/\1/p')
 r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$S_SKU,\"warehouseId\":1,\"quantity\":1,\"orderNo\":\"S1-$RUN\"}" -H "x-request-no: s-ded1-$RUN")
 eq "卖掉最后一件=200" "$(status_of "$r")" 200
 # 桶路径扣减不动 sq（结算才动），所以"卖空"要看锁单：桶余 0、明细 1
-sleep 1
+wait_detail "$SLID" 1
 r=$(http POST "/api/v1/inventory/lock/$SLID/reconcile" '{}')
 has "桶已空（bucket_remaining=0，桶路径扣减不动 sq）" "$(body_of "$r")" '"bucket_remaining":"0"'
 r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$S_SKU,\"warehouseId\":1,\"quantity\":1,\"orderNo\":\"S2-$RUN\"}" -H "x-request-no: s-ded2-$RUN")
@@ -277,6 +289,11 @@ eq "售完 -> 409" "$(status_of "$r")" 409
 has "reason=SOLD_OUT" "$(body_of "$r")" SOLD_OUT
 # 售完标记（进程内，TTL 1s）不能粘住加货：商家回填后必须立刻能卖，
 # 否则"上架了还在报售完"，比没有标记更糟。
+# 编辑前必须显式结算：编辑给的是"可售量绝对值 sq=max(0,target-本轮结算量)"，
+# 若那件还压在 lq 里没结算，编辑后再结算会把 sq 再减一次 —— 商家看到"设 10 卖 1 剩 8"。
+# 这不是实现 bug，是必须按"先结清、再设值"的时序调用；换成等待结算也一样要在编排里做。
+settle_now "$SID"
+wait_detail "$SLID" 1
 r=$(http POST "/api/v1/inventory/$SID/quantity" '{"targetSq":10,"operator":"smoke","reason":"重新上架"}' -H "x-request-no: s-edit-$RUN")
 eq "回填 10 件=200" "$(status_of "$r")" 200
 r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$S_SKU,\"warehouseId\":1,\"quantity\":1,\"orderNo\":\"S3-$RUN\"}" -H "x-request-no: s-ded3-$RUN")

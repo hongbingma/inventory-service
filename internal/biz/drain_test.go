@@ -10,6 +10,7 @@ package biz
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 )
@@ -20,17 +21,31 @@ import (
 // 真被调到了就 panic —— 比"悄悄返回零值让测试变绿"好。
 type fakeBucketStore struct {
 	BucketStore
+
+	// mu 保护下面三个字段：go test -race 会盯"测试协程改、被测协程读"。
+	// 排空本身就发生在两个协程之间（调用方轮询 + 真落账协程计数），
+	// 假实现必须同样加锁，否则测的就不是产品逻辑而是测试自己的数据竞争。
+	mu       sync.Mutex
 	inflight map[int64]int64
 	err      error
 	calls    int
 }
 
 func (f *fakeBucketStore) Inflight(_ context.Context, lockOrderID int64) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls++
 	if f.err != nil {
 		return 0, f.err
 	}
 	return f.inflight[lockOrderID], nil
+}
+
+// setInflight 模拟"落账协程把计数减下来"，必须与 Inflight 走同一把锁。
+func (f *fakeBucketStore) setInflight(lockOrderID, n int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.inflight[lockOrderID] = n
 }
 
 func (f *fakeBucketStore) AckInflight(context.Context, int64, int64) error { return nil }
@@ -79,8 +94,7 @@ func TestDrainWaitsForInFlightToClear(t *testing.T) {
 
 	go func() {
 		time.Sleep(20 * time.Millisecond)
-		store.err = nil
-		store.inflight[7] = 0
+		store.setInflight(7, 0)
 	}()
 
 	start := time.Now()
