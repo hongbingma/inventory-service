@@ -76,11 +76,20 @@ func (d *Data) GetActiveLockOrder(ctx context.Context, inventoryID int64) (biz.L
 	}, true, nil
 }
 
-func (d *Data) ListActiveLockOrders(ctx context.Context, limit int32) ([]int64, error) {
-	if limit <= 0 {
+// ListActiveLockOrders 按 id 顺序取"游标之后"的一批活跃锁单（结算循环用）。
+//
+// afterID 由调用方的进程内游标给出，0 表示从表头开始。limit 上限 500：
+// 一批太大时单轮就会吃掉整个心跳间隔，反而让游标推进变慢。
+func (d *Data) ListActiveLockOrders(ctx context.Context, afterID int64, limit int32) ([]int64, error) {
+	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	ids, err := d.queries(ctx).ListActiveLockOrders(ctx, limit)
+	if afterID < 0 {
+		afterID = 0
+	}
+	ids, err := d.queries(ctx).ListActiveLockOrders(ctx, db.ListActiveLockOrdersParams{
+		AfterID: afterID, Batch: limit,
+	})
 	if err != nil {
 		return nil, mapErr(err)
 	}

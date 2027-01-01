@@ -38,9 +38,24 @@ observability:
 | `inventory_partition_month_count` | gauge | — |
 | `inventory_partition_default_rows` | gauge 0/1 | — |
 | `inventory_partition_ddl_total` | counter | `action`（create/detach）、`result`（ok/error） |
+| `inventory_settle_rounds_total` | counter | `result`（settled/idle/busy/failed） |
+| `inventory_settle_batch_seconds` | histogram | `result`（同上） |
+| `inventory_settle_cycle_seconds` | histogram | — |
+| `inventory_settle_cycle_inflight_seconds` | gauge | — |
 
-后三条来自后台的分区 janitor（见 [分区运维](partitions.md)）：它们回答的是"数据面结构是否还在自动维护"，
+分区那三条来自后台的 janitor（见 [分区运维](partitions.md)）：它们回答的是"数据面结构是否还在自动维护"，
 与请求量无关，所以放在第二个 `## 数据面维护` 看板分区里。
+
+结算那四条是**唯一能发现"结算停摆"的信号**，值得单独说清楚：
+
+- 结算循环卡住时，对外完全看不出来 —— 扣减照常 200，只是 `wq`/`consumed_quantity` 不再涨，
+  等到某次 `Reclaim` 才变成一个几千行的大事务。所以它必须自己在 `/metrics` 上留痕。
+- `cycle_seconds` 是"走完一圈覆盖全部活跃锁单"的耗时，**它就是单条锁单结算延迟的上界**：
+  活跃 `L` 个、每轮 `N` 个时，任一锁单最多等 `⌈L/N⌉` 轮。
+- 但一圈没走完时 `cycle_seconds` **没有样本**，所以还要 `cycle_inflight_seconds`：
+  它持续贴着 2× 期望一圈耗时，就是"永远走不完一圈"的唯一可见证据。
+- `result=busy` 在多 pod 下是正常现象（多个实例的游标窗口重叠时抢同一行），
+  告警只该盯 `failed`；`idle` 在没有活跃锁单时也正常，别把它做成噪音。
 
 **基数纪律**（写进代码注释，也写在这里）：label 只允许这四个维度，它们都是有界的（路由数=代码量、reason 是枚举）。
 `sku_id` / `tenant_id` / `order_no` / `request_no` **一律不进指标** —— 一上就是几百万条时间序列，先把 Prometheus 杀了。
@@ -216,6 +231,12 @@ sum by (kind) (inventory_server_inflight_requests)
 histogram_quantile(0.99, sum by (le, op) (rate(inventory_db_query_seconds_bucket[1m])))
 # Redis 各命令的 p99
 histogram_quantile(0.99, sum by (le, cmd) (rate(inventory_redis_cmd_seconds_bucket[1m])))
+# 结算一圈的耗时（= 单条锁单最长结算延迟）
+histogram_quantile(0.5, rate(inventory_settle_cycle_seconds_bucket[10m]))
+
+# 结算圈子的在途时长：持续 > 2×期望一圈耗时 = 结算跟不上新增锁单
+inventory_settle_cycle_inflight_seconds
+
 # 连接池平均排队时长（等连接，不是 SQL 慢）
 rate(inventory_db_pool_acquire_seconds_total[1m]) / clamp_min(rate(inventory_db_pool_acquire_total[1m]), 0.001)
 # 池空获取速率：>0 说明并发已经顶到 MaxConns

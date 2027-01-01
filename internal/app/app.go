@@ -84,7 +84,9 @@ func New(cServer *conf.Server, cData *conf.Data, cApp *conf.App, cObs *conf.Obse
 	}
 
 	// *Data 一个实例同时充当 Transaction 与四个仓储（见 internal/data 的接口断言）。
-	uc := biz.NewUsecase(d, d, d, d, d, store, cApp)
+	// obs.Metrics 满足 biz.SettleMetrics（结构化接口，biz 不认识 prometheus）。
+	// 结算循环停摆是"对外看不出来"的故障：扣减照常成功，只有 wq 不涨。
+	uc := biz.NewUsecase(d, d, d, d, d, store, cApp, obs.Metrics)
 
 	// 分区滚动是控制面任务：与请求路径无关，放在最终装配处，和后台 loop 一起管生命周期。
 	// 用独立的 *Janitor 而不是塞进 Usecase：它的依赖只有连接池，塞进 biz 会把

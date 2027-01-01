@@ -14,12 +14,15 @@ import (
 
 // 常量集中在这里，避免"魔法数字散落在各层"。
 const (
-	maxAttempts        = 3
-	backoffUnit        = 800 * time.Microsecond
-	settleTimeout      = 3 * time.Second
-	reclaimTimeout     = 5 * time.Second
-	defaultBuckets     = 10
-	maxSettlePerRun    = 100
+	maxAttempts     = 3
+	backoffUnit     = 800 * time.Microsecond
+	settleTimeout   = 3 * time.Second
+	reclaimTimeout  = 5 * time.Second
+	defaultBuckets  = 10
+	maxSettlePerRun = 100
+	// settleRoundBudget 是单轮结算的总时间预算。没有它，"一条锁单最多等一圈"
+	// 就没有上界：100 个候选 × 每单 3s 超时 = 理论上 300s 一轮。
+	settleRoundBudget  = 500 * time.Millisecond
 	maxReclaimPerRun   = 50
 	maxPlansPerRun     = 20
 	maxMergeLockOrders = 100
@@ -44,6 +47,11 @@ type Usecase struct {
 	healer *healer
 	// soldout 是售完标记（见 soldout.go）：售完后的重试风暴不该打到 Redis/DB。
 	soldout *soldOutMark
+	// sweep 是结算扫描的游标（见 lock.go）。进程内、不持久化：重启从表头重扫
+	// 一圈，代价是几次"delta 为 0"的空事务，换来的是一条永远不会不同步的游标。
+	sweep settleSweep
+	// settleMetrics 是结算循环的观测出口，可为 nil（测试与纯 DB 路径）。
+	settleMetrics SettleMetrics
 }
 
 // NewUsecase 是唯一的构造入口。依赖全部是接口，由 internal/app 显式装配。
@@ -55,13 +63,15 @@ func NewUsecase(
 	tx Transaction,
 	buckets BucketStore,
 	c *conf.App,
+	m SettleMetrics,
 ) *Usecase {
 	u := &Usecase{
 		inv: inv, ded: ded, lo: lo, plans: plans, tx: tx, buckets: buckets,
-		quiet:       durationOr(c.GetQuietPeriod(), 10*time.Second),
-		autoRebuild: c.GetAutoRebuild(),
-		healer:      newHealer(),
-		soldout:     newSoldOutMark(),
+		settleMetrics: m,
+		quiet:         durationOr(c.GetQuietPeriod(), 10*time.Second),
+		autoRebuild:   c.GetAutoRebuild(),
+		healer:        newHealer(),
+		soldout:       newSoldOutMark(),
 	}
 	if c.GetBatchSize() >= 2 {
 		u.batcher = newBatchWriter(u, int(c.GetBatchSize()),

@@ -27,6 +27,19 @@ type Metrics struct {
 	dbDuration    *prometheus.HistogramVec
 	redisDuration *prometheus.HistogramVec
 
+	// 结算循环（settle loop）。这是账务收敛的唯一动力，它卡住时对外**完全看不出来**：
+	// 扣减照常 200，只是 wq / consumed_quantity 不再涨。所以必须自己在 /metrics 上留信号，
+	// 否则"结算停了三天"只能等到 Reclaim 时才发现。
+	//   rounds_total         一轮一条，按本轮主结果切分（settled/idle/busy/failed）
+	//   batch_seconds        单轮耗时
+	//   cycle_seconds        走完一圈的耗时 —— 它就是单条锁单结算延迟的上界
+	//   cycle_inflight_seconds 当前这一圈已经跑了多久（圈子没走完时 cycle_seconds 没有样本，
+	//                        这一条是唯一能发现"永远走不完一圈"的信号）
+	settleRounds        *prometheus.CounterVec
+	settleBatch         *prometheus.HistogramVec
+	settleCycle         prometheus.Histogram
+	settleCycleInflight prometheus.Gauge
+
 	// registry 留着给 RegisterDBPool：连接池的指标必须从 pool.Stat() 现读，
 	// 没法在构造时定值（池子是启动之后才建的）。
 	reg *prometheus.Registry
@@ -94,7 +107,37 @@ func newMetrics(reg *prometheus.Registry, version string) *Metrics {
 		Buckets:   prometheus.ExponentialBuckets(0.00005, 2, 16),
 	}, []string{"cmd"})
 
-	reg.MustRegister(m.handled, m.duration, m.inflight, m.buildInfo, m.dbDuration, m.redisDuration)
+	m.settleRounds = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "inventory",
+		Subsystem: "settle",
+		Name:      "rounds_total",
+		Help:      "结算轮次，按本轮主结果切分：settled 有搬账 / idle 空转 / busy 全被别人抢锁 / failed 有错",
+	}, []string{"result"})
+	m.settleBatch = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: "inventory",
+		Subsystem: "settle",
+		Name:      "batch_seconds",
+		Help:      "单轮结算耗时（取一批 + 逐个搬账）",
+		// 心跳间隔默认 200ms、单轮预算 500ms，所以分桶要覆盖 1ms~1s 这段，
+		// 尤其是"贴着 200ms"的那几档 —— 超过它就说明这一轮吃掉了整个心跳。
+		Buckets: prometheus.ExponentialBuckets(0.001, 2, 11),
+	}, []string{"result"})
+	m.settleCycle = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Namespace: "inventory",
+		Subsystem: "settle",
+		Name:      "cycle_seconds",
+		Help:      "走完一圈（覆盖全部活跃锁单）的耗时，即单条锁单结算延迟的上界",
+		Buckets:   prometheus.ExponentialBuckets(1, 2, 12), // 1s ~ ~34min
+	})
+	m.settleCycleInflight = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: "inventory",
+		Subsystem: "settle",
+		Name:      "cycle_inflight_seconds",
+		Help:      "当前这一圈已耗时；持续超过 2×期望一圈耗时说明结算跟不上新增锁单",
+	})
+
+	reg.MustRegister(m.handled, m.duration, m.inflight, m.buildInfo, m.dbDuration, m.redisDuration,
+		m.settleRounds, m.settleBatch, m.settleCycle, m.settleCycleInflight)
 
 	// Go 运行时 + 进程指标：goroutine 数、heap、GC、fd、RSS。
 	// 这是"服务自己在干什么"的最便宜一路信号 —— 比 cadvisor 更贴近进程，
@@ -120,6 +163,31 @@ func (m *Metrics) ObserveRedis(cmd string, seconds float64) {
 		return
 	}
 	m.redisDuration.WithLabelValues(cmd).Observe(seconds)
+}
+
+// ObserveSettleRound 记一轮结算的耗时与主结果。result 的取值见 metric help，共四个。
+func (m *Metrics) ObserveSettleRound(result string, seconds float64) {
+	if m == nil {
+		return
+	}
+	m.settleRounds.WithLabelValues(result).Inc()
+	m.settleBatch.WithLabelValues(result).Observe(seconds)
+}
+
+// ObserveSettleCycle 记一整圈的耗时。只在真的走完一圈且这圈干过活时调用。
+func (m *Metrics) ObserveSettleCycle(seconds float64) {
+	if m == nil {
+		return
+	}
+	m.settleCycle.Observe(seconds)
+}
+
+// SetSettleCycleInflight 记当前这一圈已耗时（走完一圈时归零）。
+func (m *Metrics) SetSettleCycleInflight(seconds float64) {
+	if m == nil {
+		return
+	}
+	m.settleCycleInflight.Set(seconds)
 }
 
 // RegisterDBPool 把连接池的累计量挂成 CounterFunc / GaugeFunc。

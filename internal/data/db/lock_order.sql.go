@@ -249,12 +249,20 @@ const listActiveLockOrders = `-- name: ListActiveLockOrders :many
 select lock_order_id
   from lock_order
  where status = 1
+   and lock_order_id > $1
  order by lock_order_id
- limit $1
+ limit $2
 `
 
-func (q *Queries) ListActiveLockOrders(ctx context.Context, limit int32) ([]int64, error) {
-	rows, err := q.db.Query(ctx, listActiveLockOrders, limit)
+type ListActiveLockOrdersParams struct {
+	AfterID int64
+	Batch   int32
+}
+
+// after_id 是结算游标：只取它之后的活跃锁单，到表尾回绕。
+// 不带游标时这条语句每轮返回同一批，第 limit+1 个活跃锁单起永远轮不到。
+func (q *Queries) ListActiveLockOrders(ctx context.Context, arg ListActiveLockOrdersParams) ([]int64, error) {
+	rows, err := q.db.Query(ctx, listActiveLockOrders, arg.AfterID, arg.Batch)
 	if err != nil {
 		return nil, err
 	}

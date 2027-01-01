@@ -27,11 +27,14 @@ select lock_order_id, inventory_id, request_no, lock_quantity, bucket_count, buc
  limit 1;
 
 -- name: ListActiveLockOrders :many
+-- after_id 是结算游标：只取它之后的活跃锁单，到表尾回绕。
+-- 不带游标时这条语句每轮返回同一批，第 limit+1 个活跃锁单起永远轮不到。
 select lock_order_id
   from lock_order
  where status = 1
+   and lock_order_id > sqlc.arg(after_id)
  order by lock_order_id
- limit $1;
+ limit sqlc.arg(batch);
 
 -- name: ListActiveLockOrdersByInventory :many
 select lock_order_id

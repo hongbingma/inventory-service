@@ -45,6 +45,7 @@
 | [0010](adr/0010-validation-in-proto.md) | 请求形状校验进 proto | 规则写在 `(buf.validate.field)`，新增 `400 VALIDATOR` + `metadata.hint`，与 `INVALID_ARGUMENT` 分工；不用 kratos 的 validate 中间件（会吞 metadata），也不用社区 AOT 生成器（构建链耦合） |
 | [0011](adr/0011-redis-key-lifecycle.md) | Redis 键族的生命周期：三个 TTL + 终态巡检 | `key_ttl`（桶/快照，滑动续期）/`marker_ttl`（幂等标记，必须 ≥ 调用方 300s 重试窗口）/`gate_ttl`（闸门 60s）分开配；桶键不再永久，终态键族由 `lock_order.status` 驱动的巡检回收（advisory lock 选主、有界 batch）；`Drop` 保标记、`DropFamily` 删干净 |
 | [0007](adr/0007-merchant-edit-inventory.md) | 商家改库存：关闸、屏障、结清、再写绝对值 | 新增 `SetInventoryQuantity` 与运营修账分开；顺序是关闸 → flush → 抢行锁 → 结算/摘额度/收尾 → CAS 写 `sq` → 删桶；收口失败必须开闸，否则锁单永久 503；编辑另立 15s 预算 |
+| [0012](adr/0012-settle-cursor-rotation.md) | 结算扫描用进程内游标轮转 | 候选查询加 `lock_order_id > $1` 游标、到活跃集末尾回绕，把"最长结算延迟"从"不保证"变成 `⌈L/N⌉ × max(interval, 单轮预算)`；单轮 500ms 预算、失败也推进、内存态不持久化；配 `ix_lock_order_settle` partial index 让整圈成本与历史终态行数无关 |
 
 ## 生成与校验链路
 

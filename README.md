@@ -99,6 +99,14 @@ lq  ── 已划拨给锁单、还没结账的额度（lq ⊂ sq）
 对账因此是几次减法而不是全表扫描：`Σ 桶余 + (sq - lq)` 就是精确可售，
 `wq` 的增量应当等于这段时间成功扣减的笔数。
 
+**结账的触发与公平性。** 结账由后台循环按 `settle_interval`（默认 200ms）驱动，候选集是
+"活跃锁单里游标之后的一批"。这里有个容易忽略的坑：如果候选查询写成 `order by lock_order_id limit 100`
+而不带游标，**每一轮取回的都是同一批** —— 活跃锁单超过 100 个时，第 101 个起就永远轮不到心跳结账
+（不超卖，但 `wq` 长期滞后，最后全压在回收上变成一个大事务）。所以候选查询带 `lock_order_id > $1`
+的进程内游标，只增、到活跃集末尾回绕，于是"单条锁单最长结算延迟"有了上界
+`⌈活跃数/批量⌉ × max(interval, 单轮预算)`（[ADR-0012](docs/adr/0012-settle-cursor-rotation.md)）。
+配套的 `ix_lock_order_settle` partial index 让"走完一圈"的成本等于活跃行数、与历史累计的终态行无关。
+
 ### 3.3 锁单：把额度"预约"给一批请求
 
 `Lock` 把总库存的一部分划给某个锁单（`lock_order`）：只做 `lq += qty`（条件 `sq - lq >= qty`），
@@ -350,8 +358,8 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
 
 | 层 | 命令 | 覆盖 |
 | --- | --- | --- |
-| 单元 | `make test` | 合批、桶脚本参数、错误映射、日志脱敏、参数校验（注解生效 + 20 个 RPC 零值必拒 + 嵌套路径）、压测工具解析与泄漏判定、分区边界解析与滚动计划、孤儿巡检判断逻辑（只删终态/不存在、batch 截断、SCAN 重复、单条失败不中断） |
-| 集成 | `make test-integration` | 分区 janitor 连真库：边界接续、幂等、default 告警、DETACH、单实例互斥、无空洞路由；事务 savepoint：坏的一条只回滚自己；Redis 连真实例：建桶带 TTL、扣减滑动续期、标记/闸门各用自己的 TTL、`Drop` 保标记而 `DropFamily` 删干净；锁单状态查询 SQL |
+| 单元 | `make test` | 合批、桶脚本参数、错误映射、日志脱敏、参数校验（注解生效 + 20 个 RPC 零值必拒 + 嵌套路径）、压测工具解析与泄漏判定、分区边界解析与滚动计划、孤儿巡检判断逻辑（只删终态/不存在、batch 截断、SCAN 重复、单条失败不中断）、结算游标轮转（250 个活跃单在 5 轮内全覆盖、回绕边界、失败也推进、0 预算每轮推进一个、空转不记圈） |
+| 集成 | `make test-integration` | 分区 janitor 连真库：边界接续、幂等、default 告警、DETACH、单实例互斥、无空洞路由；事务 savepoint：坏的一条只回滚自己；Redis 连真实例：建桶带 TTL、扣减滑动续期、标记/闸门各用自己的 TTL、`Drop` 保标记而 `DropFamily` 删干净；锁单状态查询 SQL、结算游标索引（存在 + 必须是 `where status = 1` 的 partial index） |
 | 静态 | `make check` | 文档与 proto 一致性（错误码目录 + openapi 生成物未漂）、gofmt、`go vet` |
 | 契约 | `make test-http` | 159 项 HTTP 断言：主链路、幂等、锁单生命周期、静默期、错误码、查询、参数校验（`VALIDATOR` 的 `field`/`hint`） |
 | 容量 | `make load` / `make soak` | 吞吐/分位、reason 分布、收尾对账、泄漏判定（退出码 2/3 可进 CI） |
@@ -369,6 +377,10 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
   之前桶键永久、`Drop` 失败只 WARN 一句，孤儿键只增不减；`marker_ttl` 从 24h 收到 300s 不是省内存的顺手之劳，
   而是"10k TPS × 24h = 8.6 亿个键"这个算术逼出来的。代价是"`marker_ttl` 必须 ≥ 调用方重试窗口"变成一条
   无法由代码强制的运维约束（启动只 WARN）。见 [ADR-0011](docs/adr/0011-redis-key-lifecycle.md)。
+- **结算用"进程内游标轮转"，不是全局调度**（v0.0.8 起）：候选查询带 `lock_order_id > $1`，只增、到活跃集末尾回绕，
+  于是"单条锁单最长结算延迟"有了上界。代价是游标**每实例独立**，N 个副本的窗口会重叠、仍会抢同一批
+  （重复只浪费往返，不重复搬账）；要消除重复得做起点错开或租约认领，这一步留给多副本验证一起做。
+  见 [ADR-0012](docs/adr/0012-settle-cursor-rotation.md)。
 - **单机验证口径**：服务、PG、Redis、压测工具同机，容量数字偏保守；未做多机、跨 AZ 验证。
 - **观测栈边界**：未含 cAdvisor / node_exporter，宿主与容器资源指标不在看板内；Promtail 可由 Grafana Alloy 接替。
 - **对外只暴露一个数量 `sq`**：`wq / oq / lq` 是内部记账结构，商户接口一个都不吐，`AdjustInventory` 也只收绝对值。
@@ -383,6 +395,9 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
 
 - [ ] 桶的自动扩容与热点迁移（按 `BUCKET_CLOSED` 频率触发）
 - [x] 明细分区的自动滚动（声明式 janitor：提前 3 个月预建、default 告警、超期 DETACH，见 [分区运维](docs/partitions.md)）
+- [ ] 多副本下结算游标窗口重叠：起点按实例错开或加租约认领（当前 N 个副本仍会抢同一批候选）
+- [ ] 结算改"事件触发 + 低频兜底"：扣减落账提交后把 `lockOrderID` 投进 Redis 延迟队列（`ZADD/ZREM` 认领），
+      空队列时不再醒；游标轮转退化为兜底扫描（见 ADR-0012 的后续讨论）
 - [ ] 压测工具支持混合读写配比与 `--max-p99` 门槛，直接卡 CI
 - [ ] 观测补齐容器/宿主资源层（cAdvisor + node_exporter）
 

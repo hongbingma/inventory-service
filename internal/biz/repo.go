@@ -95,7 +95,10 @@ type LockOrderRepo interface {
 	GetLockOrder(ctx context.Context, lockOrderID int64) (LockOrder, bool, error)
 	GetLockOrderByRequestNo(ctx context.Context, requestNo string) (LockOrder, bool, error)
 	GetActiveLockOrder(ctx context.Context, inventoryID int64) (LockOrder, bool, error)
-	ListActiveLockOrders(ctx context.Context, limit int32) ([]int64, error)
+	// ListActiveLockOrders 取 afterID 之后的一批活跃锁单（按 id 升序）。
+	// afterID 是结算循环的进程内游标，0 表示从表头开始 —— 没有它的话每轮
+	// 取回的都是同一批，第 limit+1 个活跃锁单永远轮不到。
+	ListActiveLockOrders(ctx context.Context, afterID int64, limit int32) ([]int64, error)
 	ListActiveLockOrdersByInventory(ctx context.Context, inventoryID int64, limit int32) ([]int64, error)
 	// ListOpenLockOrdersByInventory 取未终态（active + closed）的锁单：编辑库存要全部收口，
 	// 只取 active 会漏掉"已关桶、等在途"的单子。
