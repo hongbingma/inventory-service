@@ -81,6 +81,11 @@ type Usecase struct {
 	drainTimeout time.Duration
 	drainPoll    time.Duration
 	drainMetrics DrainMetrics
+
+	// -- 结算唤醒（见 nudge.go）--
+	// 落账后打个标记，把"该结算了"从退避上限（30s）压回百毫秒级；
+	// 只是延迟优化，正确性仍由候选扫描保证。可为 nil（纯 DB 路径/测试）。
+	nudge SettleNudge
 }
 
 // NewUsecase 是唯一的构造入口。依赖全部是接口，由 internal/app 显式装配。
@@ -95,6 +100,7 @@ func NewUsecase(
 	m SettleMetrics,
 	tm TopUpMetrics,
 	dm DrainMetrics,
+	nd SettleNudge,
 ) *Usecase {
 	u := &Usecase{
 		inv: inv, ded: ded, lo: lo, plans: plans, tx: tx, buckets: buckets,
@@ -109,6 +115,7 @@ func NewUsecase(
 		drainMetrics:  dm,
 		drainTimeout:  durationOr(c.GetDrainTimeout(), 200*time.Millisecond),
 		drainPoll:     durationOr(c.GetDrainPollInterval(), 2*time.Millisecond),
+		nudge:         nd,
 	}
 	// topup 配错不该变成启动门槛（它只影响"补得勤不勤"），所以这里就地兜默认值 + 打日志。
 	if tc := c.GetTopup(); tc != nil {

@@ -102,6 +102,15 @@ func (u *Usecase) reclaimOnce(ctx context.Context, lockOrderID int64, force bool
 
 	var out ReclaimResult
 	err := u.tx.InTx(ctx, func(ctx context.Context) error {
+		// 跨副本的意图锁：先声明"这张单我来收"，再读行。
+		// 顺序不能反 —— 先 for update 再拿意图锁，等于让后到者排队等行锁，
+		// 意图锁就失去了 fail-fast 的意义（多副本下两边的超时预算会一起烧掉）。
+		// 拿不到说明另一个实例/另一个入口正在收这张单，直接 409 让对方先做完。
+		if ok, lerr := u.lo.TryIntentLock(ctx, lockOrderID); lerr != nil {
+			return lerr
+		} else if !ok {
+			return ErrLockNotReady
+		}
 		lo, err := u.lo.LockLockOrderForClosure(ctx, lockOrderID, u.quiet.Milliseconds())
 		if err != nil {
 			return err
@@ -235,6 +244,13 @@ func (u *Usecase) Handoff(ctx context.Context, in HandoffInput) (HandoffResult, 
 func (u *Usecase) handoffOnce(ctx context.Context, in HandoffInput, plan bucketPlanResult, drained bool) (HandoffResult, error) {
 	var out HandoffResult
 	err := u.tx.InTx(ctx, func(ctx context.Context) error {
+		// 与 reclaim 同一把意图锁：交接和回收是同一类"搬走没卖出去的额度"的动作，
+		// 两者同时在两个副本上跑，一个搬、一个还，账就乱了。
+		if ok, lerr := u.lo.TryIntentLock(ctx, in.LockOrderID); lerr != nil {
+			return lerr
+		} else if !ok {
+			return ErrLockNotReady
+		}
 		lo, err := u.lo.LockLockOrderForClosure(ctx, in.LockOrderID, u.quiet.Milliseconds())
 		if err != nil {
 			return err

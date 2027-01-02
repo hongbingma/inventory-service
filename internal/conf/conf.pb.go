@@ -974,8 +974,14 @@ func (x *Data_Database) GetMaxConns() int32 {
 
 type Data_Redis struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// 空字符串 = 只用 DB 路径（不接分桶）。
-	Addr          string `protobuf:"bytes,1,opt,name=addr,proto3" json:"addr,omitempty"`
+	// 单节点地址。空 = 只用 DB 路径（不接分桶）。
+	// 与 addrs 同时给出时以 addrs 为准（多节点无法用单地址表达）。
+	Addr string `protobuf:"bytes,1,opt,name=addr,proto3" json:"addr,omitempty"`
+	// 多节点地址：给两个及以上就按 Cluster 连，给一个就按单机连（见 NewRedis）。
+	// 为什么必须支持集群：所有键都带 {ld<id>} 同一个 hash tag（ADR-0011），
+	// 单节点上的"原子"结论在集群上要重新验证一次 —— slot 迁移期间 EVAL 的行为
+	// 是集群独有的风险，冒烟必须在真集群上跑过一遍才算数。
+	Addrs         []string `protobuf:"bytes,2,rep,name=addrs,proto3" json:"addrs,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1015,6 +1021,13 @@ func (x *Data_Redis) GetAddr() string {
 		return x.Addr
 	}
 	return ""
+}
+
+func (x *Data_Redis) GetAddrs() []string {
+	if x != nil {
+		return x.Addrs
+	}
+	return nil
 }
 
 type Bucket_Orphan struct {
@@ -1109,16 +1122,17 @@ const file_internal_conf_conf_proto_rawDesc = "" +
 	"\x04GRPC\x12\x18\n" +
 	"\anetwork\x18\x01 \x01(\tR\anetwork\x12\x12\n" +
 	"\x04addr\x18\x02 \x01(\tR\x04addr\x123\n" +
-	"\atimeout\x18\x03 \x01(\v2\x19.google.protobuf.DurationR\atimeout\"\xe9\x01\n" +
+	"\atimeout\x18\x03 \x01(\v2\x19.google.protobuf.DurationR\atimeout\"\xff\x01\n" +
 	"\x04Data\x129\n" +
 	"\bdatabase\x18\x01 \x01(\v2\x1d.inventory.conf.Data.DatabaseR\bdatabase\x120\n" +
 	"\x05redis\x18\x02 \x01(\v2\x1a.inventory.conf.Data.RedisR\x05redis\x1aW\n" +
 	"\bDatabase\x12\x16\n" +
 	"\x06driver\x18\x01 \x01(\tR\x06driver\x12\x16\n" +
 	"\x06source\x18\x02 \x01(\tR\x06source\x12\x1b\n" +
-	"\tmax_conns\x18\x03 \x01(\x05R\bmaxConns\x1a\x1b\n" +
+	"\tmax_conns\x18\x03 \x01(\x05R\bmaxConns\x1a1\n" +
 	"\x05Redis\x12\x12\n" +
-	"\x04addr\x18\x01 \x01(\tR\x04addr\"\xc7\a\n" +
+	"\x04addr\x18\x01 \x01(\tR\x04addr\x12\x14\n" +
+	"\x05addrs\x18\x02 \x03(\tR\x05addrs\"\xc7\a\n" +
 	"\x03App\x12<\n" +
 	"\fquiet_period\x18\x01 \x01(\v2\x19.google.protobuf.DurationR\vquietPeriod\x12\x1d\n" +
 	"\n" +

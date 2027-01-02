@@ -104,6 +104,10 @@ type LockOrderRepo interface {
 	// 只取 active 会漏掉"已关桶、等在途"的单子。
 	ListOpenLockOrdersByInventory(ctx context.Context, inventoryID int64, limit int32) ([]int64, error)
 	LockLockOrderForUpdate(ctx context.Context, lockOrderID int64) (LockOrder, error)
+	// TryIntentLock 取"我这个实例要动这个锁单"的事务级意图锁（pg_try_advisory_xact_lock）。
+	// 拿不到返回 false，调用方应当**立刻**放弃本轮（409 + retry_after），而不是排队去抢行锁：
+	// 多副本下两个实例同时收同一张单，排队只会把两边的超时预算一起烧掉。
+	TryIntentLock(ctx context.Context, lockOrderID int64) (bool, error)
 	// AddLockQuantity 就地补充额度：lock_quantity 与 topped_up_quantity 同增 delta。
 	// CAS 条件是 (status=1 and lock_quantity=expect)，ok=false 表示没改成（终态了，或别人先补了）。
 	// 调用方必须**在同一事务内**紧接着 LockCredit，顺序不能反（见 sqlc/queries/lock_order.sql）。

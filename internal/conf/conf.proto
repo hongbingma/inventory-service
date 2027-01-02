@@ -60,8 +60,14 @@ message Data {
     int32 max_conns = 3;
   }
   message Redis {
-    // 空字符串 = 只用 DB 路径（不接分桶）。
+    // 单节点地址。空 = 只用 DB 路径（不接分桶）。
+    // 与 addrs 同时给出时以 addrs 为准（多节点无法用单地址表达）。
     string addr = 1;
+    // 多节点地址：给两个及以上就按 Cluster 连，给一个就按单机连（见 NewRedis）。
+    // 为什么必须支持集群：所有键都带 {ld<id>} 同一个 hash tag（ADR-0011），
+    // 单节点上的"原子"结论在集群上要重新验证一次 —— slot 迁移期间 EVAL 的行为
+    // 是集群独有的风险，冒烟必须在真集群上跑过一遍才算数。
+    repeated string addrs = 2;
   }
   Database database = 1;
   Redis redis = 2;

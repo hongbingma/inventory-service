@@ -87,7 +87,8 @@ func TestDriveSettleLoopBacksOffAndResets(t *testing.T) {
 		return settleRound{Read: 3} // 取到候选但没搬账 = 空转
 	}
 
-	driveSettleLoop(ctx, p, round, func(d time.Duration) { waits = append(waits, d) })
+	// 最后一个 nil 是 poke：本测试只钉退避序列，不关心唤醒（见 nudge_test.go）。
+	driveSettleLoop(ctx, p, round, func(d time.Duration) { waits = append(waits, d) }, nil)
 
 	if len(waits) < 8 {
 		t.Fatalf("onWait 只被调了 %d 次，序列太短", len(waits))

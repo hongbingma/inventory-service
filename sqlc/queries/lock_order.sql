@@ -135,3 +135,10 @@ select distinct inventory_id
 select coalesce(sum(lock_quantity - settled_quantity), 0)::bigint as expected
   from lock_order
  where inventory_id = $1 and status in (0, 1);
+
+-- name: TryLockOrderIntent :one
+-- 跨副本的"意图锁"：表达"我这个实例正在动这个锁单"，不是用来保数据一致性的
+-- （那是 for update 的事）。区别在失败语义：for update 会排队等，它立刻返回 false，
+-- 于是第二个副本/第二次编辑不会攥着连接等几十毫秒，而是当场 409 让调用方稍后重试。
+-- 事务级（xact）锁：事务结束自动释放，不需要 unlock，进程崩溃也不会留下永久锁。
+select pg_try_advisory_xact_lock(sqlc.arg(lock_order_id)) as acquired;

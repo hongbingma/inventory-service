@@ -66,14 +66,22 @@ func NewPgxPool(dsn string, maxConns int32, inst Instrumentation) (*pgxpool.Pool
 	return pool, nil
 }
 
-// NewRedis 建 Redis 客户端。addr 为空表示"只用 DB 路径"，
+// NewRedis 建 Redis 客户端。addrs 为空表示"只用 DB 路径"，
 // 这时返回 nil 接口，biz 靠 u.buckets != nil 判空后自动只走 DB 路径。
-func NewRedis(addr string, inst Instrumentation) (redis.UniversalClient, func(), error) {
-	if addr == "" {
+//
+// 单地址用 NewClient、多地址用 NewClusterClient（见 NewUniversalClient）：
+// 前者不需要 cluster 拓扑发现，后者会周期性刷新 slot 映射 —— 用错的那一侧
+// 都不会立刻报错，而是把"MOVED"错误留到运行期才炸。
+//
+// 唯一要求：集群模式下所有多键脚本的键必须落同一 slot。这一条由键布局保证
+// （每个锁单的所有键共享 {ld<id>} tag，见 docs/adr/0011），不是靠调用方自觉。
+func NewRedis(addrs []string, inst Instrumentation) (redis.UniversalClient, func(), error) {
+	addrs = compactAddrs(addrs)
+	if len(addrs) == 0 {
 		return nil, func() {}, nil
 	}
-	rdb := redis.NewClient(&redis.Options{
-		Addr:         addr,
+	rdb := redis.NewUniversalClient(&redis.UniversalOptions{
+		Addrs:        addrs,
 		PoolSize:     64,
 		MinIdleConns: 8,
 	})
@@ -86,6 +94,18 @@ func NewRedis(addr string, inst Instrumentation) (redis.UniversalClient, func(),
 		return nil, nil, err
 	}
 	return rdb, cleanup, nil
+}
+
+// compactAddrs 去掉空白项：配置文件里留空行是常事，
+// 而一个空字符串会被当成"某台主机名是空"，报错信息会难看得多。
+func compactAddrs(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, a := range in {
+		if a != "" {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 // -- 错误收敛 ----------------------------------------------------------------

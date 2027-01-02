@@ -125,6 +125,17 @@ func (d *Data) ListOpenLockOrdersByInventory(ctx context.Context, inventoryID in
 	return ids, nil
 }
 
+func (d *Data) TryIntentLock(ctx context.Context, lockOrderID int64) (bool, error) {
+	if err := mustTx(ctx); err != nil {
+		return false, err
+	}
+	ok, err := d.queries(ctx).TryLockOrderIntent(ctx, lockOrderID)
+	if err != nil {
+		return false, mapErr(err)
+	}
+	return ok, nil
+}
+
 func (d *Data) LockLockOrderForUpdate(ctx context.Context, lockOrderID int64) (biz.LockOrder, error) {
 	if err := mustTx(ctx); err != nil {
 		return biz.LockOrder{}, err

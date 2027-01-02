@@ -455,7 +455,8 @@ func (b *Bucket) AckInflight(ctx context.Context, lockOrderID, n int64) error {
 }
 
 // scanDel 是 SCAN+DEL 的通用实现（Drop 用它删桶，DropFamily 用它删整族）。
-func scanDel(ctx context.Context, rdb redis.UniversalClient, pattern string) error {
+// scanNode 在一个节点上把 pattern 扫干净：游标循环 + 每批 Del。
+func scanNode(ctx context.Context, rdb redis.UniversalClient, pattern string) error {
 	var cursor uint64
 	for {
 		keys, next, err := rdb.Scan(ctx, cursor, pattern, 100).Result()
@@ -472,4 +473,21 @@ func scanDel(ctx context.Context, rdb redis.UniversalClient, pattern string) err
 		}
 		cursor = next
 	}
+}
+
+// scanDel 删除所有匹配 pattern 的键。
+//
+// Cluster 模式下必须逐个 master 扫：keyless 命令（SCAN）在 go-redis 的 ClusterClient
+// 上只会发到**一个**节点，单机写法在集群上会漏掉大部分键 —— 而漏删不会报错，
+// 只是"桶键悄悄留到 TTL 过期"（168h）。这类静默失效比报错难查得多。
+//
+// 每个锁单的键共享 {ld<id>} tag，所以一次 scanDel 实际只命中一个 slot、
+// 也就是一个节点上的一小片 keyspace；代价是可接受的 N 次 SCAN 往返，N=master 数。
+func scanDel(ctx context.Context, rdb redis.UniversalClient, pattern string) error {
+	if cc, ok := rdb.(*redis.ClusterClient); ok {
+		return cc.ForEachMaster(ctx, func(ctx context.Context, node *redis.Client) error {
+			return scanNode(ctx, node, pattern)
+		})
+	}
+	return scanNode(ctx, rdb, pattern)
 }

@@ -167,38 +167,86 @@ func (p *settlePacer) next(idle bool) time.Duration {
 //
 // round / onWait 用参数注入，是为了让"退避序列"能被单测直接钉住：
 // 真定时器只影响节奏，不影响 onWait 收到的序列。
+//
+// poke 是"等待期间被叫醒"的入口（见 nudge.go）。它只在**已经进入退避**时才被轮询：
+// 没退避时最多等 settle_interval（200ms），为这点时间多做几十次 Redis 往返不值得，
+// 而且那会把"最小间隔"这条语义悄悄改掉。
 func driveSettleLoop(
 	ctx context.Context,
 	p *settlePacer,
 	round func(context.Context) settleRound,
 	onWait func(time.Duration),
+	poke func(context.Context) bool,
 ) {
-	t := time.NewTimer(p.cur)
-	defer t.Stop()
+	wait := p.cur
 	if onWait != nil {
-		onWait(p.cur)
+		onWait(wait)
 	}
 	for {
-		select {
-		case <-ctx.Done():
+		woke := waitSettle(ctx, wait, p.cur > p.min, poke)
+		if ctx.Err() != nil {
 			return
-		case <-t.C:
 		}
-		wait := p.next(round(ctx).idle())
+		r := round(ctx)
+		// 被唤醒但这一轮确实空了，说明标记是误报（活已被别的副本结掉），
+		// 那就照常退避 —— 否则一个该被清理的标记会让波谷里一直空转。
+		wait = p.next(r.idle() && !woke)
 		if onWait != nil {
 			onWait(wait)
 		}
-		t.Reset(wait)
+	}
+}
+
+// nudgePoll 是退避期间"问一次有没有活"的间隔。100ms 是刻意选的：
+// 它决定了唤醒的最大滞后，又小到不会让 Redis 上的 QPS 有任何可测变化。
+const nudgePoll = 100 * time.Millisecond
+
+// waitSettle 等 d 这么久；返回 true 表示被 poke 提前叫醒。
+// canWake=false（还没退避）时直接等满，不轮询。
+func waitSettle(ctx context.Context, d time.Duration, canWake bool, poke func(context.Context) bool) bool {
+	if !canWake || poke == nil {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-t.C:
+			return false
+		}
+	}
+	deadline := time.Now().Add(d)
+	for {
+		left := time.Until(deadline)
+		if left <= 0 {
+			return false
+		}
+		if left > nudgePoll {
+			left = nudgePoll
+		}
+		t := time.NewTimer(left)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return false
+		case <-t.C:
+		}
+		if poke(ctx) {
+			return true
+		}
 	}
 }
 
 func (u *Usecase) settleLoop(ctx context.Context, p *settlePacer) {
+	var poke func(context.Context) bool
+	if u.nudge != nil {
+		poke = u.nudge.Take
+	}
 	driveSettleLoop(ctx, p, u.settleOnce, func(d time.Duration) {
 		// 当前生效的间隔必须暴露出去：否则"为什么 wq 滞后 30s"在指标里是空白。
 		if u.settleMetrics != nil {
 			u.settleMetrics.SetSettleInterval(d.Seconds())
 		}
-	})
+	}, poke)
 }
 
 // SettleMetrics 是结算循环的观测出口。

@@ -571,3 +571,18 @@ func (q *Queries) SumOpenLockCredit(ctx context.Context, inventoryID int64) (int
 	err := row.Scan(&expected)
 	return expected, err
 }
+
+const tryLockOrderIntent = `-- name: TryLockOrderIntent :one
+select pg_try_advisory_xact_lock($1) as acquired
+`
+
+// 跨副本的"意图锁"：表达"我这个实例正在动这个锁单"，不是用来保数据一致性的
+// （那是 for update 的事）。区别在失败语义：for update 会排队等，它立刻返回 false，
+// 于是第二个副本/第二次编辑不会攥着连接等几十毫秒，而是当场 409 让调用方稍后重试。
+// 事务级（xact）锁：事务结束自动释放，不需要 unlock，进程崩溃也不会留下永久锁。
+func (q *Queries) TryLockOrderIntent(ctx context.Context, lockOrderID int64) (bool, error) {
+	row := q.db.QueryRow(ctx, tryLockOrderIntent, lockOrderID)
+	var acquired bool
+	err := row.Scan(&acquired)
+	return acquired, err
+}

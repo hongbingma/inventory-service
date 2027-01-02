@@ -57,7 +57,7 @@ func drainHarness(t *testing.T) (*biz.Usecase, redis.UniversalClient, *pgxpool.P
 		QuietPeriod: durationpb.New(drainQuiet),
 		Topup:       &conf.Topup{Disabled: true, ThresholdRatio: 0.5},
 	}
-	return biz.NewUsecase(d, d, d, d, d, store, app, nil, nil, nil), rdb, pool
+	return biz.NewUsecase(d, d, d, d, d, store, app, nil, nil, nil, nil), rdb, pool
 }
 
 func inflightKeyOf(lockOrderID int64) string {

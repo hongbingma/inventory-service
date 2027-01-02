@@ -88,3 +88,4 @@ errors.proto ──protoc──▶ errors.pb.go ──gen_error_doc.py──┬�
 | 明细表太大 / 分区告警 | [partitions.md](partitions.md) |
 | 压测数字对不上 | [loadtest.md](loadtest.md) 的"压测前必看的两件事" |
 | 加一个 Python 脚本 | [scripts/README.md](../scripts/README.md) |
+- [ADR-0016：多副本下的三个动作——意图锁、结算唤醒、集群扫描](adr/0016-multi-replica-intent-lock-and-settle-nudge.md)

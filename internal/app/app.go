@@ -50,7 +50,12 @@ func New(cServer *conf.Server, cData *conf.Data, cApp *conf.App, cObs *conf.Obse
 	// "卡在等连接"这一段它看不见，只能从池子的累计量里算。
 	obs.Metrics.RegisterDBPool(func() observability.PoolStat { return pool.Stat() })
 
-	rdb, cleanupRedis, err := data.NewRedis(cData.GetRedis().GetAddr(), inst)
+	// addrs 优先，addr 兜底：多节点没法用单地址表达，但单节点配置不该被迫写数组。
+	redisAddrs := cData.GetRedis().GetAddrs()
+	if len(redisAddrs) == 0 && cData.GetRedis().GetAddr() != "" {
+		redisAddrs = []string{cData.GetRedis().GetAddr()}
+	}
+	rdb, cleanupRedis, err := data.NewRedis(redisAddrs, inst)
 	if err != nil {
 		pool.Close()
 		return nil, nil, err
@@ -89,7 +94,10 @@ func New(cServer *conf.Server, cData *conf.Data, cApp *conf.App, cObs *conf.Obse
 	// 结算循环停摆是"对外看不出来"的故障：扣减照常成功，只有 wq 不涨。
 	// obs.Metrics 同时满足 biz.DrainMetrics：收口前的排空属于"后台维护"，和结算一样
 	// 平时看不见（只体现为编辑变慢或偶发少卖），必须自己在 /metrics 上留信号。
-	uc := biz.NewUsecase(d, d, d, d, d, store, cApp, obs.Metrics, obs.Metrics, obs.Metrics)
+	// nudge 把"落账了该结算"从退避上限（30s）压回百毫秒级（见 biz/nudge.go）。
+	// rdb 为 nil 时 NewNudge 收 nil，biz 侧靠 u.nudge == nil 判空 —— 纯 DB 路径不受影响。
+	uc := biz.NewUsecase(d, d, d, d, d, store, cApp, obs.Metrics, obs.Metrics, obs.Metrics,
+		data.NewNudge(rdb, 0))
 
 	// 分区滚动是控制面任务：与请求路径无关，放在最终装配处，和后台 loop 一起管生命周期。
 	// 用独立的 *Janitor 而不是塞进 Usecase：它的依赖只有连接池，塞进 biz 会把

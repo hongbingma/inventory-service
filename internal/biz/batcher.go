@@ -183,6 +183,9 @@ func (b *BatchWriter) flush(items []*batchItem) {
 	//     但继续挂着只会让收口方永远等不到排空）。
 	// 所以这里按锁单汇总、一条 DECRBY 减完，而不是一个条目一个往返。
 	b.ackInflight(items)
+	// 有账落下了 = 有新明细可结算：打个唤醒标记，别让它们等满退避上限（默认 30s）。
+	// 一次 flush 一个标记，摊到整批上可以忽略。
+	b.u.pokeSettle(context.Background())
 
 	if err != nil {
 		slog.Warn("batch ledger write failed", "err", err, "size", len(items))

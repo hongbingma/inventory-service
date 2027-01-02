@@ -53,23 +53,51 @@ func ScanFamilies(ctx context.Context, rdb redis.UniversalClient, cursor uint64,
 	if count <= 0 {
 		count = 500
 	}
+	seen := make(map[int64]struct{})
+	out := make([]int64, 0, 64)
+	collect := func(keys []string) {
+		for _, k := range keys {
+			id, ok := ParseFamily(k)
+			if !ok {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+
+	// 集群：游标是**每节点独立**的，跨节点没法合成一个统一游标。
+	// 所以这里退化成"一轮把所有 master 都扫完、返回 next=0"。
+	// 孤儿巡检是低频后台任务，多扫几次不心疼；换来的是"集群下不会漏扫 2/3 的节点"。
+	if cc, ok := rdb.(*redis.ClusterClient); ok {
+		err := cc.ForEachMaster(ctx, func(ctx context.Context, node *redis.Client) error {
+			var cur uint64
+			for {
+				keys, next, err := node.Scan(ctx, cur, keyPrefix+"*", count).Result()
+				if err != nil {
+					return scanError("scan families", err)
+				}
+				collect(keys)
+				if next == 0 {
+					return nil
+				}
+				cur = next
+			}
+		})
+		if err != nil {
+			return nil, 0, err
+		}
+		return out, 0, nil
+	}
+
 	keys, next, err := rdb.Scan(ctx, cursor, keyPrefix+"*", count).Result()
 	if err != nil {
 		return nil, 0, scanError("scan families", err)
 	}
-	seen := make(map[int64]struct{}, len(keys))
-	out := make([]int64, 0, len(keys))
-	for _, k := range keys {
-		id, ok := ParseFamily(k)
-		if !ok {
-			continue
-		}
-		if _, dup := seen[id]; dup {
-			continue
-		}
-		seen[id] = struct{}{}
-		out = append(out, id)
-	}
+	collect(keys)
 	return out, next, nil
 }
 

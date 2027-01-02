@@ -184,6 +184,14 @@ func (u *Usecase) SetInventoryQuantity(ctx context.Context, cmd SetQuantityCmd) 
 		// ②③④⑤ 逐单收口。锁序 lock_order(2) → detail(3) → inventory(4)，
 		// 和 Reclaim / Settle 完全一致；反过来先锁 inventory 会和它们成环。
 		for _, id := range ids {
+			// 每张单先拿意图锁再读行。编辑要"全部收口"，任何一张被别的副本收着
+			// 都必须整单放弃 —— 收一半就设值等于把没收口的额度当成没卖出去。
+			// 这也是"两个商家同时编辑同一 SKU"时不会互相排队等 15s 的原因。
+			if ok, lerr := u.lo.TryIntentLock(ctx, id); lerr != nil {
+				return lerr
+			} else if !ok {
+				return ErrLockNotReady
+			}
 			lo, err := u.lo.LockLockOrderForUpdate(ctx, id)
 			if err != nil {
 				if errors.Is(err, ErrNotFound) {
