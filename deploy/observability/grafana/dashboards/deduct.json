@@ -743,7 +743,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(inventory_db_query_seconds_count{op=~\"SELECT|INSERT|UPDATE\"}[$__rate_interval])) / clamp_min(sum(rate(inventory_server_handled_total{kind=~\"$kind\",operation=~\"$op\",code=\"0\"}[$__rate_interval])), 0.001)",
+          "expr": "sum(rate(inventory_db_query_seconds_count{op=~\"SELECT|INSERT|UPDATE\"}[$__rate_interval])) / clamp_min(sum(rate(inventory_server_handled_total{code=\"0\"}[$__rate_interval])), 1) and on() (sum(rate(inventory_server_handled_total{code=\"0\"}[$__rate_interval])) > 0.5)",
           "instant": true,
           "legendFormat": ""
         }
@@ -760,7 +760,7 @@
         "graphMode": "area",
         "textMode": "auto"
       },
-      "description": "缓存是否还在生效的直接代理：v0.0.19 是 2.2 次/请求，v0.0.20 起 0.16（两级读缓存）。它悄悄爬回 2 就是缓存失效了（TTL 被关、LRU 太小、或者开始 BUCKET_CLOSED 回源）。",
+      "description": "缓存是否还在生效的直接代理：v0.0.19 是 2.2 次/请求，v0.0.20 起 0.16（两级读缓存）。它悄悄爬回 2 就是缓存失效了（TTL 被关、LRU 太小、或者开始 BUCKET_CLOSED 回源）。分母是全服务成功请求速率（不吃 $kind/$op），成功请求不足 0.5/s 时直接无数据——空载时后台 loop 仍在跑，给点流量少的时段算这个比值只会得到假数。",
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -803,7 +803,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (op) (rate(inventory_db_query_seconds_count{op=~\"SELECT|INSERT|UPDATE|COMMIT\"}[$__rate_interval])) / clamp_min(sum(rate(inventory_server_handled_total{kind=~\"$kind\",operation=~\"$op\",code=\"0\"}[$__rate_interval])), 0.001)",
+          "expr": "sum by (op) (rate(inventory_db_query_seconds_count{op=~\"SELECT|INSERT|UPDATE|COMMIT\"}[$__rate_interval])) / clamp_min(sum(rate(inventory_server_handled_total{code=\"0\"}[$__rate_interval])), 1) and on() (sum(rate(inventory_server_handled_total{code=\"0\"}[$__rate_interval])) > 0.5)",
           "legendFormat": "{{op}}"
         }
       ],
@@ -821,7 +821,7 @@
           "sort": "desc"
         }
       },
-      "description": "分母是成功请求数。INSERT/COMMIT 每次落账一笔，摊到每个请求上应该远小于 1（攒批）。",
+      "description": "分母是全服务成功请求数。INSERT/COMMIT 每次落账一笔，摊到每个请求上应该远小于 1（攒批）。",
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -851,7 +851,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(inventory_redis_cmd_seconds_count[$__rate_interval])) / clamp_min(sum(rate(inventory_server_handled_total{kind=~\"$kind\",operation=~\"$op\",code=\"0\"}[$__rate_interval])), 0.001)",
+          "expr": "sum(rate(inventory_redis_cmd_seconds_count[$__rate_interval])) / clamp_min(sum(rate(inventory_server_handled_total{code=\"0\"}[$__rate_interval])), 1) and on() (sum(rate(inventory_server_handled_total{code=\"0\"}[$__rate_interval])) > 0.5)",
           "instant": true,
           "legendFormat": ""
         }
@@ -868,7 +868,7 @@
         "graphMode": "area",
         "textMode": "auto"
       },
-      "description": "热路径只有一次 EVALSHA（扣减 + 在途计数同一个脚本）。它从 1 涨到 3~5，说明每次扣减多了几次 Redis 往返——常见于回源、补量、幂等标记各自的额外命令。",
+      "description": "热路径只有一次 EVALSHA（扣减 + 在途计数同一个脚本）。它从 1 涨到 3~5，说明每次扣减多了几次 Redis 往返——常见于回源、补量、幂等标记各自的额外命令。分母同上（全服务成功请求），无流量时面板无数据。",
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -911,12 +911,12 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "1000 * sum(rate(inventory_db_query_seconds_sum[$__rate_interval])) / clamp_min(sum(rate(inventory_server_handled_total{kind=~\"$kind\",operation=~\"$op\",code=\"0\"}[$__rate_interval])), 0.001)",
+          "expr": "1000 * sum(rate(inventory_db_query_seconds_sum[$__rate_interval])) / clamp_min(sum(rate(inventory_server_handled_total{code=\"0\"}[$__rate_interval])), 1) and on() (sum(rate(inventory_server_handled_total{code=\"0\"}[$__rate_interval])) > 0.5)",
           "legendFormat": "SQL 执行"
         },
         {
           "refId": "B",
-          "expr": "1000 * sum(rate(inventory_redis_cmd_seconds_sum[$__rate_interval])) / clamp_min(sum(rate(inventory_server_handled_total{kind=~\"$kind\",operation=~\"$op\",code=\"0\"}[$__rate_interval])), 0.001)",
+          "expr": "1000 * sum(rate(inventory_redis_cmd_seconds_sum[$__rate_interval])) / clamp_min(sum(rate(inventory_server_handled_total{code=\"0\"}[$__rate_interval])), 1) and on() (sum(rate(inventory_server_handled_total{code=\"0\"}[$__rate_interval])) > 0.5)",
           "legendFormat": "Redis 命令"
         },
         {
@@ -939,7 +939,7 @@
           "sort": "desc"
         }
       },
-      "description": "这张图回答「这一版的时间花在哪一层」。等连接那条涨而 SQL 不涨 = 池子不够；两条一起涨 = 下游整体变慢。",
+      "description": "这张图回答「这一版的时间花在哪一层」。等连接那条涨而 SQL 不涨 = 池子不够；两条一起涨 = 下游整体变慢。前两条与上面两个比值同分母；第三条是连接池自己的均值，不受流量口径影响。",
       "fieldConfig": {
         "defaults": {
           "unit": "ms",

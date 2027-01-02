@@ -263,8 +263,21 @@ SEL = '{kind=~"$kind",operation=~"$op"}'
 SEL_OK = '{kind=~"$kind",operation=~"$op",code="0"}'
 SEL_ERR = '{kind=~"$kind",operation=~"$op",code!="0"}'
 
-# 每请求的分母：成功请求数/秒。夹一个下限，避免空流量时除零把整条曲线顶到天上。
-PER_REQ = f'clamp_min(sum(rate(inventory_server_handled_total{SEL_OK}[$__rate_interval])), 0.001)'
+# 每请求的分子/分母口径（v0.0.23 修）：
+#
+#   分子全是"全服务"的量：inventory_db_query_seconds_count / inventory_redis_cmd_seconds_count
+#   都没有 kind/operation 维度。分母如果跟着 $kind/$op 收窄，就等于把全局 SQL 摊到
+#   某一个接口的成功请求上 —— 选 /Get 这种低频 op 时比值会凭空高一个量级。
+#   所以分母统一用**全服务成功请求速率**，不吃变量。
+#
+# 下限取 1（不是 0.001）：空载时后台 loop 仍在跑（结算空转 2 条 SELECT、nudge 每 100ms
+# 一次 GETDEL = 10 条/s），除以 0.001 会把 0.13 条/s 显示成 133"次/请求"、
+# 9.97 条/s 显示成 9967"次/请求"。这正是看板在没流量时冒几百/几 k 的原因。
+DEN_ALL = 'sum(rate(inventory_server_handled_total{code="0"}[$__rate_interval]))'
+PER_REQ = f'clamp_min({DEN_ALL}, 1)'
+# 没有流量时这个比值压根没有意义：成功请求不足 0.5/s 直接让面板无数据，
+# 比给一个假数诚实（`and` 的优先级低于 `/`，左式照常算完再被右边筛）。
+NO_TRAFFIC = f'and on() ({DEN_ALL} > 0.5)'
 
 
 def deduct_board() -> dict:
@@ -332,29 +345,36 @@ def deduct_board() -> dict:
            thresholds=[("green", 0.0), ("yellow", 0.01), ("red", 0.05)])
     b.row("单位成本：每请求花在哪儿")
     b.stat("每请求 SQL 次数",
-           f'sum(rate(inventory_db_query_seconds_count{{op=~"SELECT|INSERT|UPDATE"}}[$__rate_interval])) / {PER_REQ}',
+           f'sum(rate(inventory_db_query_seconds_count{{op=~"SELECT|INSERT|UPDATE"}}[$__rate_interval])) / '
+           f'{PER_REQ} {NO_TRAFFIC}',
            "short", decimals=2,
            desc="缓存是否还在生效的直接代理：v0.0.19 是 2.2 次/请求，v0.0.20 起 0.16（两级读缓存）。"
-                "它悄悄爬回 2 就是缓存失效了（TTL 被关、LRU 太小、或者开始 BUCKET_CLOSED 回源）。",
+                "它悄悄爬回 2 就是缓存失效了（TTL 被关、LRU 太小、或者开始 BUCKET_CLOSED 回源）。"
+                "分母是全服务成功请求速率（不吃 $kind/$op），成功请求不足 0.5/s 时直接无数据——"
+                "空载时后台 loop 仍在跑，给点流量少的时段算这个比值只会得到假数。",
            thresholds=[("green", 0.0), ("yellow", 0.5), ("red", 1.5)])
 
     b.ts("每请求 SQL 次数（按动词）",
          [(f'sum by (op) (rate(inventory_db_query_seconds_count{{op=~"SELECT|INSERT|UPDATE|COMMIT"}}'
-           '[$__rate_interval])) / ' + PER_REQ, "{{op}}")], "short",
-         desc="分母是成功请求数。INSERT/COMMIT 每次落账一笔，摊到每个请求上应该远小于 1（攒批）。")
+           f'[$__rate_interval])) / {PER_REQ} {NO_TRAFFIC}', "{{op}}")], "short",
+         desc="分母是全服务成功请求数。INSERT/COMMIT 每次落账一笔，摊到每个请求上应该远小于 1（攒批）。")
     b.stat("每请求 Redis 命令数",
-           "sum(rate(inventory_redis_cmd_seconds_count[$__rate_interval])) / " + PER_REQ, "short",
+           f'sum(rate(inventory_redis_cmd_seconds_count[$__rate_interval])) / {PER_REQ} {NO_TRAFFIC}', "short",
            decimals=2,
            desc="热路径只有一次 EVALSHA（扣减 + 在途计数同一个脚本）。它从 1 涨到 3~5，说明每次扣减多了"
-                "几次 Redis 往返——常见于回源、补量、幂等标记各自的额外命令。",
+                "几次 Redis 往返——常见于回源、补量、幂等标记各自的额外命令。"
+                "分母同上（全服务成功请求），无流量时面板无数据。",
            thresholds=[("green", 0.0), ("yellow", 2), ("red", 4)])
     b.ts("每请求耗时归属（SQL / Redis / 等连接）",
-         [("1000 * sum(rate(inventory_db_query_seconds_sum[$__rate_interval])) / " + PER_REQ, "SQL 执行"),
-          ("1000 * sum(rate(inventory_redis_cmd_seconds_sum[$__rate_interval])) / " + PER_REQ, "Redis 命令"),
+         [(f"1000 * sum(rate(inventory_db_query_seconds_sum[$__rate_interval])) / {PER_REQ} {NO_TRAFFIC}",
+           "SQL 执行"),
+          (f"1000 * sum(rate(inventory_redis_cmd_seconds_sum[$__rate_interval])) / {PER_REQ} {NO_TRAFFIC}",
+           "Redis 命令"),
           ("1000 * rate(inventory_db_pool_acquire_seconds_total[$__rate_interval]) / "
            "clamp_min(rate(inventory_db_pool_acquire_total[$__rate_interval]), 0.001)", "等连接（均值）")],
          "ms",
-         desc="这张图回答「这一版的时间花在哪一层」。等连接那条涨而 SQL 不涨 = 池子不够；两条一起涨 = 下游整体变慢。")
+         desc="这张图回答「这一版的时间花在哪一层」。等连接那条涨而 SQL 不涨 = 池子不够；两条一起涨 = 下游整体变慢。"
+              "前两条与上面两个比值同分母；第三条是连接池自己的均值，不受流量口径影响。")
     b.ts("Redis 命令分位（p99）",
          [('histogram_quantile(0.99, sum by (le, cmd) (rate(inventory_redis_cmd_seconds_bucket'
            '[$__rate_interval])))', "{{cmd}} p99")], "s",
@@ -495,8 +515,9 @@ def storage_board() -> dict:
               desc="分位只给三条线，热力图给的是「主体在哪个量级」。出现第二条亮带通常是慢查询混进来了。")
     b.ts("每请求 SQL 次数（按动词）",
          [(f'sum by (op) (rate(inventory_db_query_seconds_count{{op=~"SELECT|INSERT|UPDATE"}}'
-           '[$__rate_interval])) / ' + PER_REQ, "{{op}}")], "short", w=24,
-         desc="和扣减链路那张同源，但这里按动词拆开：SELECT 那条是读缓存的体检指标。")
+           f'[$__rate_interval])) / {PER_REQ} {NO_TRAFFIC}', "{{op}}")], "short", w=24,
+         desc="和扣减链路那张同源，但这里按动词拆开：SELECT 那条是读缓存的体检指标。"
+              "分母是全服务成功请求速率，无流量时无数据。")
 
     b.row("连接池")
     b.ts("池占用率",

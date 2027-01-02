@@ -762,6 +762,16 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
 
 - `v0.0.20` — 扣减热路径的两级只读缓存（[ADR-0021](docs/adr/0021-hot-path-read-caches.md)）。
 - `v0.0.21` — SQL 插桩的派生量改成按语句原文查表：动词 / sqlc 名 / 压平截断后的语句一次算好，
+- `v0.0.23` — 修看板"单位成本"在空流量时报假数。症状：没流量时看板显示"每请求 SQL 次数 133"、
+  "每请求 Redis 命令数 9967"。根因是**分母被 `clamp_min(..., 0.001)` 兜到 0.001**：空载时成功请求
+  0/s，而后台 loop 仍在跑（结算空转 2 条 SELECT/次、`nudge` 每 100ms 一次 `GETDEL` = 10 条/s），
+  0.13 条/s ÷ 0.001 = 133、9.97 条/s ÷ 0.001 = 9967。另外分子是全服务量、分母吃 `$kind`/`$op`
+  变量，选 `/Get` 这种低频 op 时还会把全局 SQL 摊到极少成功请求上、凭空高一个量级。
+  改法（`scripts/gen_dashboards.py` 的 6 条表达式：SQL 次数、SQL 按动词 ×2、Redis 命令数、
+  耗时归属 ×2）：分母统一成**全服务**成功请求速率、下限 `clamp_min(..., 1)`、再加
+  `and on() (...) > 0.5` 让成功请求低于 0.5/s 时直接无数据。用 `promql/promqltest` 起真实引擎
+  断言过三档语义（空载无数据 / 0.3 请求/s 无数据 / 1 请求/s 时比值照常）；101 条表达式逐条过
+  `promql/parser`（4 条 LogQL 跳过）；`make dashboards-check` 通过。
 - `v0.0.22` — 监控看板补齐：总览之外新增三张专项看板（**扣减链路** `inventory-deduct`、**锁单与结算**
   `inventory-lock-settle`、**存储与依赖** `inventory-storage`），把之前"有指标没面板"的
   `lock_topup_*`、`gate_drain_seconds`、`settle_*`（轮次/单轮耗时/一圈耗时/本圈进度/当前间隔）、

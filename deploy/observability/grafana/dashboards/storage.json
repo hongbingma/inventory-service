@@ -326,7 +326,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (op) (rate(inventory_db_query_seconds_count{op=~\"SELECT|INSERT|UPDATE\"}[$__rate_interval])) / clamp_min(sum(rate(inventory_server_handled_total{kind=~\"$kind\",operation=~\"$op\",code=\"0\"}[$__rate_interval])), 0.001)",
+          "expr": "sum by (op) (rate(inventory_db_query_seconds_count{op=~\"SELECT|INSERT|UPDATE\"}[$__rate_interval])) / clamp_min(sum(rate(inventory_server_handled_total{code=\"0\"}[$__rate_interval])), 1) and on() (sum(rate(inventory_server_handled_total{code=\"0\"}[$__rate_interval])) > 0.5)",
           "legendFormat": "{{op}}"
         }
       ],
@@ -344,7 +344,7 @@
           "sort": "desc"
         }
       },
-      "description": "和扣减链路那张同源，但这里按动词拆开：SELECT 那条是读缓存的体检指标。",
+      "description": "和扣减链路那张同源，但这里按动词拆开：SELECT 那条是读缓存的体检指标。分母是全服务成功请求速率，无流量时无数据。",
       "fieldConfig": {
         "defaults": {
           "unit": "short",

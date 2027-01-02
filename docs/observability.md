@@ -249,6 +249,15 @@ cAdvisor 8080（每容器 cgroup） ─scrape──▶ Prometheus ──┼─�
   每张专项看板顶部都有另外三张的链接（`links`），时间范围与变量跟着走。
 - **单位成本比绝对量值更有用**：扣减看板里的"每请求 SQL 次数"和"每请求耗时归属"是
   容量讨论的共同语言——`SELECT` 从 2.22 爬回 2.0 就说明读缓存失效了，不用等 p99 恶化。
+- **单位成本的分母是全服务成功请求速率，无流量时不出数**（v0.0.23 修）。分子
+  `inventory_db_query_seconds_count` / `inventory_redis_cmd_seconds_count` 没有
+  `kind`/`operation` 维度，天然是全服务的量；分母若跟着 `$kind`/`$op` 收窄，等于把全局 SQL
+  摊到某个接口的少量成功请求上（选 `/Get` 这种低频 op 会凭空高一个量级）。所以分母统一写成
+  `sum(rate(inventory_server_handled_total{code="0"}[$__rate_interval]))`，
+  下限 `clamp_min(..., 1)`（不是 0.001），并加 `and on() (... > 0.5)`：成功请求不足 0.5/s
+  时面板显示"无数据"。否则空载时后台活动（结算空转的 2 条 SELECT、`nudge` 每 100ms 一次
+  `GETDEL`）会被除以 0.001，变成"每请求几百次 SQL / 几千条 Redis 命令"这种假数——
+  实测空载：SQL 0.13 条/s → 显示 133，Redis 9.97 条/s → 显示 9967。
 - **补量与排空必须按 `result` 看**。只看总量时，"settled 变多"既可能是扣减变多，也可能是补量在
   自激；`skipped / rebuilt / no_bucket / timeout / stale` 这几个 result 才是判据。
 
