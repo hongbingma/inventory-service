@@ -202,9 +202,10 @@ func runSoak(cf *commonFlags, o soakOpts) error {
 	}()
 
 	start = time.Now()
+	mix := cf.newMix(c, invID)
 	res := run(runCtx, workerPlan{
 		conc: o.conc, limiter: limiter, newReq: cf.reqFactory(sku, runID, "main"),
-		client: c, live: live, deadline: start.Add(o.duration),
+		client: c, live: live, deadline: start.Add(o.duration), mix: mix,
 	})
 	elapsed := time.Since(start)
 	close(loadDone) // 先停采样，避免末尾那一行采到"压测已经结束"的假状态
@@ -212,6 +213,9 @@ func runSoak(cf *commonFlags, o soakOpts) error {
 	cancel()
 
 	printSoakSummary(os.Stdout, res, samples, elapsed, o)
+	if mix != nil {
+		printMixReport(os.Stdout, mix)
+	}
 	if cf.csv != "" {
 		if werr := writeSoakCSV(cf.csv, samples); werr != nil {
 			fmt.Fprintf(os.Stderr, "写 csv 失败: %v\n", werr)

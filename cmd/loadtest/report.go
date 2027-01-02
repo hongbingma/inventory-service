@@ -145,3 +145,43 @@ func bucketPercentiles(b bucket, q float64) float64 {
 	sort.Slice(d, func(i, j int) bool { return d[i] < d[j] })
 	return ms(d[int(float64(len(d)-1)*q)])
 }
+
+// printMixReport 单独打写侧的统计。
+//
+// 和扣减的 report 分开放，是因为它回答的问题不一样：扣减看吞吐/分位，
+// 编辑看"路径分布 + 写冲突率"。合成一张表会让人拿编辑的 p99 去质疑扣减。
+func printMixReport(w io.Writer, m *mixPlan) {
+	ok, fail, mean, reasons, modes := m.stats()
+	total := ok + fail
+	fmt.Fprintf(w, "\n== 混合写（每 %d 笔扣减 1 次编辑）==\n", m.every)
+	fmt.Fprintf(w, "编辑 %d 笔  成功 %d  失败 %d  平均耗时 %.2fms\n", total, ok, fail, ms(mean))
+	if len(modes) > 0 {
+		keys := make([]string, 0, len(modes))
+		for k := range modes {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(w, "  路径 %s: %d\n", k, modes[k])
+		}
+	}
+	if len(reasons) > 0 {
+		keys := make([]string, 0, len(reasons))
+		for k := range reasons {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		fmt.Fprintf(w, "  失败 reason:")
+		for _, k := range keys {
+			fmt.Fprintf(w, " %s=%d", k, reasons[k])
+		}
+		fmt.Fprintln(w)
+	}
+	// STALE_VERSION 是期望内的：两个编辑撞上同一个 version，一个成功一个 409。
+	// 真该警惕的是 COLLECT 路径占比 —— 它说明编辑落到了"要关桶"的那一支，
+	// 也就是 target 被打到了 lq 以下，和"补货"的意图相反。
+	if n := modes["COLLECT"] + modes["COLLECTED"]; n > 0 && total > 0 {
+		fmt.Fprintf(w, "⚠ 有 %d 笔编辑走了收口路径（%.1f%%）：target 打到了 lq 以下，会关桶重开，别在压测里这么设\n",
+			n, float64(n)*100/float64(total))
+	}
+}

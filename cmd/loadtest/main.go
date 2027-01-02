@@ -66,6 +66,10 @@ type commonFlags struct {
 	progress     time.Duration
 	csv          string
 	settleWait   time.Duration
+	// mixEdit > 0 时，每 1/mixEdit 笔扣减跟一次"编辑库存（往上加）"，模拟商家边卖边补货。
+	// 写成比例而不是绝对速率：比例才和"扣减多快"解耦，扣减提速时写侧跟着提速。
+	mixEdit  float64
+	mixDelta int64
 }
 
 func newRootCmd() *cobra.Command {
@@ -99,8 +103,28 @@ func newRootCmd() *cobra.Command {
 	root.PersistentFlags().DurationVar(&cf.settleWait, "settle-wait", 2*time.Second,
 		"压测结束后等待在途明细落账的时间（服务端 quiet_period + 批量 flush 需要一点时间）")
 
+	root.PersistentFlags().Float64Var(&cf.mixEdit, "mix-edit", 0,
+		"混合写配比：每 1/N 笔扣减附带一次编辑库存（N=该值，如 0.02 表示 2%）；0 = 只读不写")
+	root.PersistentFlags().Int64Var(&cf.mixDelta, "mix-edit-delta", 50,
+		"编辑库存时往上加的幅度上限（target = 当前 sq + 1..N）")
+
 	root.AddCommand(newLoadCmd(cf), newSoakCmd(cf))
 	return root
+}
+
+// newMix 把 --mix-edit 变成计划：0 或 1/N 取整为 0 时返回 nil（= 纯读）。
+func (cf *commonFlags) newMix(c loadClient, invID int64) *mixPlan {
+	if cf.mixEdit <= 0 || cf.mixEdit > 1 {
+		return nil
+	}
+	every := int64(1 / cf.mixEdit)
+	if every < 1 {
+		every = 1
+	}
+	return &mixPlan{
+		every: every, delta: cf.mixDelta, invID: invID, client: c,
+		reasons: map[string]int64{}, modes: map[string]int64{},
+	}
 }
 
 func (cf *commonFlags) resolveAddr() string {

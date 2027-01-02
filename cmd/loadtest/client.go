@@ -33,6 +33,10 @@ type loadClient interface {
 	// ReconcileInventory 走运维面接口读全量四个记账量。商户面 Get 只剩一个 sq，
 	// 压测要判断"扣了没记账"必须看 wq，所以这里单独开一条读。
 	ReconcileInventory(ctx context.Context, inventoryID int64) (*v1.ReconcileInventoryReply, error)
+	// SetQuantity 编辑库存（写绝对值）。混合压测用它模拟"商家补货"：
+	// 只往上加，走直改快路径，不关桶、不影响正在跑的扣减。
+	// 返回 (mode, reason)：mode 是服务端回报的路径（DIRECT/COLLECT…），reason == "OK" 表示成功。
+	SetQuantity(ctx context.Context, in *v1.SetInventoryQuantityRequest, requestNo string) (string, string)
 	// Probe 判断"服务是否已经在响应"。读一个不存在的 id 即可：
 	// 只要回的是业务错误（NOT_FOUND）就算就绪，只有连接层错误才算没起来。
 	Probe(ctx context.Context) error
@@ -96,6 +100,18 @@ func (g *grpcClient) Deduct(ctx context.Context, in *v1.DeductRequest, requestNo
 	rctx = metadata.AppendToOutgoingContext(rctx, "x-request-no", requestNo)
 	_, err := g.c.Deduct(rctx, in)
 	return reasonOf(err)
+}
+
+func (g *grpcClient) SetQuantity(ctx context.Context, in *v1.SetInventoryQuantityRequest, requestNo string) (string, string) {
+	// 同 Deduct：脱离压测窗口的取消，只留自己的超时。
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), g.timeout)
+	defer cancel()
+	rctx = metadata.AppendToOutgoingContext(rctx, "x-request-no", requestNo)
+	rep, err := g.c.SetInventoryQuantity(rctx, in)
+	if err != nil {
+		return "", reasonOf(err)
+	}
+	return rep.GetMode().String(), "OK"
 }
 
 func (g *grpcClient) Get(ctx context.Context, id int64) (*v1.GetReply, error) {
@@ -218,6 +234,20 @@ func (h *httpClient) Deduct(ctx context.Context, in *v1.DeductRequest, requestNo
 		return "TRANSPORT"
 	}
 	return "OK"
+}
+
+func (h *httpClient) SetQuantity(ctx context.Context, in *v1.SetInventoryQuantityRequest, requestNo string) (string, string) {
+	var out v1.SetInventoryQuantityReply
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), h.timeout)
+	defer cancel()
+	path := fmt.Sprintf("/api/v1/inventory/%d/quantity", in.GetInventoryId())
+	if err := h.post(rctx, path, in, &out, requestNo); err != nil {
+		if re, ok := err.(*httpReasonError); ok {
+			return "", re.reason
+		}
+		return "", "TRANSPORT"
+	}
+	return out.GetMode().String(), "OK"
 }
 
 func (h *httpClient) Get(ctx context.Context, id int64) (*v1.GetReply, error) {

@@ -125,6 +125,7 @@ func runLoad(cf *commonFlags, conc int, duration time.Duration, total int, qps f
 	plan := workerPlan{
 		conc: conc, total: total, limiter: limiter,
 		newReq: cf.reqFactory(sku, runID, "main"), client: c, keepSamples: true,
+		mix: cf.newMix(c, invID),
 	}
 	if total <= 0 {
 		plan.deadline = start.Add(duration)
@@ -133,6 +134,9 @@ func runLoad(cf *commonFlags, conc int, duration time.Duration, total int, qps f
 	elapsed := time.Since(start)
 
 	printLoadReport(os.Stdout, res, elapsed, conc)
+	if plan.mix != nil {
+		printMixReport(os.Stdout, plan.mix)
+	}
 	if cf.csv != "" {
 		if werr := writeLoadCSV(cf.csv, res.series); werr != nil {
 			fmt.Fprintf(os.Stderr, "写 csv 失败: %v\n", werr)

@@ -57,6 +57,83 @@ type bucket struct {
 // soak 跑 30 分钟、每秒上千请求时，全留会吃掉几十 MB；留前 N 个足够算分位，也足够看趋势。
 const maxBucketSamples = 2000
 
+// mixPlan 是"边打边改"的写侧：每 every 笔扣减跟一次编辑库存。
+//
+// 为什么混在扣减 worker 里、而不是单开 goroutine：配比（ratio）只有这样才是真配比——
+// 单开 goroutine 只能给"每秒几次"的绝对速率，扣减一快一慢，配比就漂了。
+// 统计**必须分开**（deduct 的分位里不能掺编辑的延迟），否则 p99 会被一次 COLLECT 路径的
+// 编辑拉爆，读的人会以为扣减变慢了。
+type mixPlan struct {
+	every  int64 // 每 N 笔扣减跟一次编辑
+	delta  int64 // 编辑时往上加多少（target = 当前 sq + [1,delta]）
+	invID  int64
+	client loadClient
+
+	mu      sync.Mutex
+	ok      int64
+	fail    int64
+	sum     time.Duration
+	reasons map[string]int64
+	modes   map[string]int64
+}
+
+func (m *mixPlan) stats() (ok, fail int64, mean time.Duration, reasons, modes map[string]int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	mean = 0
+	if n := m.ok + m.fail; n > 0 {
+		mean = m.sum / time.Duration(n)
+	}
+	return m.ok, m.fail, mean, m.reasons, m.modes
+}
+
+// edit 走"读当前 sq → 设 target = sq + delta"。
+//
+// 为什么带 expected_version：商户面本来就要求 CAS，不带就是"人工应急"语义，
+// 压测要压的正是带 CAS 的那条路。并发下另一个编辑先提交会拿 STALE_VERSION——
+// 那是正常的写冲突，单独计数，不算失败。
+func (m *mixPlan) edit(ctx context.Context, seq int64) {
+	t0 := time.Now()
+	defer func() {
+		m.mu.Lock()
+		m.sum += time.Since(t0)
+		m.mu.Unlock()
+	}()
+
+	g, err := m.client.Get(ctx, m.invID)
+	var mode, reason string
+	switch {
+	case err != nil:
+		mode, reason = "", "GET_FAILED"
+	default:
+		delta := m.delta
+		if delta <= 0 {
+			delta = 1
+		}
+		// 增量按"第几次编辑"轮转，而不是按 seq 取模：编辑点本身就是 seq%every==0 的时刻，
+		// 按 seq 取模会永远落在同一个余数上（every==delta 时恒等于 1），补货幅度就成了常量。
+		inc := (seq/m.every)%delta + 1
+		reqNo := fmt.Sprintf("MIX-%d-%d", m.invID, seq)
+		mode, reason = m.client.SetQuantity(ctx, &v1.SetInventoryQuantityRequest{
+			InventoryId:     m.invID,
+			TargetSq:        g.GetSq() + inc,
+			ExpectedVersion: g.GetVersion(),
+			Operator:        "loadtest-mix",
+			Reason:          "混合压测：模拟商家补货",
+		}, reqNo)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if reason == "OK" {
+		m.ok++
+		m.modes[mode]++
+	} else {
+		m.fail++
+		m.reasons[reason]++
+	}
+}
+
 type workerPlan struct {
 	conc        int
 	total       int // >0 表示按数量跑
@@ -66,6 +143,8 @@ type workerPlan struct {
 	keepSamples bool
 	// live 非空时，每完成一个请求就累加一次：soak 的采样器靠它算增量 QPS，不需要读 result。
 	live *liveCounters
+	// mix 非空时：每 mix.every 笔扣减跟一次编辑库存（写侧），统计独立。
+	mix *mixPlan
 	// deadline 是压测窗口的硬终点：晚于它才返回的请求属于"关窗口时的尾巴"，
 	// 既不算成功也不算失败（否则 soak 的 0.1% 错误率全由收尾竞态贡献）。
 	deadline time.Time
@@ -144,6 +223,12 @@ func run(ctx context.Context, p workerPlan) *result {
 					b.latency = append(b.latency, dur)
 				}
 				mu.Unlock()
+
+				// 写侧放在扣减之后：编辑本身是慢操作（可能走收口），
+				// 放在前面会把 worker 从"扣减节奏"里拽出来，前几十毫秒的 QPS 全是假的。
+				if p.mix != nil && p.mix.every > 0 && seq%p.mix.every == 0 {
+					p.mix.edit(ctx, seq)
+				}
 			}
 		}()
 	}
