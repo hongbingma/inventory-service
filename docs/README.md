@@ -56,6 +56,7 @@
 | [0017](adr/0017-reclaim-clamp-always-by-bucket-remainder.md) | 回收归还量永远以桶余为上限 | 钳制不看 `drained`：在途计数自己有 TTL，过期后"漂移自愈"会变成"额度复活"（超卖）；`RemainingDetail` 区分"桶里是 0"与"键全没了"，后者按账面归还 |
 | [0018](adr/0018-slot-migration-and-eval.md) | 搬 slot 期间多键 EVAL 的真实行为 | 窗口从 `SETSLOT MIGRATING` 起算而不是"搬键那几秒"：每笔扣减都要新建 `:r:`/`:if`，源节点对不存在的键一律 `TRYAGAIN`，ASK 跟到目标也一样被挡；重放严格一次（标记与桶同槽一起搬）。据此拆出 `SLOT_MIGRATING`(503+`retry_after`)、`OUTCOME_UNKNOWN` 补 cause、集群模式收紧重试退避、修 `ScanFamilies` 并发写 map（`ForEachMaster` 回调是并发的，原实现会 fatal） |
 | [0019](adr/0019-http-resource-shape.md) | HTTP 形状：读用 GET、设用 PUT、动作仍 POST | 批量读改 `GET /inventory?inventory_ids=1&...`（只有重复 key 形态能解析）、设绝对值改 `PUT .../quantity`、排期集合挪到 `/auto-lock-plans`；动作段保持 POST 动词，不用 `:verb` 后缀（`42:merge` 会被 `{inventory_id}` 吃掉变成 400 而非 405）；旧形状直接下线、不留别名（调用方随版本发；留别名则多出不可标记 deprecated 的重复 operation） |
+| [0021](adr/0021-hot-path-read-caches.md) | 扣减热路径的两条只读查询各配一个进程内缓存 | `biz_key→id` 不可变（定长 LRU、无 TTL、不缓存负结果）；`库存→生效锁单` 带 TTL + 本进程失效 + **`BUCKET_CLOSED` 即回源、只有换了单才重试一次**。前提是 `rebuildOnce` 校 `lo.Status != StatusActive`，所以陈旧缓存最坏是一次可重试的 503；实测 SELECT 2.22→0.16 次/请求、并发 200 5971→8610 QPS |
 | [0020](adr/0020-list-pagination-keyset.md) | 列表 keyset 分页 | 排序键必须用 `plan_id`（`next_run_at` 会被认领立刻前移且不唯一，当游标会跳行）；`limit` 同号改名 `page_size`、加 opaque `page_token`（明文十进制 id，形状归 proto 正则、越界归 biz）；多取一条探测下一页；不新建索引 |
 
 ## 生成与校验链路
