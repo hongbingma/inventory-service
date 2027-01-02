@@ -50,6 +50,22 @@ func TestMapErrorContextErrors(t *testing.T) {
 			reason: v1.ErrorReason_ERROR_REASON_CLIENT_CLOSED,
 		},
 		{
+			// 迁 slot 期间 Redis 在脚本执行前就把请求挡回来了：确定没写任何东西。
+			// 报成 OUTCOME_UNKNOWN 会让调用方按幂等键去收敛一个没发生的写（ADR-0018）。
+			name:   "集群搬迁 slot → 503 SLOT_MIGRATING",
+			err:    fmt.Errorf("%w: admit: TRYAGAIN Multiple keys request during rehashing of slot", biz.ErrSlotMigrating),
+			code:   503,
+			reason: v1.ErrorReason_ERROR_REASON_SLOT_MIGRATING,
+		},
+		{
+			// 结局未知必须带 cause：否则日志里只剩一个 cause = <nil>，
+			// 运维分不清底层是超时、断连还是被集群打回（ADR-0018 就是这么被发现的）。
+			name:   "结局未知保留 cause 链",
+			err:    fmt.Errorf("%w: admit: context deadline exceeded", biz.ErrUnknownOutcome),
+			code:   503,
+			reason: v1.ErrorReason_ERROR_REASON_OUTCOME_UNKNOWN,
+		},
+		{
 			name:   "真正的未归因错误还是 500",
 			err:    errors.New("disk on fire"),
 			code:   500,
@@ -83,6 +99,10 @@ func reasonOf(r v1.ErrorReason) string {
 		return "TIMEOUT"
 	case v1.ErrorReason_ERROR_REASON_INTERNAL:
 		return "INTERNAL"
+	case v1.ErrorReason_ERROR_REASON_SLOT_MIGRATING:
+		return "SLOT_MIGRATING"
+	case v1.ErrorReason_ERROR_REASON_OUTCOME_UNKNOWN:
+		return "OUTCOME_UNKNOWN"
 	}
 	return r.String()
 }

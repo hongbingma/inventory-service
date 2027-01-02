@@ -8,6 +8,7 @@ package data
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -80,11 +81,24 @@ func NewRedis(addrs []string, inst Instrumentation) (redis.UniversalClient, func
 	if len(addrs) == 0 {
 		return nil, func() {}, nil
 	}
-	rdb := redis.NewUniversalClient(&redis.UniversalOptions{
+	opts := &redis.UniversalOptions{
 		Addrs:        addrs,
 		PoolSize:     64,
 		MinIdleConns: 8,
-	})
+	}
+	if len(addrs) > 1 {
+		// 集群模式下把重试收紧：这里的重试只用来"换一次节点/再问一次拓扑"，
+		// 不值得为它烧掉整个请求预算。
+		//
+		// 实测（ADR-0018）：默认退避是 8/16/32ms，而请求预算是 30ms —— 迁 slot 期间
+		// 每次重试都撞 deadline，于是同一件事被报成两种语义：一部分 SLOT_MIGRATING
+		// （重试耗尽，真实错误浮出来），一部分 OUTCOME_UNKNOWN（先撞 deadline）。
+		// 收紧到 1~5ms 后，真实错误能在预算内浮出来，调用方拿到的是"确定没执行 + 退避 5s"。
+		opts.MaxRetries = 2
+		opts.MinRetryBackoff = time.Millisecond
+		opts.MaxRetryBackoff = 5 * time.Millisecond
+	}
+	rdb := redis.NewUniversalClient(opts)
 	rdb.AddHook(newRedisHook(inst))
 	cleanup := func() { _ = rdb.Close() }
 	ctx, cancel := context.WithTimeout(context.Background(), defaultPingTimeout)

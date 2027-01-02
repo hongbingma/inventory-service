@@ -73,4 +73,10 @@ var (
 	ErrBucketLost = errors.New("bucket lost")
 	// ErrBucketUnavailable：Redis 超时或断连，结局未知。
 	ErrBucketUnavailable = errors.New("bucket store unavailable")
+	// ErrSlotMigrating：集群正在搬迁这个 slot（TRYAGAIN/MOVED/ASK/CLUSTERDOWN/READONLY），
+	// 请求在脚本执行之前就被挡回来了 —— **确定一个字节都没写**。
+	//
+	// 它必须和 ErrBucketUnavailable 分开：前者只需要"重发"，后者要靠幂等标记收敛；
+	// 而对外报"结局未知"还会让运维把一次 reshard 当成随机故障去查（ADR-0018）。
+	ErrSlotMigrating = errors.New("slot migrating")
 )

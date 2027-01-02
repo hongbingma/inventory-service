@@ -229,6 +229,10 @@ func (u *Usecase) deductViaBucket(ctx context.Context, in DeductInput, invID int
 	case errors.Is(err, ErrBucketLost):
 		// 准入不可判定：要求调用方用同一个 request-no 重试
 		return DeductResult{}, ErrBucketClosed
+	case errors.Is(err, ErrSlotMigrating):
+		// 集群把脚本挡回来了（迁 slot / 拓扑变更）：确定没写任何东西，
+		// 原样上抛让 service 报 SLOT_MIGRATING，而不是"结局未知"(ADR-0018)。
+		return DeductResult{}, err
 	case err != nil:
 		slog.WarnContext(ctx, "bucket admit outcome unknown", "err", err, "request_no", in.RequestNo)
 		return DeductResult{}, ErrUnknownOutcome

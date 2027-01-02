@@ -61,8 +61,16 @@ func mapError(err error) error {
 		})
 	case errors.Is(err, biz.ErrDuplicateConflict):
 		return errs.New(v1.ErrorReason_ERROR_REASON_DUPLICATE_CONFLICT)
+	case errors.Is(err, biz.ErrSlotMigrating):
+		// 迁移窗口：这些错误在脚本执行前就返回了，重发即可，不需要幂等键收敛。
+		// 退避取 5s —— slot 搬迁是秒级到分钟级的动作，让调用方在 1s 内连打几十次没有意义。
+		return errs.NewMetaCause(v1.ErrorReason_ERROR_REASON_SLOT_MIGRATING, map[string]string{
+			errs.MetaRetryAfter: retryAfterSeconds(slotMigrateWait),
+		}, err)
 	case errors.Is(err, biz.ErrUnknownOutcome):
-		return errs.New(v1.ErrorReason_ERROR_REASON_OUTCOME_UNKNOWN)
+		// 必须带 cause：这是唯一"连底层是超时还是被集群打回都看不出来"的 reason，
+		// 之前它落成 cause = <nil>，运维只能靠猜（ADR-0018 就是这么被发现的）。
+		return errs.NewCause(v1.ErrorReason_ERROR_REASON_OUTCOME_UNKNOWN, err)
 	case errors.Is(err, biz.ErrNotFound):
 		return errs.New(v1.ErrorReason_ERROR_REASON_NOT_FOUND)
 	case errors.Is(err, biz.ErrInvalidState):
@@ -101,6 +109,11 @@ func mapError(err error) error {
 // 关桶发生在结算瞬间，重建由 auto_rebuild 的下一轮触发（默认 200ms 一次），
 // 保守取 1s —— 宁可比实际慢一点，也不要让调用方在 100ms 内把重试打成风暴。
 const bucketRebuildWait = time.Second
+
+// slotMigrateWait 是"集群搬完这个 slot 大概还要多久"的经验值。
+// 和 bucketRebuildWait 分开是因为量级差一个数量级：重建桶是 200ms 级的自愈，
+// 搬 slot 是秒级到分钟级的运维动作（键数受 marker_ttl × QPS 影响，见 ADR-0018）。
+const slotMigrateWait = 5 * time.Second
 
 // retryAfterSeconds 把退避时长换成秒（向上取整、至少 1s）：
 // 返回 "0" 等于告诉调用方"立刻重试"，那是自我放大的重试风暴。

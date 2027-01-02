@@ -45,6 +45,7 @@ var messages = map[v1.ErrorReason]string{
 	v1.ErrorReason_ERROR_REASON_CLIENT_CLOSED:      "调用方已关闭请求",
 	v1.ErrorReason_ERROR_REASON_TIMEOUT:            "请求超出预算，请用同一 x-request-no 重试",
 	v1.ErrorReason_ERROR_REASON_STALE_VERSION:      "版本号已过期，请重新读取后再调整",
+	v1.ErrorReason_ERROR_REASON_SLOT_MIGRATING:     "集群正在迁移该分片（slot），请稍后用同一 x-request-no 重试",
 }
 
 var (
@@ -160,6 +161,15 @@ func WithMeta(err error, meta map[string]string) error {
 // 对外只暴露目录里的 reason 与文案。
 func NewCause(r v1.ErrorReason, cause error) error {
 	return New(r).(*kerrors.Error).WithCause(cause)
+}
+
+// NewMetaCause 渲染错误，同时带 metadata 与 cause。
+//
+// 为什么要有它而不是让调用方先 NewCause 再 WithMeta：kratos 的 *Error 是不可变的，
+// WithMetadata 返回的是**新对象**，所以任何"先挂 cause、后合并 metadata"的写法都会
+// 把 cause 留在旧对象上 —— 最终日志里就是 cause = <nil>（ADR-0018 实测到的那一条）。
+func NewMetaCause(r v1.ErrorReason, meta map[string]string, cause error) error {
+	return New(r).(*kerrors.Error).WithMetadata(meta).WithCause(cause)
 }
 
 // Catalog 返回"枚举 → 注解状态码"，供文档生成与测试遍历。

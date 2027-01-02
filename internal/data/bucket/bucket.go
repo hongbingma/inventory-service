@@ -74,6 +74,45 @@ func (o Options) withDefaults() Options {
 	return o
 }
 
+// classify 决定"这次 Redis 失败算什么"：分两类，因为它们的调用方动作不同。
+//
+// 集群把请求打回来的几种（TRYAGAIN 正在搬 slot / MOVED 拓扑变了 / ASK 目标还没接手 /
+// CLUSTERDOWN 槽没全覆盖 / READONLY 打到了从节点 / CROSSSLOT 键不在一槽）都发生在
+// **脚本跑起来之前** —— 一个字节都没写。它们和"超时、断连"必须分开：
+//   - 前者是"确定未执行"，用同一 x-request-no 重试就是把这次请求重发一遍；
+//   - 后者是"结局未知"，重试靠的是幂等标记把重复的那一次认出来。
+//
+// 混成一个 sentinel 的后果是实测过的（ADR-0018）：迁 slot 期间每笔都是 503 OUTCOME_UNKNOWN，
+// 调用方以为发生了"扣了但没落账"，运维也看不出这是有人在 reshard。
+//
+// 判据用错误前缀而不是自建哨兵：这些前缀是 Redis 集群协议的一部分，go-redis 原样透传，
+// 我们不需要（也不应该）去解析节点地址。
+// 两个 %w：一个挂领域哨兵，一个把 Redis 原始错误留在链上。
+// 只写 %v 的话文本还在、链断了 —— 日志里的 cause 就变成 <nil>，
+// 排查时看不出底层是超时还是被集群打回（ADR-0018 的第一条观察就是它）。
+func classify(what string, err error) error {
+	sentinel := biz.ErrBucketUnavailable
+	if isClusterRedirect(err) {
+		sentinel = biz.ErrSlotMigrating
+	}
+	return fmt.Errorf("%w: %s: %w", sentinel, what, err)
+}
+
+func isClusterRedirect(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	for _, prefix := range []string{"TRYAGAIN", "MOVED", "ASK", "CLUSTERDOWN", "READONLY", "CROSSSLOT"} {
+		// 两条都判：HasErrorPrefix 认得 "(error) " 包装，但只对 redis 错误类型生效；
+		// 字符串前缀兜住"错误已被上层包过一层"以及 KVRocks 这类代理的形态。
+		if redis.HasErrorPrefix(err, prefix) || strings.HasPrefix(msg, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // Warnings 返回"能配但会变坏"的组合，由调用方在启动时打成日志。
 //
 // 不直接拒绝启动：这三项都是运维可调参数，把自己变成启动门槛的代价大于收益；
@@ -215,7 +254,7 @@ func inflightKey(lockOrderID int64) string {
 // 已经进了批次或在途的插入不受影响，仍由 DB 侧的 FOR UPDATE 收口。
 func (b *Bucket) SetGate(ctx context.Context, lockOrderID int64) error {
 	if err := b.rdb.Set(ctx, gateKey(lockOrderID), 1, b.gateTTL).Err(); err != nil {
-		return fmt.Errorf("%w: set gate: %v", biz.ErrBucketUnavailable, err)
+		return classify("set gate", err)
 	}
 	return nil
 }
@@ -224,7 +263,7 @@ func (b *Bucket) SetGate(ctx context.Context, lockOrderID int64) error {
 // 所以需要一个显式的"撤销"。
 func (b *Bucket) OpenGate(ctx context.Context, lockOrderID int64) error {
 	if err := b.rdb.Del(ctx, gateKey(lockOrderID)).Err(); err != nil {
-		return fmt.Errorf("%w: open gate: %v", biz.ErrBucketUnavailable, err)
+		return classify("open gate", err)
 	}
 	return nil
 }
@@ -244,7 +283,7 @@ func (b *Bucket) Init(ctx context.Context, lockOrderID int64, caps []int64, dbSe
 	args = append(args, dbSellable, int(b.keyTTL.Seconds()))
 	n, err := b.init.Run(ctx, b.rdb, keys, args...).Int()
 	if err != nil {
-		return 0, fmt.Errorf("%w: init: %v", biz.ErrBucketUnavailable, err)
+		return 0, classify("init", err)
 	}
 	return n, nil
 }
@@ -263,7 +302,7 @@ func (b *Bucket) Rebuild(ctx context.Context, lockOrderID int64, caps []int64, d
 	args = append(args, dbSellable, int(b.keyTTL.Seconds()))
 	n, err := b.rebuild.Run(ctx, b.rdb, keys, args...).Int()
 	if err != nil {
-		return 0, fmt.Errorf("%w: rebuild: %v", biz.ErrBucketUnavailable, err)
+		return 0, classify("rebuild", err)
 	}
 	return n, nil
 }
@@ -306,7 +345,7 @@ func (b *Bucket) AddCredit(ctx context.Context, lockOrderID int64, caps []int64,
 
 	raw, err := b.topup.Run(ctx, b.rdb, keys, args...).Result()
 	if err != nil {
-		return 0, fmt.Errorf("%w: topup: %v", biz.ErrBucketUnavailable, err)
+		return 0, classify("topup", err)
 	}
 	arr, ok := raw.([]any)
 	if !ok || len(arr) < 2 {
@@ -327,7 +366,7 @@ func (b *Bucket) AddCredit(ctx context.Context, lockOrderID int64, caps []int64,
 // 保证桶路径算出的"全局剩余"不落后于 DB 事实。
 func (b *Bucket) SetDBSellable(ctx context.Context, lockOrderID int64, dbSellable int64) error {
 	if err := b.rdb.Set(ctx, dbKey(lockOrderID), dbSellable, b.keyTTL).Err(); err != nil {
-		return fmt.Errorf("%w: set db snapshot: %v", biz.ErrBucketUnavailable, err)
+		return classify("set db snapshot", err)
 	}
 	return nil
 }
@@ -366,7 +405,7 @@ func (b *Bucket) Admit(ctx context.Context, req biz.BucketRequest) (biz.BucketRe
 	if err != nil {
 		// Redis 超时/断连：脚本可能已经执行、回执丢了 —— 这是"结局未知"，
 		// 绝不能当失败（调用方会用同一个 request-no 重试，标记保证不会多扣）。
-		return biz.BucketResult{}, fmt.Errorf("%w: admit: %v", biz.ErrBucketUnavailable, err)
+		return biz.BucketResult{}, classify("admit", err)
 	}
 
 	arr, ok := raw.([]any)
@@ -406,7 +445,7 @@ func (b *Bucket) RemainingDetail(ctx context.Context, lockOrderID int64, bucketC
 	}
 	vals, err := b.rdb.MGet(ctx, keys...).Result()
 	if err != nil {
-		return 0, 0, fmt.Errorf("%w: mget: %v", biz.ErrBucketUnavailable, err)
+		return 0, 0, classify("mget", err)
 	}
 	var total int64
 	missing := 0
@@ -433,7 +472,7 @@ func (b *Bucket) RemainingDetail(ctx context.Context, lockOrderID int64, bucketC
 // 要么是 stale_grace 强收），此时残留的计数只可能是漂移值。
 func (b *Bucket) Drop(ctx context.Context, lockOrderID int64) error {
 	if err := b.rdb.Del(ctx, dbKey(lockOrderID), gateKey(lockOrderID), inflightKey(lockOrderID)).Err(); err != nil {
-		return fmt.Errorf("%w: del db snapshot/gate/inflight: %v", biz.ErrBucketUnavailable, err)
+		return classify("del db snapshot/gate/inflight", err)
 	}
 	return scanDel(ctx, b.rdb, keyPrefix+tag(lockOrderID)+":b*")
 }
@@ -445,7 +484,7 @@ func (b *Bucket) Inflight(ctx context.Context, lockOrderID int64) (int64, error)
 		if errors.Is(err, redis.Nil) {
 			return 0, nil
 		}
-		return 0, fmt.Errorf("%w: get inflight: %v", biz.ErrBucketUnavailable, err)
+		return 0, classify("get inflight", err)
 	}
 	if v < 0 {
 		return 0, nil
@@ -462,7 +501,7 @@ func (b *Bucket) AckInflight(ctx context.Context, lockOrderID, n int64) error {
 		return nil
 	}
 	if _, err := b.ack.Run(ctx, b.rdb, []string{inflightKey(lockOrderID)}, n).Result(); err != nil {
-		return fmt.Errorf("%w: ack inflight: %v", biz.ErrBucketUnavailable, err)
+		return classify("ack inflight", err)
 	}
 	return nil
 }

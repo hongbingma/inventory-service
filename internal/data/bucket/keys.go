@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/redis/go-redis/v9"
 
@@ -53,9 +54,15 @@ func ScanFamilies(ctx context.Context, rdb redis.UniversalClient, cursor uint64,
 	if count <= 0 {
 		count = 500
 	}
+	// collect 会被 ForEachMaster **并发**调用（每台 master 一个 goroutine），
+	// 而它写的是同一个 seen map 和 out 切片 —— 不加锁就是 fatal error: concurrent map writes，
+	// 直接打挂进程（实测：服务连上集群后第一次孤儿巡检就崩，见 ADR-0018）。
+	var mu sync.Mutex
 	seen := make(map[int64]struct{})
 	out := make([]int64, 0, 64)
 	collect := func(keys []string) {
+		mu.Lock()
+		defer mu.Unlock()
 		for _, k := range keys {
 			id, ok := ParseFamily(k)
 			if !ok {
