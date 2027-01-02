@@ -46,9 +46,11 @@
 | [0011](adr/0011-redis-key-lifecycle.md) | Redis 键族的生命周期：三个 TTL + 终态巡检 | `key_ttl`（桶/快照，滑动续期）/`marker_ttl`（幂等标记，必须 ≥ 调用方 300s 重试窗口）/`gate_ttl`（闸门 60s）分开配；桶键不再永久，终态键族由 `lock_order.status` 驱动的巡检回收（advisory lock 选主、有界 batch）；`Drop` 保标记、`DropFamily` 删干净 |
 | [0007](adr/0007-merchant-edit-inventory.md) | 商家改库存：关闸、排空、结清、再写绝对值 | 顺序是关闸 → 等排空 + flush → 抢行锁 → 结算/摘额度/收尾 → CAS 写 `max(0, target-本轮结算量)` → 删桶；**直改判据是 `target >= lq`**（不是"加货"）；CAS 基准必须减去本事务的 `versionBumps`（否则带正确版本号的减库存稳定 409）；收口失败必须开闸，否则锁单永久 503；编辑另立 15s 预算 |
 | [0012](adr/0012-settle-cursor-rotation.md) | 结算扫描用进程内游标轮转 | 候选查询加 `lock_order_id > $1` 游标、到活跃集末尾回绕，把"最长结算延迟"从"不保证"变成 `⌈L/N⌉ × max(interval, 单轮预算)`；单轮 500ms 预算、失败也推进、内存态不持久化；配 `ix_lock_order_settle` partial index 让整圈成本与历史终态行数无关 |
-| [0015](adr/0015-inflight-drain-instead-of-quiet-period.md) | 排空判据用 Redis 在途计数，不用静默期 | 桶键族加 `:if`，与 `deduct.lua` 同一个原子脚本 `INCR`、落账后 `ack.lua` `DECRBY`，所以"通过闸门"等价于"已计数"（无盲区；DB 侧做不到，因为已扣未落的那几毫秒库里看不见）；三出口：归零就走 / `drain_timeout` 放行 / 读失败放行；`quiet_period` 改义为"计数漂移的强收上界"，强收时 `released = min(lock-settled, Σ桶余)` 宁可少卖 |
+| [0015](adr/0015-inflight-drain-instead-of-quiet-period.md) | 排空判据用 Redis 在途计数，不用静默期 | 桶键族加 `:if`，与 `deduct.lua` 同一个原子脚本 `INCR`、落账后 `ack.lua` `DECRBY`，所以"通过闸门"等价于"已计数"（无盲区；DB 侧做不到，因为已扣未落的那几毫秒库里看不见）；三出口：归零就走 / `drain_timeout` 放行 / 读失败放行；`quiet_period` 改义为"计数漂移的强收上界"，强收时 `released` 以 `Σ桶余` 为上限宁可少卖（v0.0.13 起无条件钳制，见 0017） |
 | [0014](adr/0014-bucket-topup-instead-of-collapse.md) | 桶余不足就把 DB 额度就地搬进桶 | 不再收拢：`lq`/`lock_quantity`/`topped_up_quantity` 同事务 `+= plan`，桶 `INCRBY`、db 快照 `SET`，**先 DB 后 Redis**（反了超卖），`lock_quantity` CAS 做单飞；大单三情况（不够 / DB 够走 DB / 全搬再走桶）；旁路补量分母用基准量 `lock_quantity - topped_up_quantity`（用划拨量会自激）；`topped_up_quantity < lock_quantity` 有 check |
 | [0013](adr/0013-settle-pacing-config.md) | 结算的三个参数外置 + 空闲轮次退避 | `settle_interval` / `settle_batch`（单位是锁单，≤500）/ `settle_backoff_max` 进配置；只有"纯空转"才翻倍退避（busy/failed 不退避），有活立刻复位；代价是单条锁单延迟上界变成 `max(一圈, backoff_max)`，不影响 `sq-lq`，靠 `inventory_settle_interval_seconds` 暴露 |
+| [0016](adr/0016-multi-replica-intent-lock-and-settle-nudge.md) | 多副本：意图锁 + 结算唤醒 + 集群扫描 | 动锁单前先 `pg_try_advisory_xact_lock`（拿不到当场 409，不排队）；落账后打 `settle:nudge`（1s TTL，结算只在退避期每 100ms `GETDEL`）；集群下 `SCAN` 必须遍历 master，否则漏删不报错 |
+| [0017](adr/0017-reclaim-clamp-always-by-bucket-remainder.md) | 回收归还量永远以桶余为上限 | 钳制不看 `drained`：在途计数自己有 TTL，过期后"漂移自愈"会变成"额度复活"（超卖）；`RemainingDetail` 区分"桶里是 0"与"键全没了"，后者按账面归还 |
 
 ## 生成与校验链路
 
@@ -88,4 +90,3 @@ errors.proto ──protoc──▶ errors.pb.go ──gen_error_doc.py──┬�
 | 明细表太大 / 分区告警 | [partitions.md](partitions.md) |
 | 压测数字对不上 | [loadtest.md](loadtest.md) 的"压测前必看的两件事" |
 | 加一个 Python 脚本 | [scripts/README.md](../scripts/README.md) |
-- [ADR-0016：多副本下的三个动作——意图锁、结算唤醒、集群扫描](adr/0016-multi-replica-intent-lock-and-settle-nudge.md)
