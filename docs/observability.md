@@ -232,6 +232,39 @@ cAdvisor 8080（每容器 cgroup） ─scrape──▶ Prometheus ──┼─�
 - **链路**：每个请求一个 server span（名字是 `operation`），下面挂 `db.query` 与 `redis.<cmd>` 子 span；4xx 只挂 `error.code/reason`，5xx 才标 Error。
 - **存储层**：SQL 按动词、Redis 按命令的 p50/p99，以及连接池的排队时长、占用、池空次数 —— "慢在 SQL / 慢在 Lua / 慢在等连接"三选一，不用猜。
 
+### 四张看板怎么分工（v0.0.22）
+
+总览回答"服务好不好"，专项看板回答"为什么"。四张看板各自独立，uid 固定、互不覆盖：
+
+| 看板 | uid | 回答什么 | 什么时候打开 |
+| --- | --- | --- | --- |
+| 总览 | `inventory-overview` | 吞吐 / 分位 / 在途 / 错误 / 运行时 / 存储三件套 / 资源层 | 值班第一眼 |
+| 扣减链路 | `inventory-deduct` | 拒绝按 `code`×`reason` 分解、过载/取消/超时三路分开、**每请求几次 SQL、几毫秒花在 SQL/Redis/等连接** | "扣减变慢了 / 大量 400" |
+| 锁单与结算 | `inventory-lock-settle` | 结算轮次按结果、一圈耗时 vs 本圈进度、**补量按 trigger、关闸排空的 result 分布与 stale** | "wq 滞后 / 补量太勤 / 编辑库存卡住" |
+| 存储与依赖 | `inventory-storage` | SQL 按动词的分位与热力图、连接池占用与空池、Redis 命令、分区 janitor | "到底慢在 SQL、Lua 还是等连接" |
+
+三条设计上的取舍：
+
+- **不把总览堆成三十个面板**。诊断路径是"总览发现异常 → 点 link 进对应专项看板"，
+  每张专项看板顶部都有另外三张的链接（`links`），时间范围与变量跟着走。
+- **单位成本比绝对量值更有用**：扣减看板里的"每请求 SQL 次数"和"每请求耗时归属"是
+  容量讨论的共同语言——`SELECT` 从 2.22 爬回 2.0 就说明读缓存失效了，不用等 p99 恶化。
+- **补量与排空必须按 `result` 看**。只看总量时，"settled 变多"既可能是扣减变多，也可能是补量在
+  自激；`skipped / rebuilt / no_bucket / timeout / stale` 这几个 result 才是判据。
+
+看板由 `scripts/gen_dashboards.py` 生成（总览是手写的、有截图对照，不在生成器里，也不因为
+新增看板而改动）。生成器同时是校验器：
+
+```bash
+make dashboards                     # 重新生成三张
+make dashboards-check               # CI：结构 + 指标名对账 + 与生成器一致
+make dashboards-check URL=http://127.0.0.1:6060/metrics   # 再对活体核一遍指标与 label
+```
+
+前两项不需要服务在跑，第三项才需要。对活体核对时会跳过"还没被观测到过的计数器"（例如
+`inventory_partition_ddl_total`，一个月才动一次），只作为提示打印，不当失败——这是刻意的：
+把"尚未出现"当失败会在月初把 CI 弄红。
+
 ### 联动怎么用（这是"全方位"的关键）
 
 1. **从慢日志跳到链路**：Grafana → Explore → Loki → 查 `{service="inventory"} | json | latency_ms > 50`，日志行上的 `TraceID` 按钮直接打开 Tempo 那条链路。

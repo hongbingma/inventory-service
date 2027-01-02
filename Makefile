@@ -30,7 +30,7 @@ GNOSTIC ?= $(shell $(GO) list -m -f '{{.Dir}}' github.com/google/gnostic 2>/dev/
 OPENAPI3_OPTS := path=openapi.json,format=json,with-proto-names,without-default-tags,disable-default-response,features=google.api.http
 CONNECT_OPENAPI_VERSION := v0.31.0
 
-.PHONY: help build run run-bench test test-integration test-http load load-http load-csv soak sqlc proto errors errors-check openapi-check openapi3-parity errors-check check fmt vet tidy migrate up down reset ps logs clean zip openapi3-spike
+.PHONY: help build run run-bench test test-integration test-http load load-http load-csv soak sqlc proto errors errors-check openapi-check openapi3-parity dashboards dashboards-check errors-check check fmt vet tidy migrate up down reset ps logs clean zip openapi3-spike
 
 help:
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed 's/:.*##/\t/' | column -t -s "$$(printf '\t')"
@@ -140,6 +140,12 @@ openapi3-spike: ## 用三个 v3 生成器各出一份文档互相打分（选型
 openapi3-parity: ## 对 docs/openapi.json 跑 3.1 契约打分（strict，CI 用）
 	@python3 scripts/openapi3_parity.py docs/openapi.json --strict
 
+dashboards: ## 重新生成三张专项看板（扣减链路 / 锁单与结算 / 存储与依赖）
+	@python3 scripts/gen_dashboards.py
+
+dashboards-check: ## 校验看板：结构 + 指标名对账 + 与生成器一致（CI 用；加 URL=... 可对活体再核一遍）
+	@python3 scripts/gen_dashboards.py --check $(if $(URL),--url $(URL))
+
 errors: ## 由 errors.proto 生成 docs/errors.md（并给 openapi.json 补错误码段落）
 	python3 scripts/gen_error_doc.py
 
@@ -165,6 +171,7 @@ check: ## CI 全量静态校验：文档与 proto 一致性 + gofmt + vet
 	@$(MAKE) errors-check
 	@$(MAKE) openapi-check
 	@$(MAKE) openapi3-parity
+	@$(MAKE) dashboards-check
 	@test -z "$$(gofmt -l ./cmd ./internal ./scripts 2>/dev/null)" || (echo "✗ 有文件未 gofmt，跑 make fmt" && exit 1)
 	@$(GO) vet -tags $(TAGS) ./...
 

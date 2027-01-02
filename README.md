@@ -343,9 +343,9 @@ CPU 归属（10s 窗口 / 并发 200）：
 - 收尾对账：`wq` 与成功扣减笔数**完全相等**
 
 > 图注：这张图不是示意图，是压测时每 1s 抓一次服务端 `/metrics`，叠加压测工具 `--csv` 的逐秒序列，
-> 按 Grafana 配色渲染的。要看真看板：`make up` 后打开 `http://127.0.0.1:3000`
-> （看板 `inventory / inventory-service 总览`，含吞吐、分位、在途、goroutine、RSS、GC 共 9 个面板，
-> 指标→日志→链路可互跳）。
+> 按 Grafana 配色渲染的。要看真看板：`make up` 后打开 `http://127.0.0.1:3000`。
+> 看板分四张，`inventory / 总览` 值班第一眼，另外三张是"为什么"：扣减链路、锁单与结算、存储与依赖
+> （分工见 [docs/observability.md](docs/observability.md)，面板由 `scripts/gen_dashboards.py` 生成并校验）。
 
 ### 5.4 波谷成本：空闲时结算不再空转
 
@@ -762,6 +762,17 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
 
 - `v0.0.20` — 扣减热路径的两级只读缓存（[ADR-0021](docs/adr/0021-hot-path-read-caches.md)）。
 - `v0.0.21` — SQL 插桩的派生量改成按语句原文查表：动词 / sqlc 名 / 压平截断后的语句一次算好，
+- `v0.0.22` — 监控看板补齐：总览之外新增三张专项看板（**扣减链路** `inventory-deduct`、**锁单与结算**
+  `inventory-lock-settle`、**存储与依赖** `inventory-storage`），把之前"有指标没面板"的
+  `lock_topup_*`、`gate_drain_seconds`、`settle_*`（轮次/单轮耗时/一圈耗时/本圈进度/当前间隔）、
+  连接池空池与取消、Redis 孤儿键族、分区 janitor 全部挂上；并补两张"单位成本"面板
+  （每请求 SQL 次数、每请求耗时归属 SQL/Redis/等连接）——它们是容量讨论的共同语言。
+  总览不动（手写 + 截图对照），三张新看板由 `scripts/gen_dashboards.py` 生成，
+  `make dashboards-check` 进 `make check`：结构（网格越界/重叠/id 重复/uid 重复）、
+  **每个表达式里的指标名与代码里的注册处对账**、`URL=...` 时再对活体核 label 是否存在、
+  以及与生成器逐字节一致。写这套校验时踩到两个真实的坑：正则分组写错会导致 `inventory_*`
+  一条都匹配不上（"全绿但什么都没查"）、`--check` 只校验生成结果是拿生成器给自己打分
+  （手改 JSON 的漂移只报"不一致"，不报具体哪个指标）。
   之后每个 SQL 只做一次哈希（1193ns、1512B、6 次分配 → **18.6ns、0、0**）。
   端到端按"每请求几条 SQL"分开记账：桶路径 0.16 条/请求，插桩占比 0.65% → ≈0，吞吐在噪声内
   （8893 → 8802）；`--lock 0` 的 DB 路径 2.2 条/请求，插桩占比 **9.45% → ≈0**，同负载服务 CPU

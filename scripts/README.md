@@ -17,6 +17,7 @@
 | --- | --- | --- | --- |
 | [capacity-matrix.sh](capacity-matrix.sh) | 改 `batch_size` → 重启服务 → 抓 `/metrics` 前后差 → 压一轮 | 手动（`BATCHES` / `CONCS` 可覆盖） | 每格的 `QPS / mean / p50 / p99` 与**每请求**的 `SELECT`、`INSERT`、`COMMIT`、Redis 命令次数、等连接时间；口径与读数见 [docs/capacity.md](../docs/capacity.md) |
 | [bench-gate.sh](bench-gate.sh) | 跑 `batch=64` 与 `batch=2` 两轮，**判 QPS 比值**（默认 ≥ 1.5）+ 高档位错误率 0 与 `--max-p99` | `make bench-gate`（不挂在 `make check`：需要先起服务） | 一个通过/不通过的结论与退出码（1 环境问题 / 2 比值不达标 / 3 错误率或 p99 超阈）；抓的是"攒批失效"这类**机制**回归，机器换了不会假红 |
+| [gen_dashboards.py](gen_dashboards.py) | 生成三张专项看板（扣减链路 / 锁单与结算 / 存储与依赖） | `make dashboards`；校验走 `make dashboards-check`（CI），加 `URL=http://127.0.0.1:6060/metrics` 可对活体核指标与 label | 三份 JSON 与一条"结构 + 指标名 + label + 与生成器一致"的结论。总览 `inventory.json` 是手写的，只做结构校验、不参与生成 |
 | [_bench.sh](_bench.sh) | 上面两个脚本共用的动作（重启服务、等就绪、从报告里取 QPS/p99） | 被 source，不单独执行 | — |
 
 它依赖一个**已经在跑的服务**（脚本只负责改配置重启）和 `bin/loadtest`，因此不进 `make check`：
