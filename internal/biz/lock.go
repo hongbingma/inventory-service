@@ -53,6 +53,9 @@ func (u *Usecase) Lock(ctx context.Context, in LockInput) (LockOutput, error) {
 		if err != nil {
 			return err
 		}
+		// 建完就把"生效的锁单"缓存失效：否则本进程接下来几笔仍按"没有活跃锁单"
+		// 走 DB 路径（能卖，但让刚建好的桶饿着）。见 ADR-0021。
+		u.invalidateActiveLockOrder(in.InventoryID)
 		// 额度划拨：sq 不变、lq 增加、sq-lq 减少。条件写进 WHERE，不做先读后判。
 		sq, lq, err := u.inv.LockCredit(ctx, in.InventoryID, in.LockQuantity)
 		if err != nil {

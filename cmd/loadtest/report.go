@@ -34,16 +34,28 @@ func printLoadReport(w io.Writer, res *result, elapsed time.Duration, conc int) 
 
 	durs := append([]time.Duration(nil), res.lat...)
 	sort.Slice(durs, func(i, j int) bool { return durs[i] < durs[j] })
-	at := func(q float64) time.Duration {
+	at := percentileFunc(durs)
+	fmt.Fprintf(w, "延迟  mean %.2fms  p50 %.2fms  p90 %.2fms  p99 %.2fms  p999 %.2fms  max %.2fms\n",
+		ms(res.sum/time.Duration(res.total)), ms(at(.50)), ms(at(.90)), ms(at(.99)), ms(at(.999)), ms(durs[len(durs)-1]))
+	printReasons(w, res)
+	printHints(w, res)
+}
+
+// percentileFunc 返回取分位的函数（durs 必须已升序）。
+func percentileFunc(durs []time.Duration) func(float64) time.Duration {
+	return func(q float64) time.Duration {
 		if len(durs) == 0 {
 			return 0
 		}
 		return durs[int(float64(len(durs)-1)*q)]
 	}
-	fmt.Fprintf(w, "延迟  mean %.2fms  p50 %.2fms  p90 %.2fms  p99 %.2fms  p999 %.2fms  max %.2fms\n",
-		ms(res.sum/time.Duration(res.total)), ms(at(.50)), ms(at(.90)), ms(at(.99)), ms(at(.999)), ms(durs[len(durs)-1]))
-	printReasons(w, res)
-	printHints(w, res)
+}
+
+// loadP99 给"阈值判定"用：报告里打印的 p99 和它算的是同一个数。
+func loadP99(res *result) time.Duration {
+	durs := append([]time.Duration(nil), res.lat...)
+	sort.Slice(durs, func(i, j int) bool { return durs[i] < durs[j] })
+	return percentileFunc(durs)(.99)
 }
 
 // printHints 把"数字背后的配置问题"直接说出来。

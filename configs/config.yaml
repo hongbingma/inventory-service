@@ -38,6 +38,10 @@ app:
   # 批量落账：size >= 2 才启用攒批（< 2 逐条落账）
   batch_size: 2
   batch_window: "0.003s"
+  # 扣减热路径上"哪张锁单在生效"的进程内缓存 TTL（ADR-0021）。
+  # 0 = 关闭（每笔回源）。跨副本换单/关单时，别的实例最多旧这么久，
+  # 症状是"先给一批可重试的 503（BUCKET_CLOSED），再自动回源重试成功"，不是超卖。
+  lock_order_cache_ttl: "1s"
   auto_rebuild: true
   # 结算 loop 的三个参数（ADR-0013）。
   #   settle_interval    最小等待间隔，也是"有活"时的节奏；配 0 用默认 200ms

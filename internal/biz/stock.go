@@ -52,6 +52,59 @@ type DeductResult struct {
 	Replayed  bool
 }
 
+// inventoryID 是热路径上的 biz_key→inventory_id 解析：命中进程内缓存就直接返回。
+//
+// 这个映射不可变（id 是主键、本服务没有删除/重建 SKU 的接口），所以缓存不带 TTL。
+func (u *Usecase) inventoryID(ctx context.Context, tenant, sku, warehouse int64) (int64, error) {
+	k := bizKey{tenant: tenant, sku: sku, warehouse: warehouse}
+	if u.invIDs != nil {
+		if id, ok := u.invIDs.get(k); ok {
+			return id, nil
+		}
+	}
+	id, err := u.inv.GetIDByBizKey(ctx, tenant, sku, warehouse)
+	if err != nil {
+		return 0, err
+	}
+	if u.invIDs != nil {
+		u.invIDs.put(k, id)
+	}
+	return id, nil
+}
+
+// activeLockOrder 取"当前生效的锁单"：命中缓存就不查库。
+//
+// 只缓存正向结果；没有活跃锁单时每次都回源（那种请求本来就慢——走 DB 路径）。
+func (u *Usecase) activeLockOrder(ctx context.Context, invID int64) (LockOrder, bool, error) {
+	if u.activeLOs != nil {
+		if lo, ok := u.activeLOs.get(invID); ok {
+			return lo, true, nil
+		}
+	}
+	lo, ok, err := u.lo.GetActiveLockOrder(ctx, invID)
+	if err != nil {
+		return LockOrder{}, false, err
+	}
+	if ok && u.activeLOs != nil {
+		u.activeLOs.put(invID, lo)
+	}
+	return lo, ok, nil
+}
+
+// reloadActiveLockOrder 是"缓存可能是旧的"时唯一正确的动作：先失效，再回源。
+func (u *Usecase) reloadActiveLockOrder(ctx context.Context, invID int64) (LockOrder, bool, error) {
+	u.invalidateActiveLockOrder(invID)
+	return u.activeLockOrder(ctx, invID)
+}
+
+// invalidateActiveLockOrder 在本进程改了"哪张锁单生效"之后调用。跨副本的陈旧窗口
+// 由 Deduct 里"收到 BUCKET_CLOSED 就回源重试一次"兜住，不靠主动广播。
+func (u *Usecase) invalidateActiveLockOrder(invID int64) {
+	if u.activeLOs != nil {
+		u.activeLOs.invalidate(invID)
+	}
+}
+
 // Deduct 是扣减入口：选路（有生效锁单走分桶，否则走 DB）。
 //
 // 注意这里不做"桶有余额才走桶"的判断 —— 余额判断在 Lua 里原子完成，
@@ -61,7 +114,7 @@ func (u *Usecase) Deduct(ctx context.Context, in DeductInput) (DeductOutput, err
 	// 这里刻意不重复校验：热路径上多两次分支没意义，更重要的是别让同一个字段
 	// 非法时出现两种 reason（VALIDATOR 与 INVALID_ARGUMENT），那会让违约统计失真。
 
-	invID, err := u.inv.GetIDByBizKey(ctx, in.TenantID, in.SKUID, in.WarehouseID)
+	invID, err := u.inventoryID(ctx, in.TenantID, in.SKUID, in.WarehouseID)
 	if err != nil {
 		return DeductOutput{}, err
 	}
@@ -72,12 +125,21 @@ func (u *Usecase) Deduct(ctx context.Context, in DeductInput) (DeductOutput, err
 	}
 
 	if u.buckets != nil {
-		lo, ok, err := u.lo.GetActiveLockOrder(ctx, invID)
+		lo, ok, err := u.activeLockOrder(ctx, invID)
 		if err != nil {
 			return DeductOutput{}, err
 		}
 		if ok {
 			res, err := u.deductViaBucket(ctx, in, invID, lo)
+			// 缓存里的锁单可能已经被换掉了（换代/关单发生在别的副本上）。此时
+			// 桶键已经不在，脚本在任何写之前就退了（ErrBucketLost → ErrBucketClosed），
+			// "确定没扣"。失效缓存、回源一次，只有换了单才用新单重试一次 ——
+			// 同一张单还是 503，让调用方按原样重试（见 ADR-0021）。
+			if errors.Is(err, ErrBucketClosed) {
+				if cur, ok2, rerr := u.reloadActiveLockOrder(ctx, invID); rerr == nil && ok2 && cur.ID != lo.ID {
+					res, err = u.deductViaBucket(ctx, in, invID, cur)
+				}
+			}
 			if err != nil {
 				return DeductOutput{}, err
 			}

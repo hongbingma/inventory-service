@@ -30,11 +30,13 @@ type HandoffInput struct {
 // 这时结算算出来的 settled 不含它们，回收就会把它们的额度误当未售出还回去。
 func (u *Usecase) Close(ctx context.Context, in CloseInput) (CloseResult, error) {
 	var out CloseResult
+	var invID int64
 	err := u.tx.InTx(ctx, func(ctx context.Context) error {
 		lo, replayed, err := u.lo.CloseLockOrder(ctx, in.LockOrderID, in.HoldForHandoff)
 		if err != nil {
 			return err
 		}
+		invID = lo.InventoryID
 		out = CloseResult{LockOrderID: lo.ID, Status: lo.Status, LockQuantity: lo.LockQuantity,
 			SettledQuantity: lo.SettledQuantity, HoldForHandoff: in.HoldForHandoff, Replayed: replayed}
 		return nil
@@ -42,6 +44,8 @@ func (u *Usecase) Close(ctx context.Context, in CloseInput) (CloseResult, error)
 	if err != nil {
 		return CloseResult{}, err
 	}
+	// 关单改的是"哪张锁单生效"，缓存必须跟着失效（ADR-0021）。
+	u.invalidateActiveLockOrder(invID)
 	return out, nil
 }
 
@@ -101,6 +105,7 @@ func (u *Usecase) reclaimOnce(ctx context.Context, lockOrderID int64, force bool
 	}
 
 	var out ReclaimResult
+	var invID int64
 	err := u.tx.InTx(ctx, func(ctx context.Context) error {
 		// 跨副本的意图锁：先声明"这张单我来收"，再读行。
 		// 顺序不能反 —— 先 for update 再拿意图锁，等于让后到者排队等行锁，
@@ -116,6 +121,7 @@ func (u *Usecase) reclaimOnce(ctx context.Context, lockOrderID int64, force bool
 			return err
 		}
 		out.LockOrderID = lockOrderID
+		invID = lo.InventoryID
 
 		if lo.Status == StatusReclaimed {
 			lq, err := u.inv.InventoryCredit(ctx, lo.InventoryID)
@@ -193,6 +199,9 @@ func (u *Usecase) reclaimOnce(ctx context.Context, lockOrderID int64, force bool
 		out.Settled, out.Released, out.RemainingLq = settled, released, lq
 		return nil
 	})
+	if err == nil {
+		u.invalidateActiveLockOrder(invID)
+	}
 	return out, err
 }
 
@@ -257,6 +266,7 @@ func (u *Usecase) Handoff(ctx context.Context, in HandoffInput) (HandoffResult, 
 
 func (u *Usecase) handoffOnce(ctx context.Context, in HandoffInput, drained bool) (HandoffResult, error) {
 	var out HandoffResult
+	var invID int64
 	err := u.tx.InTx(ctx, func(ctx context.Context) error {
 		// 与 reclaim 同一把意图锁：交接和回收是同一类"搬走没卖出去的额度"的动作，
 		// 两者同时在两个副本上跑，一个搬、一个还，账就乱了。
@@ -270,6 +280,7 @@ func (u *Usecase) handoffOnce(ctx context.Context, in HandoffInput, drained bool
 			return err
 		}
 		out = HandoffResult{FromLockOrderID: in.LockOrderID}
+		invID = lo.InventoryID
 
 		if lo.Status == StatusReclaimed {
 			// 重放：按 request_no 找回上次建的新单
@@ -336,6 +347,9 @@ func (u *Usecase) handoffOnce(ctx context.Context, in HandoffInput, drained bool
 		out.BucketCount, out.BucketSize = plan.count, plan.size
 		return nil
 	})
+	if err == nil {
+		u.invalidateActiveLockOrder(invID)
+	}
 	return out, err
 }
 

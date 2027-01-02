@@ -225,6 +225,8 @@ func (u *Usecase) SetInventoryQuantity(ctx context.Context, cmd SetQuantityCmd) 
 			if err = u.lo.FinalizeReclaim(ctx, id, released, settled); err != nil {
 				return err
 			}
+			// 编辑链路把锁单收掉了，本进程的"生效锁单"缓存必须失效（ADR-0021）。
+			u.invalidateActiveLockOrder(lo.InventoryID)
 			out.ReleasedLockOrders++
 			out.SettledQuantity += delta
 			out.ReleasedQuantity += released

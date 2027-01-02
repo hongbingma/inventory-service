@@ -318,6 +318,13 @@ type App struct {
 	// 排空轮询间隔。计数是 Redis 上的一个整数，读一次是一个 RTT，
 	// 2ms 的轮询在"通常一轮就归零"的场景里等价于立即返回。
 	DrainPollInterval *durationpb.Duration `protobuf:"bytes,17,opt,name=drain_poll_interval,json=drainPollInterval,proto3" json:"drain_poll_interval,omitempty"`
+	// 热路径"活跃锁单"的只读缓存 TTL（ADR-0021）。0 或负数 = 关闭（每次回源）。
+	//
+	// 缓存的是"这个库存当前哪张锁单在生效"（status=1 那一行），它是扣减路径上
+	// 除 biz_key→id 之外的第二条 SELECT。**只缓存正向结果**：不缓存"没有活跃锁单"，
+	// 否则刚建出来的锁单会带着流量走 DB 路径。跨副本的陈旧窗口靠"收到
+	// BUCKET_CLOSED 就失效回源、重试一次"兜住，代价最多是每笔多一次 SELECT。
+	LockOrderCacheTtl *durationpb.Duration `protobuf:"bytes,18,opt,name=lock_order_cache_ttl,json=lockOrderCacheTtl,proto3" json:"lock_order_cache_ttl,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -467,6 +474,13 @@ func (x *App) GetDrainTimeout() *durationpb.Duration {
 func (x *App) GetDrainPollInterval() *durationpb.Duration {
 	if x != nil {
 		return x.DrainPollInterval
+	}
+	return nil
+}
+
+func (x *App) GetLockOrderCacheTtl() *durationpb.Duration {
+	if x != nil {
+		return x.LockOrderCacheTtl
 	}
 	return nil
 }
@@ -1132,7 +1146,7 @@ const file_internal_conf_conf_proto_rawDesc = "" +
 	"\tmax_conns\x18\x03 \x01(\x05R\bmaxConns\x1a1\n" +
 	"\x05Redis\x12\x12\n" +
 	"\x04addr\x18\x01 \x01(\tR\x04addr\x12\x14\n" +
-	"\x05addrs\x18\x02 \x03(\tR\x05addrs\"\xc7\a\n" +
+	"\x05addrs\x18\x02 \x03(\tR\x05addrs\"\x93\b\n" +
 	"\x03App\x12<\n" +
 	"\fquiet_period\x18\x01 \x01(\v2\x19.google.protobuf.DurationR\vquietPeriod\x12\x1d\n" +
 	"\n" +
@@ -1153,7 +1167,8 @@ const file_internal_conf_conf_proto_rawDesc = "" +
 	"\x06bucket\x18\f \x01(\v2\x16.inventory.conf.BucketR\x06bucket\x12+\n" +
 	"\x05topup\x18\x0f \x01(\v2\x15.inventory.conf.TopupR\x05topup\x12>\n" +
 	"\rdrain_timeout\x18\x10 \x01(\v2\x19.google.protobuf.DurationR\fdrainTimeout\x12I\n" +
-	"\x13drain_poll_interval\x18\x11 \x01(\v2\x19.google.protobuf.DurationR\x11drainPollInterval\"\x9b\x01\n" +
+	"\x13drain_poll_interval\x18\x11 \x01(\v2\x19.google.protobuf.DurationR\x11drainPollInterval\x12J\n" +
+	"\x14lock_order_cache_ttl\x18\x12 \x01(\v2\x19.google.protobuf.DurationR\x11lockOrderCacheTtl\"\x9b\x01\n" +
 	"\x05Topup\x12\x1a\n" +
 	"\bdisabled\x18\x01 \x01(\bR\bdisabled\x12'\n" +
 	"\x0fthreshold_ratio\x18\x02 \x01(\x01R\x0ethresholdRatio\x12*\n" +
@@ -1231,20 +1246,21 @@ var file_internal_conf_conf_proto_depIdxs = []int32{
 	5,  // 19: inventory.conf.App.topup:type_name -> inventory.conf.Topup
 	14, // 20: inventory.conf.App.drain_timeout:type_name -> google.protobuf.Duration
 	14, // 21: inventory.conf.App.drain_poll_interval:type_name -> google.protobuf.Duration
-	14, // 22: inventory.conf.Bucket.key_ttl:type_name -> google.protobuf.Duration
-	14, // 23: inventory.conf.Bucket.marker_ttl:type_name -> google.protobuf.Duration
-	14, // 24: inventory.conf.Bucket.gate_ttl:type_name -> google.protobuf.Duration
-	14, // 25: inventory.conf.Bucket.inflight_ttl:type_name -> google.protobuf.Duration
-	13, // 26: inventory.conf.Bucket.orphan:type_name -> inventory.conf.Bucket.Orphan
-	14, // 27: inventory.conf.Partition.interval:type_name -> google.protobuf.Duration
-	14, // 28: inventory.conf.Server.HTTP.timeout:type_name -> google.protobuf.Duration
-	14, // 29: inventory.conf.Server.GRPC.timeout:type_name -> google.protobuf.Duration
-	14, // 30: inventory.conf.Bucket.Orphan.interval:type_name -> google.protobuf.Duration
-	31, // [31:31] is the sub-list for method output_type
-	31, // [31:31] is the sub-list for method input_type
-	31, // [31:31] is the sub-list for extension type_name
-	31, // [31:31] is the sub-list for extension extendee
-	0,  // [0:31] is the sub-list for field type_name
+	14, // 22: inventory.conf.App.lock_order_cache_ttl:type_name -> google.protobuf.Duration
+	14, // 23: inventory.conf.Bucket.key_ttl:type_name -> google.protobuf.Duration
+	14, // 24: inventory.conf.Bucket.marker_ttl:type_name -> google.protobuf.Duration
+	14, // 25: inventory.conf.Bucket.gate_ttl:type_name -> google.protobuf.Duration
+	14, // 26: inventory.conf.Bucket.inflight_ttl:type_name -> google.protobuf.Duration
+	13, // 27: inventory.conf.Bucket.orphan:type_name -> inventory.conf.Bucket.Orphan
+	14, // 28: inventory.conf.Partition.interval:type_name -> google.protobuf.Duration
+	14, // 29: inventory.conf.Server.HTTP.timeout:type_name -> google.protobuf.Duration
+	14, // 30: inventory.conf.Server.GRPC.timeout:type_name -> google.protobuf.Duration
+	14, // 31: inventory.conf.Bucket.Orphan.interval:type_name -> google.protobuf.Duration
+	32, // [32:32] is the sub-list for method output_type
+	32, // [32:32] is the sub-list for method input_type
+	32, // [32:32] is the sub-list for extension type_name
+	32, // [32:32] is the sub-list for extension extendee
+	0,  // [0:32] is the sub-list for field type_name
 }
 
 func init() { file_internal_conf_conf_proto_init() }

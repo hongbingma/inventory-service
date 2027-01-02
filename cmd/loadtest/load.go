@@ -19,6 +19,7 @@ func newLoadCmd(cf *commonFlags) *cobra.Command {
 		qps         float64
 		warmup      time.Duration
 		maxErrRate  float64
+		maxP99      time.Duration
 	)
 
 	cmd := &cobra.Command{
@@ -40,7 +41,7 @@ func newLoadCmd(cf *commonFlags) *cobra.Command {
 			if total <= 0 && duration <= 0 {
 				return withCode(1, "--duration 与 --total 至少给一个")
 			}
-			return runLoad(cf, concurrency, duration, total, qps, warmup, maxErrRate)
+			return runLoad(cf, concurrency, duration, total, qps, warmup, maxErrRate, maxP99)
 		},
 	}
 	cmd.Flags().IntVar(&concurrency, "concurrency", 50, "并发量（同时在途请求数）")
@@ -50,10 +51,11 @@ func newLoadCmd(cf *commonFlags) *cobra.Command {
 	cmd.Flags().Float64Var(&qps, "qps", 0, "全局限速（0 = 不限）")
 	cmd.Flags().DurationVar(&warmup, "warmup", 2*time.Second, "预热时长，不计入统计；0 = 不预热")
 	cmd.Flags().Float64Var(&maxErrRate, "max-error-rate", 1.0, "错误率阈值，超过以退出码 2 结束（默认 1.0 = 不判）")
+	cmd.Flags().DurationVar(&maxP99, "max-p99", 0, "p99 阈值（如 80ms），超过以退出码 3 结束（默认 0 = 不判）")
 	return cmd
 }
 
-func runLoad(cf *commonFlags, conc int, duration time.Duration, total int, qps float64, warmup time.Duration, maxErrRate float64) error {
+func runLoad(cf *commonFlags, conc int, duration time.Duration, total int, qps float64, warmup time.Duration, maxErrRate float64, maxP99 time.Duration) error {
 	addr := cf.resolveAddr()
 	c, err := dial(cf.proto, addr, cf.timeout)
 	if err != nil {
@@ -159,6 +161,13 @@ func runLoad(cf *commonFlags, conc int, duration time.Duration, total int, qps f
 		errRate := float64(res.total-res.ok) / float64(res.total)
 		if errRate > maxErrRate {
 			return withCode(2, "错误率 %.2f%% 超过阈值 %.2f%%", errRate*100, maxErrRate*100)
+		}
+		// p99 门槛要留足机器差异的余量：绝对值随宿主机浮动，它抓的是"数量级回归"
+		// （比如批量没生效、每请求多打两条 SQL），不是几个毫秒的抖动。
+		if maxP99 > 0 {
+			if got := loadP99(res); got > maxP99 {
+				return withCode(3, "p99 %v 超过阈值 %v", got.Round(time.Millisecond), maxP99)
+			}
 		}
 	}
 	return nil

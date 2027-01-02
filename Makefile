@@ -82,6 +82,9 @@ load-csv: ## 短时压测 + 每秒时序 bin/load.csv
 	$(GO) run -tags $(TAGS) ./cmd/loadtest load --proto $(PROTO) \
 		--concurrency $(CONCURRENCY) --duration $(DURATION) --qps $(QPS) --csv bin/load.csv
 
+bench-gate: ## 容量回归门槛：判比值不判绝对值（攒批还生效吗），见 scripts/bench-gate.sh
+	scripts/bench-gate.sh
+
 soak: ## 长稳压测：make soak CONCURRENCY=100 SOAK_DURATION=30m
 	$(GO) run -tags $(TAGS) ./cmd/loadtest soak --proto $(PROTO) \
 		--concurrency $(CONCURRENCY) --duration $(SOAK_DURATION) --qps $(QPS) --interval $(SOAK_INTERVAL)

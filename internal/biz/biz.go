@@ -82,6 +82,12 @@ type Usecase struct {
 	drainPoll    time.Duration
 	drainMetrics DrainMetrics
 
+	// -- 热路径只读缓存（见 cache.go 与 docs/adr/0021）--
+	// invIDs 缓存不可变的 biz_key→inventory_id；activeLOs 缓存"当前生效的锁单"（可关，带 TTL）。
+	// 两者都可能为 nil（activeLOs 在 ttl<=0 时为 nil，表示关闭）。
+	invIDs    *idCache
+	activeLOs *loCache
+
 	// -- 结算唤醒（见 nudge.go）--
 	// 落账后打个标记，把"该结算了"从退避上限（30s）压回百毫秒级；
 	// 只是延迟优化，正确性仍由候选扫描保证。可为 nil（纯 DB 路径/测试）。
@@ -116,6 +122,8 @@ func NewUsecase(
 		drainTimeout:  durationOr(c.GetDrainTimeout(), 200*time.Millisecond),
 		drainPoll:     durationOr(c.GetDrainPollInterval(), 2*time.Millisecond),
 		nudge:         nd,
+		invIDs:        newIDCache(),
+		activeLOs:     activeLOCache(c.GetLockOrderCacheTtl()),
 	}
 	// topup 配错不该变成启动门槛（它只影响"补得勤不勤"），所以这里就地兜默认值 + 打日志。
 	if tc := c.GetTopup(); tc != nil {
@@ -134,6 +142,18 @@ func NewUsecase(
 			durationOr(c.GetBatchWindow(), 3*time.Millisecond))
 	}
 	return u
+}
+
+// activeLOCache 把配置翻成缓存实例：未配置取默认 1s，配了 <=0 表示关闭（返回 nil）。
+func activeLOCache(d *durationpb.Duration) *loCache {
+	if d == nil {
+		return newLOCache(lockOrderCacheTTLDefault)
+	}
+	ttl := time.Duration(d.GetSeconds())*time.Second + time.Duration(d.GetNanos())
+	if ttl <= 0 {
+		return nil
+	}
+	return newLOCache(ttl)
 }
 
 func durationOr(d *durationpb.Duration, def time.Duration) time.Duration {

@@ -120,6 +120,13 @@ message App {
   // 排空轮询间隔。计数是 Redis 上的一个整数，读一次是一个 RTT，
   // 2ms 的轮询在"通常一轮就归零"的场景里等价于立即返回。
   google.protobuf.Duration drain_poll_interval = 17;
+  // 热路径"活跃锁单"的只读缓存 TTL（ADR-0021）。0 或负数 = 关闭（每次回源）。
+  //
+  // 缓存的是"这个库存当前哪张锁单在生效"（status=1 那一行），它是扣减路径上
+  // 除 biz_key→id 之外的第二条 SELECT。**只缓存正向结果**：不缓存"没有活跃锁单"，
+  // 否则刚建出来的锁单会带着流量走 DB 路径。跨副本的陈旧窗口靠"收到
+  // BUCKET_CLOSED 就失效回源、重试一次"兜住，代价最多是每笔多一次 SELECT。
+  google.protobuf.Duration lock_order_cache_ttl = 18;
 }
 
 // Topup 是"锁单额度就地补充"的参数。

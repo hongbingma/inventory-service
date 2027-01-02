@@ -9,6 +9,7 @@
 # 结果与读数口径见 docs/capacity.md。
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. scripts/_bench.sh
 
 CONF=${CONF:-configs/config.bench.yaml}
 BATCHES=${BATCHES:-"2 64 256"}
@@ -25,18 +26,8 @@ mkdir -p "$WORK"
 
 snap() { curl -s "$METRICS" > "$1"; }
 
-restart() {  # restart <batch_size>
-  local bs=$1 pid
-  pid=$(pgrep -f "bin/inventory-service -conf" | head -1)
-  [ -n "${pid:-}" ] && kill "$pid" 2>/dev/null && sleep 1
-  sed "s/^  batch_size: .*/  batch_size: $bs/" "$CONF" > "$WORK/bench-$bs.yaml"
-  setsid nohup ./bin/inventory-service -conf "$WORK/bench-$bs.yaml" >"$WORK/svc-$bs.log" 2>&1 </dev/null &
-  for _ in $(seq 1 40); do
-    [ "$(curl -s -o /dev/null -w '%{http_code}' "$HEALTH")" = "200" ] && return 0
-    sleep 0.5
-  done
-  echo "服务没起来（batch_size=$bs）"; tail -5 "$WORK/svc-$bs.log"; return 1
-}
+# 重启服务（改 batch_size → 起 → 等就绪）由 _bench.sh 提供，两个压测脚本共用一份。
+restart() { svc_restart "$1"; }
 
 for bs in $BATCHES; do
   restart "$bs" || exit 1
