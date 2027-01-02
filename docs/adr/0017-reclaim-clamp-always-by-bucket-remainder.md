@@ -56,3 +56,34 @@ if !drained && u.buckets != nil {
 | e2e：同一场景但 `:if` 仍在（ADR-0015 的老用例） | 仍然 `released=15`，行为不变 |
 | 真 PG 主从切换 + 卖空后回收（HA 实例） | `released=806`（桶余 806 / 账面 811）、`lq=5`、可卖 806 |
 | 冒烟（单机 / 3 主集群） | 各 176 项全绿 |
+
+## 追加（v0.0.14）：同一把刀也砍到 `handoff` 上
+
+`handoff` 是"把没卖出去的额度搬到一张**新单**"的动作，它抄了 reclaim 的自保，连缺陷一起抄了：
+
+```go
+if !drained && u.buckets != nil {   // ← 同一个洞：计数 TTL 过期后 drained=true
+    remaining, _ := u.buckets.Remaining(...)
+    if remaining < carry { carry = remaining }
+}
+```
+
+后果比回收更重：回收最多把漏账的额度退回可售区，东西还在原位；交接是把漏账搬到新单上继续卖 ——
+旧单被清、新单凭空多量，事后连"哪张单多了"都查不出来。实测（线上演练）：桶里只剩 15，
+旧实现 `carried_quantity = 20`。
+
+修法与 reclaim 完全一致（无条件按桶余钳制 + 三条分支 + `RemainingDetail`），另加一条只在 handoff 成立的约束：
+
+**分桶计划必须按最终交接量派生**。旧实现用事务外的 `from.OpenCredit()` 算 `bucketPlan`，
+而交接量要到事务里 settle 完、钳制完才定 —— 只要事务内又结算进来几笔，`caps` 的和就会大于
+新单的 `lock_quantity`。多出来的额度卖出去，结算时撞 `lq` 不足（`ErrInvariant`），表现为
+"卖成功了但记账失败"：少卖，且极难查。现在 `bucketPlan` 在事务内按最终 `carry` 派生，
+所以新单的 `lock_quantity` 与桶余总量必然相等。
+
+两条新 e2e（`TestHandoffClampsCarryAfterInflightCounterExpired`、`TestHandoffBucketsMatchLockQuantity`）
+都已用旧代码反向验证过会红：
+
+| 用例 | 旧代码 | 修复后 |
+| --- | --- | --- |
+| 计数过期后交接 | `carried=20`（搬走 5 件漏账） | `carried=15` |
+| 桶余 == 新单 `lock_quantity` | 不等（caps 按 20 建） | 相等（15/15） |
