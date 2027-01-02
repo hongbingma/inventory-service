@@ -9,13 +9,15 @@
 | 3. 手写说明 | 本目录剩余文件（观测 / 分区 / 压测 / ADR） | 人手写 | 想弄明白"为什么这么设计""出事怎么办" |
 | 4. 代码注释 | `internal/**` | 人手写 | 具体某一行为什么这么写 |
 
-**第 2 层不要手改**：`openapi.json` 由 `protoc-gen-openapiv2` 从 proto 注解生成，`errors.md` 由脚本生成。
+**第 2 层不要手改**：`openapi.json` 由 `connect-openapi` 从 proto 注解生成（OpenAPI 3.1），`errors.md` 由脚本生成。
 手改会在下一次 `make proto && make errors` 被冲掉（v0.0.3 丢过一次手写 FAQ，那段正文现在在生成器模板里）。
 
 要改接口描述就改 `inventory.proto`：**rpc 上方的注释就是 summary + description**（第一行是 summary，
 空行之后是 description，GFM 语法可用），错误响应、`x-request-no` 这类 header 契约写在
-`openapiv2_operation` 注解里。生成器读不到的东西只有两样，由 `gen_error_doc.py` 补：
-每个操作的"### 可能错误码"（来自 `errors.proto` 三列注释）和 `ErrorReason` 的短名归一。
+`(openapi.v3.operation)` 注解里（`components.responses` 在文件级 `(openapi.v3.document)` 里定义一次）。
+生成器读不到的东西由 `gen_error_doc.py` 补：每个操作的"### 可能错误码"（来自 `errors.proto` 三列注释）、
+`ErrorReason` 的短名归一、`info.version`（取自仓库根 `VERSION`）、生成器硬塞的 `default` 响应改指我们的 `Error`
+（`google.rpc.Status` 不是我们的错误体）、buf.validate 约束归一（`int64.gt = 0` → "约束 > 0"）。
 
 ## 文件清单
 
@@ -25,7 +27,7 @@
 | [partitions.md](partitions.md) | 月分区为什么用声明式 janitor、时区偏移陷阱、`_default` 告警处置、归档流程 | 分区告警、明细表膨胀、改 `app.partition` |
 | [loadtest.md](loadtest.md) | 压测口径（load / soak）、参数表、怎么读报告、容器排障、同机两组数字对比 | 改性能、做容量评估、压测结果对不上 |
 | [errors.md](errors.md) | 错误码目录 + metadata 约定（**生成物**） | 对接方写重试策略 |
-| [openapi.json](openapi.json) | Swagger 2.0 规范（**生成物**，源在 proto 注解里） | 导 Postman/Apifox、生成客户端 |
+| [openapi.json](openapi.json) | OpenAPI 3.1 规范（**生成物**，源在 proto 注解里；3.1 才有 `components.responses` 复用） | 导 Postman/Apifox、生成客户端 |
 | [swagger.html](swagger.html) | 浏览器里的 Swagger UI，服务端挂在 `/docs/swagger.html`（离线时自动降级成"直接看 JSON"的提示页） | 手动点接口 |
 | [adr/](adr/) | 架构决策记录，见下 | 想推翻/延续某个设计时先读 |
 | [images/](images/) | README 用的架构图、容量曲线、看板截图（png） | — |
@@ -38,7 +40,7 @@
 | [0002](adr/0002-sqlc-boundary.md) | sqlc 的覆盖边界 | 读写全走 sqlc，唯一例外是批量落账的 3 条多列 `unnest`（sqlc 解析不了多参数 unnest） |
 | [0003](adr/0003-wire-and-toolchain.md) | 装配与工具链 | 不用 Wire（上游归档且 Go 1.27 下 panic），改显式装配 + 编译期接口断言；全链路带 `-tags http2legacy` |
 | [0004](adr/0004-errors-as-contract.md) | 错误码即契约 | 码与 HTTP 语义写在 `errors.proto`，运行时可读、文档可生成；机器要读的放 metadata |
-| [0005](adr/0005-openapi-generated-from-proto.md) | OpenAPI 由 proto 生成 | 描述写在 rpc 注释、header/错误响应写在 `openapiv2_operation`；生成物是 Swagger 2.0，`make openapi-check` 用重生成 + diff 守 |
+| [0005](adr/0005-openapi-generated-from-proto.md) | OpenAPI 由 proto 生成 | 描述写在 rpc 注释、header 写在 `(openapi.v3.operation)`；错误响应收进 `components.responses`（v0.0.17 换 connect-openapi，出 **3.1**，`make openapi-check` + `make openapi3-parity` 两道守） |
 | [0006](adr/0006-single-external-quantity.md) | 对外只暴露一个数量 `sq` | `wq/oq/lq/db_sellable` 用 `reserved` 永久占位；改数走 `SetInventoryQuantity`（绝对值 + 版本 CAS，`409 STALE_VERSION`，v0.0.11 删掉 `AdjustInventory`）；全量只在运维面 `ReconcileInventory` 可见 |
 | [0009](adr/0009-deduct-reply-200-only.md) | 扣减成功只回 200 + request_no | 删掉 `remaining`（易变值 + 诱导错误用法）、`path`（内部选路，焊进契约就是破坏性变更）、`quantity`（请求里已有）；幂等重放同样 200；要看剩余只能 `Get` |
 | [0008](adr/0008-collapse-when-buckets-dry.md) | 桶卖空后的收拢回落与售完短路（**主路径已被 0014 取代**） | 仍然有效：精确可售 = Σ桶余 + (sq-lq)、售完 409 `SOLD_OUT` 且不碰 DB、`SOLD_OUT` 与 `INSUFFICIENT_STOCK` 分工、`rebuildOnce` 只接受 Active。收拢这条路径已删除 |
@@ -59,12 +61,13 @@
 inventory.proto ─┬─protoc──▶ *.pb.go（服务、gRPC、HTTP）──────────▶ 运行时
 （同时带上 buf.validate 注解，运行期由 protovalidate 求值）
 （语义、错误响应、header 都在注解里）
-                 └─protoc-gen-openapiv2──▶ docs/openapi.json（路由 / schema / 描述 / 错误响应）
+                 └─protoc-gen-connect-openapi──▶ docs/openapi.json（OpenAPI 3.1：路由 / components / 描述 / 错误响应）
 
 errors.proto ──protoc──▶ errors.pb.go ──gen_error_doc.py──┬─▶ docs/errors.md（整篇重写）
                                                           └─▶ openapi.json 后处理：
                                                               ErrorReason 短名归一 + 每个操作的"可能错误码"
-                                                              + info 里的错误语义表
+                                                              + info 里的错误语义表 + info.version（取自 VERSION）
+                                                              + default 响应改指 Error + 约束行归一
 ```
 
 一条铁律：**proto 是唯一真源**。`openapi.json` 里出现的每个路由、字段、错误码都能在 proto 里指到出处；
@@ -74,17 +77,18 @@ errors.proto ──protoc──▶ errors.pb.go ──gen_error_doc.py──┬�
 
 | 命令 | 作用 |
 | --- | --- |
-| `make proto` | 生成 `*.pb.go` 与 `docs/openapi.json`（需要 `KRATOS` / `GATEWAY` 两个 include 根，Makefile 会自动 `go list -m` 取） |
+| `make proto` | 生成 `*.pb.go` 与 `docs/openapi.json`（需要 `KRATOS` / `GNOSTIC` 两个 include 根，Makefile 会自动 `go list -m` 取；还要 PATH 里有 `protoc-gen-connect-openapi`） |
 | `make errors` | 生成 `docs/errors.md`，并给 `openapi.json` 补 `ErrorReason` 短名与每个操作的错误码段落 |
 | `make errors-check` | 重新生成 `errors.md` 到临时文件再 diff，检查是否已提交 |
 | `make openapi-check` | **重新生成 openapi.json 再 diff**：生成器保证不漂，漂了就是生成物没提交 |
-| `make check` | 上两条 + `gofmt` + `go vet` |
+| `make openapi3-parity` | 对着 proto 给文档打分（9 项：路径集合、snake_case、int64、`Error` 复用、幂等头、4xx/5xx 全部 `$ref`、`components.responses`、`info.version == VERSION`、3.1），`--strict` 下任一项不过即 exit 1 |
+| `make check` | 上三条 + `gofmt` + `go vet` |
 
 ## 常见任务该看哪篇
 
 | 我要做的事 | 先读 |
 | --- | --- |
-| 加一个接口 / 改字段 | 只改 `inventory.proto`：字段、注释（=文档）、`openapiv2_operation`（=header 与错误响应）→ `make proto && make errors`，`docs/openapi.json` 自己会变 |
+| 加一个接口 / 改字段 | 只改 `inventory.proto`：字段、注释（=文档）、`(openapi.v3.operation)`（=header 与错误响应）→ `make proto && make errors`，`docs/openapi.json` 自己会变 |
 | 加一个错误码 | `errors.proto`（含 `(errors.code)` 注解与三列注释）→ `make errors` |
 | 排查一次 500 | [observability.md](observability.md) 的"失败日志字段" → 用 `trace_id` 跳 Tempo |
 | 加一个后台循环 | [adr/0001](adr/0001-layering-and-transaction.md) + `internal/biz` 现有的 loop（`BeforeStop` 挂载） |

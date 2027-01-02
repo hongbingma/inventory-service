@@ -62,3 +62,56 @@ OpenAPI 改为生成物：
 
 `json_names_for_fields=false`：文档里的字段与 path 参数都用 proto 原名。改成 `true` 时
 `{inventory_id}` 会被写成 `{inventoryId}`，与真实路由对不上 —— 这条不能动。
+
+## 修订（v0.0.17，2027-01-02）：换 connect-openapi，出 OpenAPI 3.1
+
+上面那一版的代价里有一条现在不能接受了：**Swagger 2.0 没有 `components`**。19 个操作各写一份
+400/404/409/412/429/500/503（`responses:` 在 `inventory.proto` 里出现 132 次），改一句错误文案要改 19 处；
+而且 2.0 表达不了 `oneOf` / `nullable`，proto 里一旦出现 `oneof`，2.0 只能退化成"并列属性"（语义是错的）。
+**注意：写成 `openapi: 3.0.3` 不是升级，3.0 同样没有 `components.responses`** —— 真正解决问题的是
+"生成器 + 3.1"这一对，不是版本号本身。
+
+先用同一张检查单把三个 v3 生成器量了一遍（[spike 报告](../../docs/spike-openapi-v3.md)，
+`scripts/openapi3_parity.py` 是那张检查单，现在常驻）：gnostic 丢 `format: int64` 且 `Error` 根本不进
+components（`$ref` 悬空）；官方 `protoc-gen-openapiv3` 是 alpha、默认 camelCase、丢了
+`SetInventoryQuantityRequest`；`connect-openapi` 9/9 通过。**选 connect-openapi**（pin `v0.31.0`）。
+
+### 落地的形状
+
+1. 注解包换成 gnostic 的 `openapi.v3`（`(openapi.v3.document)` / `(openapi.v3.operation)`）。
+   **不 vendor 那两个 .proto**：`go.mod` 已 pin `github.com/google/gnostic v0.7.1`（pb.go 里
+   要 import 它的注解 Go 类型，这个依赖跑不掉），生成时 `-I $(GNOSTIC)` 直接用模块目录里的 proto ——
+   proto 与 Go 类型同源同版本，不会出现"vendor 的 proto 与 go.mod 里的包版本不一致"。
+2. 错误响应收进 `components.responses`：`BadRequest` / `NotFound` / `Conflict` / `PreconditionFailed` /
+   `TooManyRequests` / `Internal` / `ServiceUnavailable` 七个，全部指向 `components.schemas['inventory.v1.Error']`；
+   每个操作只写 `{ name: "409" value: { reference: { _ref: "#/components/responses/Conflict" } } }` 一行。
+   **具体哪个操作为什么返回 409** 不靠这句通用文案，靠脚本按 `errors.proto` 第三列生成的
+   "### 可能错误码"（每操作精确列表），所以没有丢信息。
+3. `x-request-no` 从 `openapiv2_operation.parameters.headers` 搬到 `(openapi.v3.operation).parameters`
+   （`in: header` + `required: true` + `schema.min_length/max_length`）。
+4. `info.version` 不再写在 proto 里：**唯一真源是仓库根的 `VERSION` 文件**，脚本注入。
+   旧版 proto 里写死的 `0.7.0` 一路漂到 v0.0.16 都没人发现，就是因为没有单一真源。
+5. `gen_error_doc.py` 的后处理从"三件事"变成"五件事"，每件都带前置断言（结构变了就当场失败并说明原因）：
+   ① `ErrorReason` 短名归一；② 每个操作的"可能错误码"；③ info 里的错误语义表；
+   ④ 生成器硬塞的 `default` 响应（`google.rpc.Status`）改指向我们的 `Uncaught` 组件，并删掉随之无引用的 schema；
+   ⑤ buf.validate 约束归一：生成器会把 `int64.gt = 0` 原样写进 description，改成"约束：> 0"。
+6. `make check` 增加 `make openapi3-parity`（`scripts/openapi3_parity.py --strict`）。它不用任何产物当基线，
+   **直接解析 `inventory.proto`** 取路径集合与"哪些 rpc 要求幂等头"，再跟文档对：
+   路径集合、snake_case、int64 format、`Error` 可复用、幂等头集合、4xx/5xx 是否全部 `$ref`、
+   `info.version == VERSION`、`openapi` 是 3.1.x。任何一条不过就 exit 1。
+
+### 代价
+
+- **多一个模块依赖**（`github.com/google/gnostic`）：只提供注解 Go 类型，运行时没有任何 gnostic 逻辑。
+  换来的是"注解包与生成器解耦"——换生成器不用改注解。
+  同时 `go.mod` 的 `tool github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2` 去掉了
+  （不再有目标用 v2 生成器），grpc-gateway 降为 indirect，只在 spike 对照目标里当 include 根用。
+- 生成器本身**不进 go.mod**：`protoc-gen-connect-openapi` 用 `go install ...@v0.31.0` 装到 PATH，
+  Makefile 里写死这个版本号并在缺失时把安装命令打出来。放进 `tool` 会把 grpc / genproto 一起顶上去，
+  一次"只改文档"的发布不该顺带升运行时依赖。
+- **生成器是社区项目、不是官方**：pin 版本、写进 Makefile 的缺失提示；生成器行为变了由 parity 脚本先报警。
+- 生成器会对"带 path 参数、没有 body 的 POST"打 WARN（`does not declare a body`）。这类 POST 合法，
+  只是没有 requestBody，不改。
+- `x-enum-descriptions` 是自定义扩展，3.1 也没有标准化 enum 描述；保留原键，因为既有消费方在用它。
+- 3.1 的 `int64` 依旧是 `type: string, format: int64`（protojson 契约不变），**这点没有升级收益**，
+  升 3.1 的收益只有 `components` 复用与后续可表达 `oneOf` / `nullable`。

@@ -8,10 +8,12 @@
 
 | 脚本 | 方向 | 被谁调用 | 守什么 |
 | --- | --- | --- | --- |
-| [gen_error_doc.py](gen_error_doc.py) | proto → 文档 | `make errors`、`make check` | `docs/errors.md` 整篇；`openapi.json` 的 `ErrorReason` 短名、每个操作的"可能错误码"、info 里的错误语义表 |
+| [gen_error_doc.py](gen_error_doc.py) | proto → 文档 | `make errors`、`make check` | `docs/errors.md` 整篇；`openapi.json` 的 `ErrorReason` 短名、每个操作的"可能错误码"、info 里的错误语义表与 `info.version`、`default` 响应改指 `Error`、buf.validate 约束行归一 |
+| [openapi3_parity.py](openapi3_parity.py) | 文档 × proto → 结论 | `make openapi3-parity`（在 `make check` 里）、选型对照 | 文档是否真是 3.1、路径集合与幂等头集合是否等于 proto、`Error` 是否可复用、4xx/5xx 是否全部 `$ref`、`int64` 是否保留 `format` |
 
-只剩一个脚本，**只用标准库**（`json` / `re` / `pathlib`），跑起来不需要 pip：
-CI 与本地环境一致，不会出现"CI 里少装一个包"的偶发失败。
+两个脚本都**只用标准库**（`json` / `re` / `pathlib`），跑起来不需要 pip：CI 与本地环境一致，
+不会出现"CI 里少装一个包"的偶发失败。（`openapi3_parity.py` 只在**读 yaml 产物**——即跑选型对照
+`--matrix` 读 gnostic 的 `openapi.yaml` 时——才需要 `pyyaml`；`make openapi3-parity` 读的是 json，用不到。）
 
 > `check_openapi.py` 已在"openapi 迁到 proto 注解 + 生成器"那次改造里删除：
 > 它做的是"手写文档 vs proto"的反向校验，而现在 `openapi.json` 本身就是生成物，
@@ -32,19 +34,33 @@ CI 与本地环境一致，不会出现"CI 里少装一个包"的偶发失败。
 ## gen_error_doc.py 在生成链里的位置
 
 ```
-inventory.proto + errors.proto ──protoc-gen-openapiv2──▶ docs/openapi.json（路由/schema/描述/错误响应）
+inventory.proto + errors.proto ──protoc-gen-connect-openapi──▶ docs/openapi.json（3.1：路由/components/描述/错误响应）
 errors.proto ──gen_error_doc.py──▶ docs/errors.md（整篇）
              └──▶ 回填 openapi.json：ErrorReason 短名归一、每个操作追加"### 可能错误码"、info 追加错误语义表
 ```
 
-脚本只做生成器**读不到**的三件事：
+脚本只做生成器**做不到**的五件事（每件都有前置断言，生成器换行为就当场失败）：
 
 1. `ErrorReason` 的枚举值在 proto 里必须带 `ERROR_REASON_` 前缀（protobuf 枚举同 package 共享作用域），
    而线上发出的 `reason` 是短名 —— 归一，否则文档里的枚举值对不上真实 JSON；
 2. 每个操作的"### 可能错误码"来自 `errors.proto` 三列注释的第三列，生成器不认这种约定；
-3. `info.description` 里的错误语义表，同样按 `(errors.code)` 注解现算。
+3. `info.description` 里的错误语义表，同样按 `(errors.code)` 注解现算；
+4. `info.version` 取自仓库根的 `VERSION`（生成器只会写死 `1.0.0`；旧版写死在 proto 里，一路漂到 v0.0.16）；
+5. 生成器给每个操作塞的 `default` 响应指向 `google.rpc.Status` —— 那不是我们的错误体，改成
+   指向 `Uncaught` 组件（同样 `$ref: inventory.v1.Error`），并删掉随之无引用的 `google.rpc.Status` schema；
+   顺带把 buf.validate 的约束行（`int64.gt = 0`）归一成"约束：> 0"。
 
 其余一切都由 proto 注解决定。改描述就去改 proto 里 rpc 上方的注释，不要改 JSON。
+
+## openapi3_parity.py
+
+不是"谁更时髦"的对比表，而是**拿 proto 当基线**给文档打分：路径集合、幂等头集合都从
+`inventory.proto` 的 `google.api.http` / `x-request-no` 现读，不拿任何产物当基线（否则"产物跟产物比"永远绿）。
+
+两种用法：
+- `python3 scripts/openapi3_parity.py docs/openapi.json --strict` —— 常驻守卫，挂在 `make check`；
+- `python3 scripts/openapi3_parity.py --matrix gnostic=… connect=… official=…` —— 选型对照，留档用
+  （见 [spike 报告](../docs/spike-openapi-v3.md)）。
 
 ## 加新脚本的约定
 

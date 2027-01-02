@@ -7,7 +7,15 @@
 文档由本脚本产出 —— 三者对不上时，先失败的是测试。
 
 用法：python3 scripts/gen_error_doc.py
-产物：docs/errors.md（新写）、docs/openapi.json（就地注入 ErrorReason 与操作描述）
+产物：docs/errors.md（新写）、docs/openapi.json（就地注入 ErrorReason、操作描述与 info.version）
+
+docs/openapi.json 由 connect-openapi 生成（OpenAPI 3.1），本脚本的 openapi 部分只做
+生成器**做不到**的四件事，每件都有前置断言，生成器换行为就当场失败而不是悄悄写坏：
+  1. ErrorReason 枚举值归一成短名（proto 里带 ERROR_REASON_ 前缀，线上发的是短名）；
+  2. 自动补的 default 响应（google.rpc.Status）改成指向我们自己的 Error，并删掉随之无引用的 schema；
+  3. buf.validate 的约束会被生成器当描述吐出来（"int64.gt = 0"），归一成人话"约束：> 0"；
+  4. 每个操作的"### 可能错误码"与 info.description 的错误语义表来自 errors.proto 第三列；
+  5. info.version 取自仓库根的 VERSION（生成器只会写死 1.0.0）。
 """
 import json
 import re
@@ -155,28 +163,71 @@ def write_markdown(items):
     return len(items)
 
 
-def patch_openapi(items):
-    """在 protoc-gen-openapiv2 的生成物上做两处"只有脚本能知道的"后处理。
+# buf.validate 的约束会被生成器原样写进 description：int64.gt = 0 / string.max_len = 64 …
+# 这些是机器话，而且和 schema 里已有的 maxLength 重复；归一成"约束：> 0、长度 ≤ 64"。
+RULE = re.compile(r"^(?:int64|uint64|int32|uint32|string|bytes|repeated|map|message|enum|double|float)\.([a-z_]+)\s*(?:=\s*(.+))?$")
+RULE_FMT = {
+    "gt": "> {v}", "gte": "≥ {v}", "lt": "< {v}", "lte": "≤ {v}", "const": "= {v}",
+    "min_len": "长度 ≥ {v}", "max_len": "长度 ≤ {v}",
+    "min_items": "条数 ≥ {v}", "max_items": "条数 ≤ {v}",
+    "pattern": "匹配 {v}",
+}
 
-    docs/openapi.json 是生成物（Swagger 2.0），脚本不再手写 schema：
-    1. ErrorReason 的枚举值在 proto 里必须带 ERROR_REASON_ 前缀（protobuf 枚举
-       在同一 package 内共享作用域），而运行时发出的 reason 是短名 —— 归一化，
-       否则文档里写的枚举值与线上 JSON 对不上；
-    2. 每个操作的"### 可能错误码"来自 errors.proto 的第三列注释，生成器读不到。
+
+def clean_desc(text):
+    """把"人话 + 机器约束行"拆开，约束行归一后作为"约束：…"尾行。
+
+    必须幂等：脚本每次 make errors 都会对同一个字段再跑一遍，
+    上一轮已经拼好的"约束：…"要先摘下来当既有约束，再和新解出来的合并。
     """
-    spec = json.loads(OPENAPI.read_text(encoding="utf-8"))
-    defs = spec.setdefault("definitions", {})
+    if not text:
+        return text
+    tail = re.search(r"\n\s*约束：([^\n]*)\s*$", text)
+    existing = [x for x in tail.group(1).split("、") if x.strip()] if tail else []
+    body = text[: tail.start()] if tail else text
 
-    er = defs.get("ErrorReason")
+    prose, rules = [], []
+    for line in body.splitlines():
+        hit = RULE.match(line.strip())
+        if hit:
+            op, val = hit.group(1), (hit.group(2) or "").strip()
+            rules.append(RULE_FMT.get(op, f"{op} = {val}").format(v=val))
+        elif line.strip():
+            prose.append(line.rstrip())
+    merged, seen = [], set()
+    for r in existing + rules:
+        if r.strip() not in seen:
+            seen.add(r.strip())
+            merged.append(r.strip())
+    out = "\n".join(prose).strip()
+    if merged:
+        out = (out + "\n\n" if out else "") + "约束：" + "、".join(merged)
+    return out
+
+
+def patch_openapi(items):
+    spec = json.loads(OPENAPI.read_text(encoding="utf-8"))
+
+    # ── 0) 版本号：单一真源是仓库根的 VERSION ──
+    version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    if not version:
+        sys.exit("VERSION 文件是空的")
+    spec.setdefault("info", {})["version"] = version
+
+    comps = spec.setdefault("components", {})
+    defs = comps.setdefault("schemas", {})
+
+    # ── 1) ErrorReason ──
+    er = defs.get("inventory.v1.ErrorReason")
     if er is None:
-        sys.exit("生成物里没有 ErrorReason：先跑 make proto（openapi 要把 errors.proto 一起喂给生成器）")
+        sys.exit("生成物里没有 components.schemas['inventory.v1.ErrorReason']：先跑 make proto（errors.proto 要一起喂给生成器）")
     er["enum"] = [it["reason"] for it in items]
-    # 生成器会把零值（ERROR_REASON_UNSPECIFIED）塞成 default；运行时永远不会发出它
-    er.pop("default", None)
+    er.pop("default", None)          # 零值 ERROR_REASON_UNSPECIFIED 运行时永不发出
     er["description"] = "错误码目录。调用方按 reason 分支；完整语义见 /docs/errors.md。"
     er["x-enum-descriptions"] = [f"{it['http']} · {it['meaning']}" for it in items]
 
-    err = defs.get("Error")
+    # ── 2) Error 示例 ──
+    err = defs.get("inventory.v1.Error")
     if err is not None:
         err["example"] = {
             "code": 409,
@@ -185,7 +236,41 @@ def patch_openapi(items):
             "metadata": {"retry_after": "7"},
         }
 
-    # 每个操作追加"可能错误码"段落；先剥掉旧段落，保证脚本可重复执行
+    # ── 3) 生成器自动补的 default 响应不是我们的错误体：改成指向 Uncaught ──
+    if comps.get("responses", {}).get("Uncaught") is None:
+        sys.exit("生成物里没有 components.responses['Uncaught']：确认 inventory.proto 的 (openapi.v3.document) 还在")
+    patched = 0
+    for ops in spec.get("paths", {}).values():
+        for op in ops.values():
+            if isinstance(op, dict) and "default" in op.get("responses", {}):
+                op["responses"]["default"] = {"$ref": "#/components/responses/Uncaught"}
+                patched += 1
+    # 换成我们的 Error 之后 google.rpc.Status 就没人引用了：删掉，别让读者猜它是什么
+    body = json.dumps(spec, ensure_ascii=False)
+    for dead in ("google.rpc.Status", "google.rpc.Code"):
+        if dead in defs and f"#/components/schemas/{dead}" not in body:
+            del defs[dead]
+
+    # ── 4) 描述里的机器约束归一 ──
+    for sch in defs.values():
+        for prop in (sch.get("properties") or {}).values():
+            if "description" in prop:
+                prop["description"] = clean_desc(prop["description"])
+    for ops in spec.get("paths", {}).values():
+        for op in ops.values():
+            if not isinstance(op, dict):
+                continue
+            for p in op.get("parameters", []):
+                if "description" in p:
+                    p["description"] = clean_desc(p.get("description"))
+            for code, r in (op.get("responses") or {}).items():
+                if "$ref" not in r and "description" in r:
+                    r["description"] = clean_desc(r["description"])
+    for r in (comps.get("responses") or {}).values():
+        if "description" in r:
+            r["description"] = clean_desc(r["description"])
+
+    # ── 5) 每个操作追加"可能错误码"段落；先剥旧段落，保证可重复执行 ──
     marker = "\n\n### 可能错误码\n"
     by_api = {}
     for it in items:
@@ -202,8 +287,7 @@ def patch_openapi(items):
             desc = op.get("description", "")
             if marker in desc:
                 desc = desc.split(marker)[0]
-            # 写接口专属的码（幂等键）只挂到声明了 x-request-no 的操作上：
-            # 读接口不要求该头，列上去会误导调用方。
+            # 写接口专属的码（幂等键）只挂到声明了 x-request-no 的操作上：读接口不要求该头，列上去会误导调用方。
             has_req_no = any(
                 p.get("name") == "x-request-no" and p.get("in") == "header"
                 for p in op.get("parameters", [])
@@ -226,9 +310,8 @@ def patch_openapi(items):
             op["description"] = desc + "".join(l + "\n" for l in lines)
             touched += 1
 
+    # ── 6) info.description 里的错误语义表 ──
     info = spec.setdefault("info", {})
-    # 错误语义表也由 proto 生成：旧版是 info.description 里手写的一张表，
-    # 加一个错误码就要手改两处，正是这次迁移要消灭的那类重复。
     desc = info.get("description", "")
     marker = "\n\n## 错误语义\n"
     if marker in desc:
@@ -240,14 +323,15 @@ def patch_openapi(items):
     info["description"] = desc + "\n".join(table)
 
     OPENAPI.write_text(json.dumps(spec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return touched
+    return touched, patched
 
 
 def main():
     items = parse_proto()
     n = write_markdown(items)
-    touched = patch_openapi(items)
-    print(f"✓ 解析 {n} 个错误码；写入 {DOC.relative_to(ROOT)}；更新 {touched} 个操作的描述")
+    touched, patched = patch_openapi(items)
+    print(f"✓ 解析 {n} 个错误码；写入 {DOC.relative_to(ROOT)}；"
+          f"更新 {touched} 个操作的描述、{patched} 个 default 响应")
 
 
 if __name__ == "__main__":

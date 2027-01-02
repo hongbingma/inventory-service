@@ -4,28 +4,105 @@ package inventory.v1;
 
 import "buf/validate/validate.proto";
 import "google/api/annotations.proto";
-import "protoc-gen-openapiv2/options/annotations.proto";
+import "openapiv3/annotations.proto";
 
 option go_package = "github.com/hongbingma/inventory-service/api/inventory/v1;v1";
 
-// OpenAPI 由本 proto 生成（protoc-gen-openapiv2），docs/openapi.json 是生成物、不再手写。
-// 接口语义写在 rpc 上方注释里，错误响应与 header 契约写在 openapiv2_operation 注解里，
-// 生成链见 Makefile 的 proto / openapi-check 目标。
-option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
+// OpenAPI 由本 proto 生成（connect-openapi，输出 OpenAPI 3.1），docs/openapi.json 是生成物、不再手写。
+// 接口语义写在 rpc 上方注释里；错误响应收在文件级 (openapi.v3.document) 的 components.responses 里，
+// 每个操作只写一行 $ref；header 契约写在 (openapi.v3.operation).parameters 里。
+// 生成链见 Makefile 的 proto / openapi-check 目标，选型理由见 ADR-0005 的「修订（v0.0.17）」。
+option (openapi.v3.document) = {
   info: {
     title: "热点库存服务 API"
-    version: "0.7.0"
     description: "Redis 分桶扣减 + PostgreSQL 合并结算的热点库存服务。\n\n## 三条必须先读懂的设计约束\n\n1. **只有 `deduct`（以及 `lock`）在热路径上**：Redis 只做计数准入，DB 只做单据做账，两边靠水位幂等结算对齐。\n2. **`sq` 含 `lq`**：`lq` 是已划拨未结算的信用额度。结算做 `sq -= δ` 且 `lq -= δ`；回收只做 `lq -= released`，`sq` 不动 —— 把回收写成 `sq += released` 会凭空多卖。\n3. **幂等键只在请求头 `x-request-no`**：长度 8..64、字符集 `[A-Za-z0-9-_]`。只读与运营接口不要求它，它们靠自身状态幂等。\n\n## int64 的序列化\n\n用 protojson 编解码，`int64` 在 JSON 里是**字符串**（如 `\"123\"`），这是 proto 规范要求，不是笔误。\n\n错误码统一在 `api/inventory/v1/errors.proto` 定义，见 [错误码目录](/docs/errors.md)。\n\n## 字段命名\n\n本文件里的字段用 proto 原名（snake_case）。protojson 解析时不区分 snake_case 与 lowerCamel，响应默认输出 lowerCamel —— 生成客户端时按你所用工具的规范来，别拿文档里的字段名去硬拼接。"
   }
-  schemes: HTTP
-  consumes: "application/json"
-  produces: "application/json"
-  tags: { name: "扣减" description: "扣减、确认、回滚的热路径" }
-  tags: { name: "划拨" description: "锁单/划拨与换发" }
-  tags: { name: "库存" description: "库存读写与人工调整" }
-  tags: { name: "运营" description: "关桶、回收、合并结算、交接" }
-  tags: { name: "对账" description: "锁单与库存对账" }
-  tags: { name: "排期" description: "自动划拨排期" }
+  tags: [
+    { name: "扣减" description: "扣减、确认、回滚的热路径" },
+    { name: "划拨" description: "锁单/划拨与换发" },
+    { name: "库存" description: "库存读写与人工调整" },
+    { name: "运营" description: "关桶、回收、合并结算、交接" },
+    { name: "对账" description: "锁单与库存对账" },
+    { name: "排期" description: "自动划拨排期" }
+  ]
+  // 版本号不写在这里：info.version 由 scripts/gen_error_doc.py 从仓库根的 VERSION 文件注入，
+  // 免得"文档里写死 0.7.0、工程已经 0.0.16"这种漂移（v0.0.17 之前的真实 bug）。
+  //
+  // 错误响应收在这里：每个操作只写一行 $ref，改文案只改一处。
+  // 响应体 schema 是 errors.proto 的 Error（connect-openapi 会把两个 proto 合并成一份文档，
+  // 所以 Error / ErrorReason 自然进 components.schemas，不需要谁去"引用"它）。
+  components: {
+    responses: {
+      additional_properties: [
+        // 生成器会给每个操作自动塞一个 default（指 google.rpc.Status）——那不是我们的错误体。
+        // 脚本会把 default 改成指向这里；google.rpc.Status 随之无人引用，脚本会删掉。
+        { name: "Uncaught"
+          value: { response: {
+            description: "未在上面列出的错误码（499 调用方取消 / 504 预算超时 / 其它 5xx）响应体同样是 Error"
+            content: { additional_properties: [
+              { name: "application/json"
+                value: { schema: { reference: { _ref: "#/components/schemas/inventory.v1.Error" } } } }
+            ] }
+          } } },
+        { name: "BadRequest"
+          value: { response: {
+            description: "参数校验失败 / 幂等键缺失或非法（具体字段见响应体 metadata.field）"
+            content: { additional_properties: [
+              { name: "application/json"
+                value: { schema: { reference: { _ref: "#/components/schemas/inventory.v1.Error" } } } }
+            ] }
+          } } },
+        { name: "NotFound"
+          value: { response: {
+            description: "库存或锁单不存在"
+            content: { additional_properties: [
+              { name: "application/json"
+                value: { schema: { reference: { _ref: "#/components/schemas/inventory.v1.Error" } } } }
+            ] }
+          } } },
+        { name: "Conflict"
+          value: { response: {
+            description: "业务状态冲突：版本已过期（`STALE_VERSION`，重新读一次再改）、单据状态不允许该操作、桶已关闭、锁单忙或未就绪"
+            content: { additional_properties: [
+              { name: "application/json"
+                value: { schema: { reference: { _ref: "#/components/schemas/inventory.v1.Error" } } } }
+            ] }
+          } } },
+        { name: "PreconditionFailed"
+          value: { response: {
+            description: "可售不足（`INSUFFICIENT_STOCK`）"
+            content: { additional_properties: [
+              { name: "application/json"
+                value: { schema: { reference: { _ref: "#/components/schemas/inventory.v1.Error" } } } }
+            ] }
+          } } },
+        { name: "TooManyRequests"
+          value: { response: {
+            description: "被限流"
+            content: { additional_properties: [
+              { name: "application/json"
+                value: { schema: { reference: { _ref: "#/components/schemas/inventory.v1.Error" } } } }
+            ] }
+          } } },
+        { name: "Internal"
+          value: { response: {
+            description: "内部错误（不可归因）"
+            content: { additional_properties: [
+              { name: "application/json"
+                value: { schema: { reference: { _ref: "#/components/schemas/inventory.v1.Error" } } } }
+            ] }
+          } } },
+        { name: "ServiceUnavailable"
+          value: { response: {
+            description: "结局未知或分桶不可用：写库超时等必须用同一幂等键重放核对；`SLOT_MIGRATING` 等 slot 定案再重试"
+            content: { additional_properties: [
+              { name: "application/json"
+                value: { schema: { reference: { _ref: "#/components/schemas/inventory.v1.Error" } } } }
+            ] }
+          } } }
+      ]
+    }
+  }
 };
 
 // Inventory 库存服务契约（阶段 0：只定契约与传输层，不含真实业务）。
@@ -44,64 +121,30 @@ service Inventory {
       post: "/api/v1/inventory/deduct"
       body: "*"
     };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+    option (openapi.v3.operation) = {
       tags: "扣减"
-      parameters: { headers: {
-        name: "x-request-no"
-        description: "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
-        type: STRING
-        required: true
-      } }
-      responses: {
-        key: "400"
-        value: {
-          description: "参数校验失败 / 幂等键缺失或非法"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+      parameters: [
+        { parameter: {
+            name: "x-request-no"
+            in: "header"
+            required: true
+            description: "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
+            schema: { schema: { type: "string" min_length: 8 max_length: 64 } }
+          }
         }
-      }
+      ]
       responses: {
-        key: "404"
-        value: {
-          description: "库存或锁单不存在"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
+        response_or_reference: [
+          { name: "400" value: { reference: { _ref: "#/components/responses/BadRequest" } } },
+          { name: "404" value: { reference: { _ref: "#/components/responses/NotFound" } } },
+          { name: "409" value: { reference: { _ref: "#/components/responses/Conflict" } } },
+          { name: "412" value: { reference: { _ref: "#/components/responses/PreconditionFailed" } } },
+          { name: "429" value: { reference: { _ref: "#/components/responses/TooManyRequests" } } },
+          { name: "500" value: { reference: { _ref: "#/components/responses/Internal" } } },
+          { name: "503" value: { reference: { _ref: "#/components/responses/ServiceUnavailable" } } }
+        ]
       }
-      responses: {
-        key: "409"
-        value: {
-          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "412"
-        value: {
-          description: "可售不足"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "429"
-        value: {
-          description: "被限流"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "500"
-        value: {
-          description: "内部错误"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "503"
-        value: {
-          description: "结果未知：写库超时，必须用同一幂等键重放核对"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-    };
+  };
   }
 
   // 确认扣减
@@ -114,64 +157,30 @@ service Inventory {
       post: "/api/v1/inventory/confirm"
       body: "*"
     };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+    option (openapi.v3.operation) = {
       tags: "扣减"
-      parameters: { headers: {
-        name: "x-request-no"
-        description: "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
-        type: STRING
-        required: true
-      } }
-      responses: {
-        key: "400"
-        value: {
-          description: "参数校验失败 / 幂等键缺失或非法"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+      parameters: [
+        { parameter: {
+            name: "x-request-no"
+            in: "header"
+            required: true
+            description: "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
+            schema: { schema: { type: "string" min_length: 8 max_length: 64 } }
+          }
         }
-      }
+      ]
       responses: {
-        key: "404"
-        value: {
-          description: "库存或锁单不存在"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
+        response_or_reference: [
+          { name: "400" value: { reference: { _ref: "#/components/responses/BadRequest" } } },
+          { name: "404" value: { reference: { _ref: "#/components/responses/NotFound" } } },
+          { name: "409" value: { reference: { _ref: "#/components/responses/Conflict" } } },
+          { name: "412" value: { reference: { _ref: "#/components/responses/PreconditionFailed" } } },
+          { name: "429" value: { reference: { _ref: "#/components/responses/TooManyRequests" } } },
+          { name: "500" value: { reference: { _ref: "#/components/responses/Internal" } } },
+          { name: "503" value: { reference: { _ref: "#/components/responses/ServiceUnavailable" } } }
+        ]
       }
-      responses: {
-        key: "409"
-        value: {
-          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "412"
-        value: {
-          description: "可售不足"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "429"
-        value: {
-          description: "被限流"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "500"
-        value: {
-          description: "内部错误"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "503"
-        value: {
-          description: "结果未知：写库超时，必须用同一幂等键重放核对"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-    };
+  };
   }
 
   // 回滚扣减
@@ -184,64 +193,30 @@ service Inventory {
       post: "/api/v1/inventory/rollback"
       body: "*"
     };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+    option (openapi.v3.operation) = {
       tags: "扣减"
-      parameters: { headers: {
-        name: "x-request-no"
-        description: "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
-        type: STRING
-        required: true
-      } }
-      responses: {
-        key: "400"
-        value: {
-          description: "参数校验失败 / 幂等键缺失或非法"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+      parameters: [
+        { parameter: {
+            name: "x-request-no"
+            in: "header"
+            required: true
+            description: "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
+            schema: { schema: { type: "string" min_length: 8 max_length: 64 } }
+          }
         }
-      }
+      ]
       responses: {
-        key: "404"
-        value: {
-          description: "库存或锁单不存在"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
+        response_or_reference: [
+          { name: "400" value: { reference: { _ref: "#/components/responses/BadRequest" } } },
+          { name: "404" value: { reference: { _ref: "#/components/responses/NotFound" } } },
+          { name: "409" value: { reference: { _ref: "#/components/responses/Conflict" } } },
+          { name: "412" value: { reference: { _ref: "#/components/responses/PreconditionFailed" } } },
+          { name: "429" value: { reference: { _ref: "#/components/responses/TooManyRequests" } } },
+          { name: "500" value: { reference: { _ref: "#/components/responses/Internal" } } },
+          { name: "503" value: { reference: { _ref: "#/components/responses/ServiceUnavailable" } } }
+        ]
       }
-      responses: {
-        key: "409"
-        value: {
-          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "412"
-        value: {
-          description: "可售不足"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "429"
-        value: {
-          description: "被限流"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "500"
-        value: {
-          description: "内部错误"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "503"
-        value: {
-          description: "结果未知：写库超时，必须用同一幂等键重放核对"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-    };
+  };
   }
 
   // 创建锁单
@@ -254,64 +229,30 @@ service Inventory {
       post: "/api/v1/inventory/lock"
       body: "*"
     };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+    option (openapi.v3.operation) = {
       tags: "划拨"
-      parameters: { headers: {
-        name: "x-request-no"
-        description: "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
-        type: STRING
-        required: true
-      } }
-      responses: {
-        key: "400"
-        value: {
-          description: "参数校验失败 / 幂等键缺失或非法"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+      parameters: [
+        { parameter: {
+            name: "x-request-no"
+            in: "header"
+            required: true
+            description: "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
+            schema: { schema: { type: "string" min_length: 8 max_length: 64 } }
+          }
         }
-      }
+      ]
       responses: {
-        key: "404"
-        value: {
-          description: "库存或锁单不存在"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
+        response_or_reference: [
+          { name: "400" value: { reference: { _ref: "#/components/responses/BadRequest" } } },
+          { name: "404" value: { reference: { _ref: "#/components/responses/NotFound" } } },
+          { name: "409" value: { reference: { _ref: "#/components/responses/Conflict" } } },
+          { name: "412" value: { reference: { _ref: "#/components/responses/PreconditionFailed" } } },
+          { name: "429" value: { reference: { _ref: "#/components/responses/TooManyRequests" } } },
+          { name: "500" value: { reference: { _ref: "#/components/responses/Internal" } } },
+          { name: "503" value: { reference: { _ref: "#/components/responses/ServiceUnavailable" } } }
+        ]
       }
-      responses: {
-        key: "409"
-        value: {
-          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "412"
-        value: {
-          description: "可售不足"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "429"
-        value: {
-          description: "被限流"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "500"
-        value: {
-          description: "内部错误"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "503"
-        value: {
-          description: "结果未知：写库超时，必须用同一幂等键重放核对"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-    };
+  };
   }
 
   // 查询库存
@@ -319,58 +260,20 @@ service Inventory {
   // 只读，走 DB 状态读（FOR SHARE）；不要求幂等键，也不单独限流。
   rpc Get(GetRequest) returns (GetReply) {
     option (google.api.http) = {get: "/api/v1/inventory/{inventory_id}"};
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+    option (openapi.v3.operation) = {
       tags: "库存"
       responses: {
-        key: "400"
-        value: {
-          description: "参数校验失败 / 幂等键缺失或非法"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
+        response_or_reference: [
+          { name: "400" value: { reference: { _ref: "#/components/responses/BadRequest" } } },
+          { name: "404" value: { reference: { _ref: "#/components/responses/NotFound" } } },
+          { name: "409" value: { reference: { _ref: "#/components/responses/Conflict" } } },
+          { name: "412" value: { reference: { _ref: "#/components/responses/PreconditionFailed" } } },
+          { name: "429" value: { reference: { _ref: "#/components/responses/TooManyRequests" } } },
+          { name: "500" value: { reference: { _ref: "#/components/responses/Internal" } } },
+          { name: "503" value: { reference: { _ref: "#/components/responses/ServiceUnavailable" } } }
+        ]
       }
-      responses: {
-        key: "404"
-        value: {
-          description: "库存或锁单不存在"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "409"
-        value: {
-          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "412"
-        value: {
-          description: "可售不足"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "429"
-        value: {
-          description: "被限流"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "500"
-        value: {
-          description: "内部错误"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "503"
-        value: {
-          description: "结果未知：写库超时，必须用同一幂等键重放核对"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-    };
+  };
   }
 
   // 关桶
@@ -384,58 +287,20 @@ service Inventory {
       post: "/api/v1/inventory/lock/{lock_order_id}/close"
       body: "*"
     };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+    option (openapi.v3.operation) = {
       tags: "运营"
       responses: {
-        key: "400"
-        value: {
-          description: "参数校验失败 / 幂等键缺失或非法"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
+        response_or_reference: [
+          { name: "400" value: { reference: { _ref: "#/components/responses/BadRequest" } } },
+          { name: "404" value: { reference: { _ref: "#/components/responses/NotFound" } } },
+          { name: "409" value: { reference: { _ref: "#/components/responses/Conflict" } } },
+          { name: "412" value: { reference: { _ref: "#/components/responses/PreconditionFailed" } } },
+          { name: "429" value: { reference: { _ref: "#/components/responses/TooManyRequests" } } },
+          { name: "500" value: { reference: { _ref: "#/components/responses/Internal" } } },
+          { name: "503" value: { reference: { _ref: "#/components/responses/ServiceUnavailable" } } }
+        ]
       }
-      responses: {
-        key: "404"
-        value: {
-          description: "库存或锁单不存在"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "409"
-        value: {
-          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "412"
-        value: {
-          description: "可售不足"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "429"
-        value: {
-          description: "被限流"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "500"
-        value: {
-          description: "内部错误"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "503"
-        value: {
-          description: "结果未知：写库超时，必须用同一幂等键重放核对"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-    };
+  };
   }
 
   // 回收
@@ -450,58 +315,20 @@ service Inventory {
       post: "/api/v1/inventory/lock/{lock_order_id}/reclaim"
       body: "*"
     };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+    option (openapi.v3.operation) = {
       tags: "运营"
       responses: {
-        key: "400"
-        value: {
-          description: "参数校验失败 / 幂等键缺失或非法"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
+        response_or_reference: [
+          { name: "400" value: { reference: { _ref: "#/components/responses/BadRequest" } } },
+          { name: "404" value: { reference: { _ref: "#/components/responses/NotFound" } } },
+          { name: "409" value: { reference: { _ref: "#/components/responses/Conflict" } } },
+          { name: "412" value: { reference: { _ref: "#/components/responses/PreconditionFailed" } } },
+          { name: "429" value: { reference: { _ref: "#/components/responses/TooManyRequests" } } },
+          { name: "500" value: { reference: { _ref: "#/components/responses/Internal" } } },
+          { name: "503" value: { reference: { _ref: "#/components/responses/ServiceUnavailable" } } }
+        ]
       }
-      responses: {
-        key: "404"
-        value: {
-          description: "库存或锁单不存在"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "409"
-        value: {
-          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "412"
-        value: {
-          description: "可售不足"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "429"
-        value: {
-          description: "被限流"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "500"
-        value: {
-          description: "内部错误"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "503"
-        value: {
-          description: "结果未知：写库超时，必须用同一幂等键重放核对"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-    };
+  };
   }
 
   // 交接
@@ -514,58 +341,20 @@ service Inventory {
       post: "/api/v1/inventory/lock/{lock_order_id}/handoff"
       body: "*"
     };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+    option (openapi.v3.operation) = {
       tags: "运营"
       responses: {
-        key: "400"
-        value: {
-          description: "参数校验失败 / 幂等键缺失或非法"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
+        response_or_reference: [
+          { name: "400" value: { reference: { _ref: "#/components/responses/BadRequest" } } },
+          { name: "404" value: { reference: { _ref: "#/components/responses/NotFound" } } },
+          { name: "409" value: { reference: { _ref: "#/components/responses/Conflict" } } },
+          { name: "412" value: { reference: { _ref: "#/components/responses/PreconditionFailed" } } },
+          { name: "429" value: { reference: { _ref: "#/components/responses/TooManyRequests" } } },
+          { name: "500" value: { reference: { _ref: "#/components/responses/Internal" } } },
+          { name: "503" value: { reference: { _ref: "#/components/responses/ServiceUnavailable" } } }
+        ]
       }
-      responses: {
-        key: "404"
-        value: {
-          description: "库存或锁单不存在"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "409"
-        value: {
-          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "412"
-        value: {
-          description: "可售不足"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "429"
-        value: {
-          description: "被限流"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "500"
-        value: {
-          description: "内部错误"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "503"
-        value: {
-          description: "结果未知：写库超时，必须用同一幂等键重放核对"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-    };
+  };
   }
 
   // 重建桶
@@ -578,58 +367,20 @@ service Inventory {
       post: "/api/v1/inventory/lock/{lock_order_id}/buckets/rebuild"
       body: "*"
     };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+    option (openapi.v3.operation) = {
       tags: "运营"
       responses: {
-        key: "400"
-        value: {
-          description: "参数校验失败 / 幂等键缺失或非法"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
+        response_or_reference: [
+          { name: "400" value: { reference: { _ref: "#/components/responses/BadRequest" } } },
+          { name: "404" value: { reference: { _ref: "#/components/responses/NotFound" } } },
+          { name: "409" value: { reference: { _ref: "#/components/responses/Conflict" } } },
+          { name: "412" value: { reference: { _ref: "#/components/responses/PreconditionFailed" } } },
+          { name: "429" value: { reference: { _ref: "#/components/responses/TooManyRequests" } } },
+          { name: "500" value: { reference: { _ref: "#/components/responses/Internal" } } },
+          { name: "503" value: { reference: { _ref: "#/components/responses/ServiceUnavailable" } } }
+        ]
       }
-      responses: {
-        key: "404"
-        value: {
-          description: "库存或锁单不存在"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "409"
-        value: {
-          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "412"
-        value: {
-          description: "可售不足"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "429"
-        value: {
-          description: "被限流"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "500"
-        value: {
-          description: "内部错误"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "503"
-        value: {
-          description: "结果未知：写库超时，必须用同一幂等键重放核对"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-    };
+  };
   }
 
   // ===== 阶段 5：对账与排期自动锁 =====
@@ -649,58 +400,20 @@ service Inventory {
     option (google.api.http) = {
       post: "/api/v1/inventory/lock/{lock_order_id}/reconcile"
     };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+    option (openapi.v3.operation) = {
       tags: "对账"
       responses: {
-        key: "400"
-        value: {
-          description: "参数校验失败 / 幂等键缺失或非法"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
+        response_or_reference: [
+          { name: "400" value: { reference: { _ref: "#/components/responses/BadRequest" } } },
+          { name: "404" value: { reference: { _ref: "#/components/responses/NotFound" } } },
+          { name: "409" value: { reference: { _ref: "#/components/responses/Conflict" } } },
+          { name: "412" value: { reference: { _ref: "#/components/responses/PreconditionFailed" } } },
+          { name: "429" value: { reference: { _ref: "#/components/responses/TooManyRequests" } } },
+          { name: "500" value: { reference: { _ref: "#/components/responses/Internal" } } },
+          { name: "503" value: { reference: { _ref: "#/components/responses/ServiceUnavailable" } } }
+        ]
       }
-      responses: {
-        key: "404"
-        value: {
-          description: "库存或锁单不存在"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "409"
-        value: {
-          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "412"
-        value: {
-          description: "可售不足"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "429"
-        value: {
-          description: "被限流"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "500"
-        value: {
-          description: "内部错误"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "503"
-        value: {
-          description: "结果未知：写库超时，必须用同一幂等键重放核对"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-    };
+  };
   }
 
   // 对账库存
@@ -712,58 +425,20 @@ service Inventory {
     option (google.api.http) = {
       post: "/api/v1/inventory/{inventory_id}/reconcile"
     };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+    option (openapi.v3.operation) = {
       tags: "对账"
       responses: {
-        key: "400"
-        value: {
-          description: "参数校验失败 / 幂等键缺失或非法"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
+        response_or_reference: [
+          { name: "400" value: { reference: { _ref: "#/components/responses/BadRequest" } } },
+          { name: "404" value: { reference: { _ref: "#/components/responses/NotFound" } } },
+          { name: "409" value: { reference: { _ref: "#/components/responses/Conflict" } } },
+          { name: "412" value: { reference: { _ref: "#/components/responses/PreconditionFailed" } } },
+          { name: "429" value: { reference: { _ref: "#/components/responses/TooManyRequests" } } },
+          { name: "500" value: { reference: { _ref: "#/components/responses/Internal" } } },
+          { name: "503" value: { reference: { _ref: "#/components/responses/ServiceUnavailable" } } }
+        ]
       }
-      responses: {
-        key: "404"
-        value: {
-          description: "库存或锁单不存在"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "409"
-        value: {
-          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "412"
-        value: {
-          description: "可售不足"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "429"
-        value: {
-          description: "被限流"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "500"
-        value: {
-          description: "内部错误"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "503"
-        value: {
-          description: "结果未知：写库超时，必须用同一幂等键重放核对"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-    };
+  };
   }
 
   // 建自动锁排期
@@ -776,58 +451,20 @@ service Inventory {
       post: "/api/v1/inventory/plans"
       body: "*"
     };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+    option (openapi.v3.operation) = {
       tags: "排期"
       responses: {
-        key: "400"
-        value: {
-          description: "参数校验失败 / 幂等键缺失或非法"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
+        response_or_reference: [
+          { name: "400" value: { reference: { _ref: "#/components/responses/BadRequest" } } },
+          { name: "404" value: { reference: { _ref: "#/components/responses/NotFound" } } },
+          { name: "409" value: { reference: { _ref: "#/components/responses/Conflict" } } },
+          { name: "412" value: { reference: { _ref: "#/components/responses/PreconditionFailed" } } },
+          { name: "429" value: { reference: { _ref: "#/components/responses/TooManyRequests" } } },
+          { name: "500" value: { reference: { _ref: "#/components/responses/Internal" } } },
+          { name: "503" value: { reference: { _ref: "#/components/responses/ServiceUnavailable" } } }
+        ]
       }
-      responses: {
-        key: "404"
-        value: {
-          description: "库存或锁单不存在"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "409"
-        value: {
-          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "412"
-        value: {
-          description: "可售不足"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "429"
-        value: {
-          description: "被限流"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "500"
-        value: {
-          description: "内部错误"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "503"
-        value: {
-          description: "结果未知：写库超时，必须用同一幂等键重放核对"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-    };
+  };
   }
 
   // ===== 阶段 6：库存维护 + 运营三件套（merge / recycle / adjust）=====
@@ -843,64 +480,30 @@ service Inventory {
       post: "/api/v1/inventory"
       body: "*"
     };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+    option (openapi.v3.operation) = {
       tags: "库存"
-      parameters: { headers: {
-        name: "x-request-no"
-        description: "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
-        type: STRING
-        required: true
-      } }
-      responses: {
-        key: "400"
-        value: {
-          description: "参数校验失败 / 幂等键缺失或非法"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+      parameters: [
+        { parameter: {
+            name: "x-request-no"
+            in: "header"
+            required: true
+            description: "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
+            schema: { schema: { type: "string" min_length: 8 max_length: 64 } }
+          }
         }
-      }
+      ]
       responses: {
-        key: "404"
-        value: {
-          description: "库存或锁单不存在"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
+        response_or_reference: [
+          { name: "400" value: { reference: { _ref: "#/components/responses/BadRequest" } } },
+          { name: "404" value: { reference: { _ref: "#/components/responses/NotFound" } } },
+          { name: "409" value: { reference: { _ref: "#/components/responses/Conflict" } } },
+          { name: "412" value: { reference: { _ref: "#/components/responses/PreconditionFailed" } } },
+          { name: "429" value: { reference: { _ref: "#/components/responses/TooManyRequests" } } },
+          { name: "500" value: { reference: { _ref: "#/components/responses/Internal" } } },
+          { name: "503" value: { reference: { _ref: "#/components/responses/ServiceUnavailable" } } }
+        ]
       }
-      responses: {
-        key: "409"
-        value: {
-          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "412"
-        value: {
-          description: "可售不足"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "429"
-        value: {
-          description: "被限流"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "500"
-        value: {
-          description: "内部错误"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "503"
-        value: {
-          description: "结果未知：写库超时，必须用同一幂等键重放核对"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-    };
+  };
   }
 
   // 批量新建库存
@@ -913,64 +516,30 @@ service Inventory {
       post: "/api/v1/inventory/batch"
       body: "*"
     };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+    option (openapi.v3.operation) = {
       tags: "库存"
-      parameters: { headers: {
-        name: "x-request-no"
-        description: "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
-        type: STRING
-        required: true
-      } }
-      responses: {
-        key: "400"
-        value: {
-          description: "参数校验失败 / 幂等键缺失或非法"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+      parameters: [
+        { parameter: {
+            name: "x-request-no"
+            in: "header"
+            required: true
+            description: "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
+            schema: { schema: { type: "string" min_length: 8 max_length: 64 } }
+          }
         }
-      }
+      ]
       responses: {
-        key: "404"
-        value: {
-          description: "库存或锁单不存在"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
+        response_or_reference: [
+          { name: "400" value: { reference: { _ref: "#/components/responses/BadRequest" } } },
+          { name: "404" value: { reference: { _ref: "#/components/responses/NotFound" } } },
+          { name: "409" value: { reference: { _ref: "#/components/responses/Conflict" } } },
+          { name: "412" value: { reference: { _ref: "#/components/responses/PreconditionFailed" } } },
+          { name: "429" value: { reference: { _ref: "#/components/responses/TooManyRequests" } } },
+          { name: "500" value: { reference: { _ref: "#/components/responses/Internal" } } },
+          { name: "503" value: { reference: { _ref: "#/components/responses/ServiceUnavailable" } } }
+        ]
       }
-      responses: {
-        key: "409"
-        value: {
-          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "412"
-        value: {
-          description: "可售不足"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "429"
-        value: {
-          description: "被限流"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "500"
-        value: {
-          description: "内部错误"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "503"
-        value: {
-          description: "结果未知：写库超时，必须用同一幂等键重放核对"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-    };
+  };
   }
 
   // 批量查询库存
@@ -983,58 +552,20 @@ service Inventory {
       post: "/api/v1/inventory/batch-get"
       body: "*"
     };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+    option (openapi.v3.operation) = {
       tags: "库存"
       responses: {
-        key: "400"
-        value: {
-          description: "参数校验失败 / 幂等键缺失或非法"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
+        response_or_reference: [
+          { name: "400" value: { reference: { _ref: "#/components/responses/BadRequest" } } },
+          { name: "404" value: { reference: { _ref: "#/components/responses/NotFound" } } },
+          { name: "409" value: { reference: { _ref: "#/components/responses/Conflict" } } },
+          { name: "412" value: { reference: { _ref: "#/components/responses/PreconditionFailed" } } },
+          { name: "429" value: { reference: { _ref: "#/components/responses/TooManyRequests" } } },
+          { name: "500" value: { reference: { _ref: "#/components/responses/Internal" } } },
+          { name: "503" value: { reference: { _ref: "#/components/responses/ServiceUnavailable" } } }
+        ]
       }
-      responses: {
-        key: "404"
-        value: {
-          description: "库存或锁单不存在"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "409"
-        value: {
-          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "412"
-        value: {
-          description: "可售不足"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "429"
-        value: {
-          description: "被限流"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "500"
-        value: {
-          description: "内部错误"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "503"
-        value: {
-          description: "结果未知：写库超时，必须用同一幂等键重放核对"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-    };
+  };
   }
 
   // 编辑库存（商家语义：把可售改成给定量）
@@ -1070,57 +601,29 @@ service Inventory {
       post: "/api/v1/inventory/{inventory_id}/quantity"
       body: "*"
     };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+    option (openapi.v3.operation) = {
       tags: "库存"
-      parameters: { headers: {
-        name: "x-request-no"
-        description: "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
-        type: STRING
-        required: true
-      } }
-      responses: {
-        key: "400"
-        value: {
-          description: "参数校验失败 / 幂等键缺失或非法"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
+      parameters: [
+        { parameter: {
+            name: "x-request-no"
+            in: "header"
+            required: true
+            description: "幂等键，8..64 位 [A-Za-z0-9-_]；同一键重放返回同一结论。"
+            schema: { schema: { type: "string" min_length: 8 max_length: 64 } }
+          }
         }
-      }
+      ]
       responses: {
-        key: "404"
-        value: {
-          description: "库存不存在"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
+        response_or_reference: [
+          { name: "400" value: { reference: { _ref: "#/components/responses/BadRequest" } } },
+          { name: "404" value: { reference: { _ref: "#/components/responses/NotFound" } } },
+          { name: "409" value: { reference: { _ref: "#/components/responses/Conflict" } } },
+          { name: "429" value: { reference: { _ref: "#/components/responses/TooManyRequests" } } },
+          { name: "500" value: { reference: { _ref: "#/components/responses/Internal" } } },
+          { name: "503" value: { reference: { _ref: "#/components/responses/ServiceUnavailable" } } }
+        ]
       }
-      responses: {
-        key: "409"
-        value: {
-          description: "版本已过期（STALE_VERSION）：重新读一次再改"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "429"
-        value: {
-          description: "被限流"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "500"
-        value: {
-          description: "内部错误"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "503"
-        value: {
-          description: "结果未知：写库超时，必须用同一幂等键重放核对"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-    };
+  };
   }
 
   // 合并结算
@@ -1132,58 +635,20 @@ service Inventory {
     option (google.api.http) = {
       post: "/api/v1/inventory/{inventory_id}/merge"
     };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+    option (openapi.v3.operation) = {
       tags: "运营"
       responses: {
-        key: "400"
-        value: {
-          description: "参数校验失败 / 幂等键缺失或非法"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
+        response_or_reference: [
+          { name: "400" value: { reference: { _ref: "#/components/responses/BadRequest" } } },
+          { name: "404" value: { reference: { _ref: "#/components/responses/NotFound" } } },
+          { name: "409" value: { reference: { _ref: "#/components/responses/Conflict" } } },
+          { name: "412" value: { reference: { _ref: "#/components/responses/PreconditionFailed" } } },
+          { name: "429" value: { reference: { _ref: "#/components/responses/TooManyRequests" } } },
+          { name: "500" value: { reference: { _ref: "#/components/responses/Internal" } } },
+          { name: "503" value: { reference: { _ref: "#/components/responses/ServiceUnavailable" } } }
+        ]
       }
-      responses: {
-        key: "404"
-        value: {
-          description: "库存或锁单不存在"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "409"
-        value: {
-          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "412"
-        value: {
-          description: "可售不足"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "429"
-        value: {
-          description: "被限流"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "500"
-        value: {
-          description: "内部错误"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "503"
-        value: {
-          description: "结果未知：写库超时，必须用同一幂等键重放核对"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-    };
+  };
   }
 
   // 批量回收
@@ -1195,58 +660,20 @@ service Inventory {
     option (google.api.http) = {
       post: "/api/v1/inventory/{inventory_id}/recycle"
     };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+    option (openapi.v3.operation) = {
       tags: "运营"
       responses: {
-        key: "400"
-        value: {
-          description: "参数校验失败 / 幂等键缺失或非法"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
+        response_or_reference: [
+          { name: "400" value: { reference: { _ref: "#/components/responses/BadRequest" } } },
+          { name: "404" value: { reference: { _ref: "#/components/responses/NotFound" } } },
+          { name: "409" value: { reference: { _ref: "#/components/responses/Conflict" } } },
+          { name: "412" value: { reference: { _ref: "#/components/responses/PreconditionFailed" } } },
+          { name: "429" value: { reference: { _ref: "#/components/responses/TooManyRequests" } } },
+          { name: "500" value: { reference: { _ref: "#/components/responses/Internal" } } },
+          { name: "503" value: { reference: { _ref: "#/components/responses/ServiceUnavailable" } } }
+        ]
       }
-      responses: {
-        key: "404"
-        value: {
-          description: "库存或锁单不存在"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "409"
-        value: {
-          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "412"
-        value: {
-          description: "可售不足"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "429"
-        value: {
-          description: "被限流"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "500"
-        value: {
-          description: "内部错误"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "503"
-        value: {
-          description: "结果未知：写库超时，必须用同一幂等键重放核对"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-    };
+  };
   }
 
   // 列出排期
@@ -1260,58 +687,20 @@ service Inventory {
     option (google.api.http) = {
       get: "/api/v1/auto-lock-plans"
     };
-    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+    option (openapi.v3.operation) = {
       tags: "排期"
       responses: {
-        key: "400"
-        value: {
-          description: "参数校验失败 / 幂等键缺失或非法"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
+        response_or_reference: [
+          { name: "400" value: { reference: { _ref: "#/components/responses/BadRequest" } } },
+          { name: "404" value: { reference: { _ref: "#/components/responses/NotFound" } } },
+          { name: "409" value: { reference: { _ref: "#/components/responses/Conflict" } } },
+          { name: "412" value: { reference: { _ref: "#/components/responses/PreconditionFailed" } } },
+          { name: "429" value: { reference: { _ref: "#/components/responses/TooManyRequests" } } },
+          { name: "500" value: { reference: { _ref: "#/components/responses/Internal" } } },
+          { name: "503" value: { reference: { _ref: "#/components/responses/ServiceUnavailable" } } }
+        ]
       }
-      responses: {
-        key: "404"
-        value: {
-          description: "库存或锁单不存在"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "409"
-        value: {
-          description: "状态冲突（桶已关闭、锁单忙、锁单未就绪、当前状态不允许该操作）"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "412"
-        value: {
-          description: "可售不足"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "429"
-        value: {
-          description: "被限流"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "500"
-        value: {
-          description: "内部错误"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-      responses: {
-        key: "503"
-        value: {
-          description: "结果未知：写库超时，必须用同一幂等键重放核对"
-          schema: { json_schema: { ref: ".inventory.v1.Error" } }
-        }
-      }
-    };
+  };
   }
 }
 

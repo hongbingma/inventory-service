@@ -260,8 +260,9 @@ repeated int64 inventory_ids = 1
 | `CreateAutoLockPlan` / `ListAutoLockPlans` | `POST /api/v1/inventory/plans`、`GET /api/v1/auto-lock-plans` | 自动锁库存计划 |
 
 服务起来后自带可点的 Swagger：`http://127.0.0.1:8000/docs/swagger.html`（规范在 `/docs/openapi.json`，
-错误码目录在 `/docs/errors.md`）。这份规范是 `protoc-gen-openapiv2` 从 proto 注解生成的 Swagger 2.0，
-接口语义写在 rpc 上方注释里 —— 想改文档就改 proto，见 [ADR-0005](docs/adr/0005-openapi-generated-from-proto.md)。
+错误码目录在 `/docs/errors.md`）。这份规范是 `connect-openapi` 从 proto 注解生成的 **OpenAPI 3.1**（错误响应收在 `components.responses`
+里复用，19 个操作各写一行 `$ref`），接口语义写在 rpc 上方注释里 —— 想改文档就改 proto，
+见 [ADR-0005](docs/adr/0005-openapi-generated-from-proto.md)。
 
 ## 5. 性能与容量（实测，非估算）
 
@@ -523,6 +524,10 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
   （每容器 cgroup，`--docker_only` + 只留 compose 的 project/service 两个 label），Prometheus 加
   `node` / `cadvisor` 两个 job（带 `layer` 标签），看板加"资源层"分区 6 个面板（宿主 CPU/内存+load/磁盘、
   容器 CPU/内存 working set vs 上限/被限流秒数）。分工与查询见 [可观测性 §9](docs/observability.md)。
+- [x] OpenAPI 从 Swagger 2.0 换到 **3.1**（v0.0.17）：生成器换成 `connect-openapi`（pin v0.31.0），
+  132 处重复的错误响应收敛成 7 个 `components.responses`；`info.version` 改由仓库根 `VERSION` 注入
+  （旧版写死 `0.7.0`，一路漂到 v0.0.16）；`make check` 新增 `openapi3-parity`，直接拿 proto 当基线给文档打分。
+  选型实测与代价见 [ADR-0005 修订节](docs/adr/0005-openapi-generated-from-proto.md) 与 [spike 报告](docs/spike-openapi-v3.md)。
 - [x] 明细分区的自动滚动（声明式 janitor：提前 3 个月预建、default 告警、超期 DETACH，见 [分区运维](docs/partitions.md)）
 
 ### 11.5 集群搬 slot 期间的可用性（已实测，做法写死）
@@ -647,6 +652,23 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
   内存与 load1、磁盘可用率、容器 CPU、working set vs 上限、CPU 被限流秒数）。
   验证：`go test -race ./...` 12 包全绿、冒烟 176 项全绿、`make check` 通过、compose/prometheus/看板
   JSON 均可解析且 job 目标与 compose 服务名对齐。**本机无 docker**，资源层未实跑抓数（见 11.6）。
+
+- `v0.0.17` — OpenAPI 换 **3.1**：生成器从 `protoc-gen-openapiv2` 换成 `connect-openapi`（v0.31.0），
+  19 个操作的注解从 `openapiv2_operation` 搬到 gnostic 的 `(openapi.v3.operation)`，132 处
+  `responses:` 收敛成 7 个 `components.responses`（+ 一个 `Uncaught` 兜住 499/504 等未列出的码）。
+  ① `info.version` 不再写死在 proto：单一真源是仓库根的 `VERSION`，脚本注入；旧版写死 `0.7.0`
+  一路漂到 v0.0.16 都没人发现。
+  ② `gen_error_doc.py` 的后处理从三件变五件：多了 `default` 响应改指我们的 `Error`（生成器硬塞的
+  `google.rpc.Status` 不是我们的错误体，随之删掉无人引用的 schema）与 buf.validate 约束归一
+  （`int64.gt = 0` → "约束：> 0"），且全部幂等 + 带前置断言。
+  ③ `make check` 新增 `openapi3-parity`：不用任何产物当基线，直接解析 `inventory.proto` 取路径集合与
+  幂等头集合来给文档打分（9 项，任一不过 exit 1）。
+  验证：`openapi-spec-validator` 按 3.1 规范校验通过（2.0 时代没做过这一步）；`go test -race ./...`
+  11 个有测试的包全绿；`make check` 通过（重生成 + diff、parity 9/9、gofmt、vet）；`docs/errors.md`
+  逐字节未变（这轮只动生成链，错误语义没碰）。**本机无 docker / PG / Redis**，HTTP 冒烟同样跑不了
+  （与 v0.0.16 同一环境限制），真实链路的回归要等下一次有依赖的环境。
+  代价与选型依据（三个 v3 生成器的实测矩阵）见 [ADR-0005 修订节](docs/adr/0005-openapi-generated-from-proto.md)
+  与 [spike 报告](docs/spike-openapi-v3.md)。
 
 ## 文档
 
