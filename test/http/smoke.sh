@@ -402,7 +402,7 @@ r=$(http GET "/api/v1/auto-lock-plans"); eq "list plans=200" "$(status_of "$r")"
 
 # 旧路径已下线：POST /inventory/plans 现在会掉进 POST /inventory/{inventory_id} 之外的 404（不留别名）。
 r=$(http POST /api/v1/inventory/plans "{\"inventoryId\":$EID,\"lockQuantity\":5,\"bucketSize\":5,\"intervalSeconds\":60}" -H "x-request-no: plan-old-$RUN")
-one_of "旧路径 POST /inventory/plans 已下线（404/405）" "$(status_of "$r")" 404 405
+eq "旧路径 POST /inventory/plans 已下线 -> 404" "$(status_of "$r")" 404
 # 补两条计划凑够两页
 r=$(http POST /api/v1/auto-lock-plans "{\"inventoryId\":$EID,\"lockQuantity\":5,\"bucketSize\":5,\"intervalSeconds\":60}" -H "x-request-no: plan2-$RUN")
 eq "create plan (2nd)=200" "$(status_of "$r")" 200
@@ -478,9 +478,11 @@ r=$(http PUT "/api/v1/inventory/$EID/quantity" '{"targetSq":-1,"operator":"smoke
 eq "set quantity 负数 -> 400" "$(status_of "$r")" 400
 has "reason=VALIDATOR（不是 INVALID_ARGUMENT）" "$(body_of "$r")" VALIDATOR
 has "metadata.field=target_sq" "$(body_of "$r")" '"field":"target_sq"'
-# 旧方法已下线：同路径的 POST 是 405（路由还在、方法不对），不是 404 也不是 400。
+# 旧方法已下线：同路径的 POST 是 **404**，不是 405。
+# 实测结论（v0.0.18 真跑出来的）：kratos v3 的 router 没有 MethodNotAllowedHandler，
+# 路径存在但方法不对时一律 404 —— 别按 RFC 7231 的 405 写断言（写过，跑起来就红）。
 r=$(http POST "/api/v1/inventory/$EID/quantity" '{"targetSq":-1,"operator":"smoke","reason":"负数"}' -H "x-request-no: v-sq-old-$RUN")
-eq "旧方法 POST /quantity -> 405" "$(status_of "$r")" 405 '"field":"target_sq"'
+eq "旧方法 POST /quantity -> 404（本栈不给 405）" "$(status_of "$r")" 404 '"field":"target_sq"'
 no_has "没有第二种 reason 冒出来" "$(body_of "$r")" INVALID_ARGUMENT
 
 r=$(http PUT "/api/v1/inventory/$EID/quantity" '{"targetSq":1,"operator":"","reason":"空操作人"}' -H "x-request-no: v-op-$RUN")

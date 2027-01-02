@@ -30,13 +30,19 @@ POST /inventory/plans            →  POST /api/v1/auto-lock-plans
 - 留别名会让 OpenAPI 多出 3 个重复 operation，而 OpenAPI 3.x 没有 path 级 `deprecated`，
   弃用期在文档里不可观测 —— 等于留下三块"没人知道什么时候能删"的路由。
 
-代价是旧形状现在直接 404/405，这条在冒烟里也是断言：`POST /inventory/plans` → 404，
-`POST /inventory/{id}/quantity` → 405（路由还在、方法不对）。
+代价是旧形状现在直接 404，这条在冒烟里也是断言：`POST /inventory/plans` → 404，
+`POST /inventory/{id}/quantity` → **404**。
+
+> 实测（v0.0.18 真跑冒烟时抓到）：**kratos v3 的 router（gorilla/mux）没有配
+> `MethodNotAllowedHandler`，路径存在但方法不对时也返回 404，不是 RFC 7231 的 405**。
+> 先按 405 写的断言在真实服务上直接红。这条不影响本 ADR 的选择（旧形状都下线了，两种码都是
+> "不可用"），但它决定了两件事：① 冒烟只能断言 404；② 靠"方法不对能给 405"来区分语义这条路
+> 在本栈上根本走不通，`PATCH`/`:verb` 那类"同路径多方法"的设计在这里只会得到一团 404。
 
 ### 刻意不改的
 
 - **动作段仍是 POST + 动词**：`deduct`/`confirm`/`rollback`/`close`/`reclaim`/`handoff`/`merge`/`recycle`/`reconcile`/`rebuild`。它们表达的是状态迁移而不是资源替换，POST 是对的；改成 `PATCH` 只会让"这一步到底改了什么"更难看出来。
-- **不采用 AIP-136 的 `:verb` 后缀**：`gorilla/mux` 上实测 `GET /inventory/42:merge` 会落进 `GET /inventory/{inventory_id}`，把 `42:merge` 当 id 解析 → 400 而不是 405，错误语义变糊（错误契约是我们的对外承诺，不接受"方法不对报成参数不对"）。
+- **不采用 AIP-136 的 `:verb` 后缀**：`gorilla/mux` 上实测 `GET /inventory/42:merge` 会落进 `GET /inventory/{inventory_id}`，把 `42:merge` 当 id 解析 → 400，错误语义变糊（错误契约是我们的对外承诺，不接受"方法不对报成参数不对"）。何况这个 router 本来就不发 405，指望它区分"方法与路径"是不成立的。
 - **`inventory` 不做复数化**：全站一致的单数，改名的收益抵不过契约变更成本。
 - **创建不返 201 + Location**：ADR-0009 已定"200 + `request_no` 回显"，幂等重放要能拿到同一个回执，`Location` 表达不了这一点。
 - **`expected_version` 不做 `If-Match`**：`GetReply` 已经回 `version`，CAS 校验值留在 body 是单源；换成 header 会多一套解析与错误映射，收益为零。
