@@ -4,12 +4,14 @@ values ($1, $2, $3, $4, $5, now())
 returning plan_id, inventory_id, lock_quantity, bucket_size, interval_seconds, enabled,
           next_run_at, last_run_at, last_lock_order_id, last_error;
 
+-- (没有 --> statement-breakpoint 之类：sqlc v1.28 直接认)
 -- name: ListPlans :many
 select plan_id, inventory_id, lock_quantity, bucket_size, interval_seconds, enabled,
        next_run_at, last_run_at, last_lock_order_id, last_error
   from auto_lock_plan
- order by next_run_at
- limit $1;
+ where plan_id > $1
+ order by plan_id
+ limit $2;
 
 -- name: ClaimDuePlans :many
 with due as (

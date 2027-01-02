@@ -257,7 +257,7 @@ repeated int64 inventory_ids = 1
 | `ReconcileInventory` / `ReconcileLockOrder` | `POST /api/v1/inventory/{inventory_id}/reconcile`、`/inventory/lock/{lock_order_id}/reconcile` | 对账 |
 | `MergeInventory` / `RecycleInventory` | `POST /api/v1/inventory/{inventory_id}/merge`、`/recycle` | 合并、回收 |
 | `SetInventoryQuantity` | `POST /api/v1/inventory/{inventory_id}/quantity` | 商家改库存：收绝对值 `target_sq` + `expected_version`，先释放预锁与在途再写（见 [ADR-0007](docs/adr/0007-merchant-edit-inventory.md)） |
-| `CreateAutoLockPlan` / `ListAutoLockPlans` | `POST /api/v1/inventory/plans`、`GET /api/v1/auto-lock-plans` | 自动锁库存计划 |
+| `CreateAutoLockPlan` / `ListAutoLockPlans` | `POST /api/v1/inventory/plans`、`GET /api/v1/auto-lock-plans` | 自动锁库存计划；列表是 **keyset 分页**（`page_size` 默认 100/上限 500、`page_token` 传 `next_page_token`，按创建序 `plan_id`），见 [ADR-0020](docs/adr/0020-list-pagination-keyset.md) |
 
 服务起来后自带可点的 Swagger：`http://127.0.0.1:8000/docs/swagger.html`（规范在 `/docs/openapi.json`，
 错误码目录在 `/docs/errors.md`）。这份规范是 `connect-openapi` 从 proto 注解生成的 **OpenAPI 3.1**（错误响应收在 `components.responses`

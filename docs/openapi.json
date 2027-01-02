@@ -3,7 +3,7 @@
   "info": {
     "title": "热点库存服务 API",
     "description": "Redis 分桶扣减 + PostgreSQL 合并结算的热点库存服务。\n\n## 三条必须先读懂的设计约束\n\n1. **只有 `deduct`（以及 `lock`）在热路径上**：Redis 只做计数准入，DB 只做单据做账，两边靠水位幂等结算对齐。\n2. **`sq` 含 `lq`**：`lq` 是已划拨未结算的信用额度。结算做 `sq -= δ` 且 `lq -= δ`；回收只做 `lq -= released`，`sq` 不动 —— 把回收写成 `sq += released` 会凭空多卖。\n3. **幂等键只在请求头 `x-request-no`**：长度 8..64、字符集 `[A-Za-z0-9-_]`。只读与运营接口不要求它，它们靠自身状态幂等。\n\n## int64 的序列化\n\n用 protojson 编解码，`int64` 在 JSON 里是**字符串**（如 `\"123\"`），这是 proto 规范要求，不是笔误。\n\n错误码统一在 `api/inventory/v1/errors.proto` 定义，见 [错误码目录](/docs/errors.md)。\n\n## 字段命名\n\n本文件里的字段用 proto 原名（snake_case）。protojson 解析时不区分 snake_case 与 lowerCamel，响应默认输出 lowerCamel —— 生成客户端时按你所用工具的规范来，别拿文档里的字段名去硬拼接。\n\n## 错误语义\n\n| HTTP | reason | 含义 |\n|---|---|---|\n| 400 | `DUPLICATE_CONFLICT` | 幂等键重复但请求体不一致 |\n| 400 | `INVALID_ARGUMENT` | 请求参数不合法（metadata.field 给出字段名） |\n| 400 | `REQUEST_NO_INVALID` | 幂等键格式非法（仅字母数字与 -_，长度 8..64） |\n| 400 | `REQUEST_NO_MISSING` | 缺少幂等键 x-request-no |\n| 400 | `VALIDATOR` | 请求形状违反契约（必填缺失、越界、超长、批量过大） |\n| 404 | `NOT_FOUND` | 库存/锁单不存在 |\n| 409 | `LOCK_BUSY` | 库存行正忙（锁等待超时或死锁被回滚） |\n| 409 | `LOCK_NOT_READY` | 在途还没排空（有已从桶里扣掉、还没落账的请求），此刻收口会把它们的额度误退回可售区 |\n| 409 | `SOLD_OUT` | 全局售完（桶余与 DB 可卖都为 0） |\n| 409 | `STALE_VERSION` | 版本号已过期（expected_version 与当前 version 不一致） |\n| 409 | `STATE_CONFLICT` | 单据状态不允许该操作（如已确认的单不能回滚） |\n| 412 | `INSUFFICIENT_STOCK` | 可售库存不足 |\n| 429 | `RATE_LIMITED` | 触发限流 |\n| 499 | `CLIENT_CLOSED` | 调用方已关闭请求（客户端取消、连接断开、压测窗口收尾） |\n| 500 | `INTERNAL` | 内部错误（不可归因） |\n| 503 | `BUCKET_CLOSED` | 分桶已关闭（锁单进入结算） |\n| 503 | `OUTCOME_UNKNOWN` | 结局未知（事务提交结果无法判定） |\n| 503 | `SLOT_MIGRATING` | 集群正在搬迁这个 slot（多键脚本被 Redis 在**执行之前**挡回） |\n| 504 | `TIMEOUT` | 请求超出预算（调用方 deadline 或服务端处理超时） |\n\n完整目录（含 metadata 约定与使用纪律）见 [错误码目录](/docs/errors.md)。\n",
-    "version": "0.0.17"
+    "version": "0.0.18"
   },
   "paths": {
     "/api/v1/auto-lock-plans": {
@@ -11,19 +11,37 @@
         "tags": [
           "排期"
         ],
-        "summary": "列出排期",
-        "description": "limit 0 取默认，上限 500。\n\n 列出排期。\n 路径不能挂在 /api/v1/inventory/ 下：GET /api/v1/inventory/{inventory_id} 会把\n \"plans\" 当成 inventory_id 解析，直接 400 CODEC（踩过）。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `CLIENT_CLOSED`（499）：调用方已关闭请求（客户端取消、连接断开、压测窗口收尾）\n- `INTERNAL`（500）：内部错误（不可归因）\n- `TIMEOUT`（504）：请求超出预算（调用方 deadline 或服务端处理超时）\n",
+        "summary": "列出排期（keyset 分页，按创建序）",
+        "description": "顺序是 `plan_id` 升序（= 创建序），**不是** `next_run_at`。原因：`next_run_at` 在认领时\n 立即前移（会变）且不唯一，拿它做游标会在翻页期间跳行/重复。想看\"即将执行优先\"就自己\n 排返回的这一页（计划表本来是一个 inventory 一条，量级几十~几百）。\n\n 分页：`page_size` 0 取默认 100、上限 500；`page_token` 传上一页的 `next_page_token`，\n 空表示取首页；返回的 `next_page_token` 为空表示到底。`page_token` 契约上是 opaque 串\n （调用方不得解析），当前实现是上一页最后一条的 plan_id 十进制串 —— 只接受正整数，\n 其它形态由 proto 注解直接 400 VALIDATOR，不需要读库。\n\n 字段号沿用旧 `limit`（同号改名，wire 兼容）：老的二进制客户端发 10 会被当成\n page_size=10；HTTP 侧参数名已改成 `page_size`，传 `?limit=` 不会报错但会被忽略、\n 回落默认 100 —— 这是有意的，不保留两个页大小字段。\n 路径不能挂在 /api/v1/inventory/ 下：GET /api/v1/inventory/{inventory_id} 会把\n \"plans\" 当成 inventory_id 解析，直接 400 CODEC（踩过）。\n\n### 可能错误码\n\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `RATE_LIMITED`（429）：触发限流\n- `CLIENT_CLOSED`（499）：调用方已关闭请求（客户端取消、连接断开、压测窗口收尾）\n- `INTERNAL`（500）：内部错误（不可归因）\n- `TIMEOUT`（504）：请求超出预算（调用方 deadline 或服务端处理超时）\n",
         "operationId": "inventory.v1.Inventory.ListAutoLockPlans",
         "parameters": [
           {
-            "name": "limit",
+            "name": "page_size",
             "in": "query",
+            "description": "每页条数：0 取默认 100，上限 500。字段号沿用旧 limit（见 RPC 注释）。",
             "schema": {
               "type": "integer",
-              "title": "limit",
+              "title": "page_size",
               "maximum": 500,
               "minimum": 0,
               "format": "int32"
+            }
+          },
+          {
+            "name": "page_token",
+            "in": "query",
+            "description": "上一页的 next_page_token；空 = 首页。契约上 opaque，实现是十进制 plan_id。\n 形状归 proto（ADR-0010）：只收正整数，ignore_empty 让\"不传\"不被判非法。\n ignore: IGNORE_IF_ZERO_VALUE —— proto3 的 string 不 track presence，不显式声明的话\n 空串也会去匹配 pattern 从而\"不传 token 反而 400\"。",
+            "schema": {
+              "type": "string",
+              "anyOf": [
+                {
+                  "pattern": "^[1-9][0-9]{0,18}$"
+                },
+                {
+                  "const": ""
+                }
+              ],
+              "title": "page_token"
             }
           }
         ],
@@ -1705,6 +1723,11 @@
               "$ref": "#/components/schemas/inventory.v1.AutoLockPlan"
             },
             "title": "plans"
+          },
+          "next_page_token": {
+            "type": "string",
+            "title": "next_page_token",
+            "description": "空 = 没有更多；非空时原样回传即可取下一页。"
           }
         },
         "title": "ListAutoLockPlansReply",
@@ -1713,12 +1736,26 @@
       "inventory.v1.ListAutoLockPlansRequest": {
         "type": "object",
         "properties": {
-          "limit": {
+          "page_size": {
             "type": "integer",
-            "title": "limit",
+            "title": "page_size",
             "maximum": 500,
             "minimum": 0,
-            "format": "int32"
+            "format": "int32",
+            "description": "每页条数：0 取默认 100，上限 500。字段号沿用旧 limit（见 RPC 注释）。"
+          },
+          "page_token": {
+            "type": "string",
+            "anyOf": [
+              {
+                "pattern": "^[1-9][0-9]{0,18}$"
+              },
+              {
+                "const": ""
+              }
+            ],
+            "title": "page_token",
+            "description": "上一页的 next_page_token；空 = 首页。契约上 opaque，实现是十进制 plan_id。\n 形状归 proto（ADR-0010）：只收正整数，ignore_empty 让\"不传\"不被判非法。\n ignore: IGNORE_IF_ZERO_VALUE —— proto3 的 string 不 track presence，不显式声明的话\n 空串也会去匹配 pattern 从而\"不传 token 反而 400\"。"
           }
         },
         "title": "ListAutoLockPlansRequest",

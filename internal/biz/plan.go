@@ -23,8 +23,31 @@ func (u *Usecase) CreatePlan(ctx context.Context, in PlanInput) (LockPlan, error
 	return u.plans.CreatePlan(ctx, in.InventoryID, in.LockQuantity, in.BucketSize, in.IntervalSeconds)
 }
 
-func (u *Usecase) ListPlans(ctx context.Context, limit int32) ([]LockPlan, error) {
-	return u.plans.ListPlans(ctx, limit)
+// defaultPlanPageSize 是 page_size=0 时的默认页大小，与 proto 注释里写的一致
+// （数字只在契约里声明一次，代码引这个常量）。
+const defaultPlanPageSize int32 = 100
+
+// ListPlans 按创建序（plan_id 升序）取一页，after=0 表示首页。
+//
+// 返回的 nextPlanID 是"下一页的起点"，0 表示没有更多。这里刻意返回 id 而不是
+// token 字符串：token 是对外表示（opaque 串），编解码归传输层（service），
+// 业务层只认"从哪条之后继续"。
+//
+// 多取一条来探测"还有没有下一页"，比额外跑一次 count 便宜，也不会因并发插入
+// 导致空页（多取到的那条只是被丢掉，不进结果）。
+func (u *Usecase) ListPlans(ctx context.Context, after int64, pageSize int32) ([]LockPlan, int64, error) {
+	if pageSize <= 0 {
+		pageSize = defaultPlanPageSize
+	}
+	ps, err := u.plans.ListPlans(ctx, after, pageSize+1)
+	if err != nil {
+		return nil, 0, err
+	}
+	if int32(len(ps)) > pageSize {
+		ps = ps[:pageSize]
+		return ps, ps[pageSize-1].PlanID, nil
+	}
+	return ps, 0, nil
 }
 
 // RunDuePlans 执行一轮"到点的排期"，返回本轮的 (成功数, 失败数)。

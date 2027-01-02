@@ -186,11 +186,20 @@ type InventoryClient interface {
 	//
 	// 批量回收：已关桶且已排空的锁单现在收掉（inventory_id=0 表示全部）
 	RecycleInventory(ctx context.Context, in *RecycleInventoryRequest, opts ...grpc.CallOption) (*RecycleInventoryReply, error)
-	// 列出排期
+	// 列出排期（keyset 分页，按创建序）
 	//
-	// limit 0 取默认，上限 500。
+	// 顺序是 `plan_id` 升序（= 创建序），**不是** `next_run_at`。原因：`next_run_at` 在认领时
+	// 立即前移（会变）且不唯一，拿它做游标会在翻页期间跳行/重复。想看"即将执行优先"就自己
+	// 排返回的这一页（计划表本来是一个 inventory 一条，量级几十~几百）。
 	//
-	// 列出排期。
+	// 分页：`page_size` 0 取默认 100、上限 500；`page_token` 传上一页的 `next_page_token`，
+	// 空表示取首页；返回的 `next_page_token` 为空表示到底。`page_token` 契约上是 opaque 串
+	// （调用方不得解析），当前实现是上一页最后一条的 plan_id 十进制串 —— 只接受正整数，
+	// 其它形态由 proto 注解直接 400 VALIDATOR，不需要读库。
+	//
+	// 字段号沿用旧 `limit`（同号改名，wire 兼容）：老的二进制客户端发 10 会被当成
+	// page_size=10；HTTP 侧参数名已改成 `page_size`，传 `?limit=` 不会报错但会被忽略、
+	// 回落默认 100 —— 这是有意的，不保留两个页大小字段。
 	// 路径不能挂在 /api/v1/inventory/ 下：GET /api/v1/inventory/{inventory_id} 会把
 	// "plans" 当成 inventory_id 解析，直接 400 CODEC（踩过）。
 	ListAutoLockPlans(ctx context.Context, in *ListAutoLockPlansRequest, opts ...grpc.CallOption) (*ListAutoLockPlansReply, error)
@@ -540,11 +549,20 @@ type InventoryServer interface {
 	//
 	// 批量回收：已关桶且已排空的锁单现在收掉（inventory_id=0 表示全部）
 	RecycleInventory(context.Context, *RecycleInventoryRequest) (*RecycleInventoryReply, error)
-	// 列出排期
+	// 列出排期（keyset 分页，按创建序）
 	//
-	// limit 0 取默认，上限 500。
+	// 顺序是 `plan_id` 升序（= 创建序），**不是** `next_run_at`。原因：`next_run_at` 在认领时
+	// 立即前移（会变）且不唯一，拿它做游标会在翻页期间跳行/重复。想看"即将执行优先"就自己
+	// 排返回的这一页（计划表本来是一个 inventory 一条，量级几十~几百）。
 	//
-	// 列出排期。
+	// 分页：`page_size` 0 取默认 100、上限 500；`page_token` 传上一页的 `next_page_token`，
+	// 空表示取首页；返回的 `next_page_token` 为空表示到底。`page_token` 契约上是 opaque 串
+	// （调用方不得解析），当前实现是上一页最后一条的 plan_id 十进制串 —— 只接受正整数，
+	// 其它形态由 proto 注解直接 400 VALIDATOR，不需要读库。
+	//
+	// 字段号沿用旧 `limit`（同号改名，wire 兼容）：老的二进制客户端发 10 会被当成
+	// page_size=10；HTTP 侧参数名已改成 `page_size`，传 `?limit=` 不会报错但会被忽略、
+	// 回落默认 100 —— 这是有意的，不保留两个页大小字段。
 	// 路径不能挂在 /api/v1/inventory/ 下：GET /api/v1/inventory/{inventory_id} 会把
 	// "plans" 当成 inventory_id 解析，直接 400 CODEC（踩过）。
 	ListAutoLockPlans(context.Context, *ListAutoLockPlansRequest) (*ListAutoLockPlansReply, error)

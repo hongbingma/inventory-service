@@ -127,7 +127,10 @@ type LockOrderRepo interface {
 // PlanRepo 是排期划拨的原子操作。
 type PlanRepo interface {
 	CreatePlan(ctx context.Context, inventoryID, quantity, bucketSize int64, intervalSeconds int32) (LockPlan, error)
-	ListPlans(ctx context.Context, limit int32) ([]LockPlan, error)
+	// ListPlans 按 plan_id 升序取一页：after=0 表示首页，返回条数 ≤ limit。
+	// 用 plan_id 而不是 next_run_at 做游标：后者在认领时会立即前移（翻页期间行会动、
+	// 且不唯一），拿它做 keyset 会跳行/重复。
+	ListPlans(ctx context.Context, after int64, limit int32) ([]LockPlan, error)
 	// ClaimDue 一条语句里"选到点的 + 立即前移 next_run_at"，多实例靠 skip locked 并行。
 	ClaimDuePlans(ctx context.Context, limit int32) ([]DuePlan, error)
 	MarkPlanRun(ctx context.Context, planID, lockOrderID int64, errText string) error

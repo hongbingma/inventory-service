@@ -39,11 +39,15 @@ func (d *Data) CreatePlan(ctx context.Context, inventoryID, quantity, bucketSize
 	return planOf(row), nil
 }
 
-func (d *Data) ListPlans(ctx context.Context, limit int32) ([]biz.LockPlan, error) {
-	if limit <= 0 || limit > 500 {
-		limit = 100
+// ListPlans 按 plan_id 升序取一页（keyset 分页）：after=0 表示首页。
+//
+// 页大小上限（500）与默认值（100）都归 biz/proto 管，这里不再兜 —— 同一个上界写两处
+// 就是第二处真相，改一处忘一处时两边会打架。
+func (d *Data) ListPlans(ctx context.Context, after int64, limit int32) ([]biz.LockPlan, error) {
+	if limit <= 0 {
+		limit = 1 // 只有下界兜底：limit 0 在 PG 里是"返回 0 行"，语义容易误判
 	}
-	rows, err := d.queries(ctx).ListPlans(ctx, limit)
+	rows, err := d.queries(ctx).ListPlans(ctx, db.ListPlansParams{PlanID: after, Limit: limit})
 	if err != nil {
 		return nil, mapErr(err)
 	}

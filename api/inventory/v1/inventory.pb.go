@@ -1820,8 +1820,14 @@ func (x *CreateAutoLockPlanReply) GetPlan() *AutoLockPlan {
 }
 
 type ListAutoLockPlansRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Limit         int32                  `protobuf:"varint,1,opt,name=limit,proto3" json:"limit,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// 每页条数：0 取默认 100，上限 500。字段号沿用旧 limit（见 RPC 注释）。
+	PageSize int32 `protobuf:"varint,1,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
+	// 上一页的 next_page_token；空 = 首页。契约上 opaque，实现是十进制 plan_id。
+	// 形状归 proto（ADR-0010）：只收正整数，ignore_empty 让"不传"不被判非法。
+	// ignore: IGNORE_IF_ZERO_VALUE —— proto3 的 string 不 track presence，不显式声明的话
+	// 空串也会去匹配 pattern 从而"不传 token 反而 400"。
+	PageToken     string `protobuf:"bytes,2,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1856,16 +1862,25 @@ func (*ListAutoLockPlansRequest) Descriptor() ([]byte, []int) {
 	return file_inventory_v1_inventory_proto_rawDescGZIP(), []int{26}
 }
 
-func (x *ListAutoLockPlansRequest) GetLimit() int32 {
+func (x *ListAutoLockPlansRequest) GetPageSize() int32 {
 	if x != nil {
-		return x.Limit
+		return x.PageSize
 	}
 	return 0
 }
 
+func (x *ListAutoLockPlansRequest) GetPageToken() string {
+	if x != nil {
+		return x.PageToken
+	}
+	return ""
+}
+
 type ListAutoLockPlansReply struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Plans         []*AutoLockPlan        `protobuf:"bytes,1,rep,name=plans,proto3" json:"plans,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Plans []*AutoLockPlan        `protobuf:"bytes,1,rep,name=plans,proto3" json:"plans,omitempty"`
+	// 空 = 没有更多；非空时原样回传即可取下一页。
+	NextPageToken string `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1905,6 +1920,13 @@ func (x *ListAutoLockPlansReply) GetPlans() []*AutoLockPlan {
 		return x.Plans
 	}
 	return nil
+}
+
+func (x *ListAutoLockPlansReply) GetNextPageToken() string {
+	if x != nil {
+		return x.NextPageToken
+	}
+	return ""
 }
 
 type AddInventoryItem struct {
@@ -3038,12 +3060,15 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\x10interval_seconds\x18\x04 \x01(\x05B\f\xbaH\t\x1a\a\x18\x80\x9a\x9e\x01(<R\x0fintervalSeconds\x12\x18\n" +
 	"\aenabled\x18\x05 \x01(\bR\aenabled\"I\n" +
 	"\x17CreateAutoLockPlanReply\x12.\n" +
-	"\x04plan\x18\x01 \x01(\v2\x1a.inventory.v1.AutoLockPlanR\x04plan\"<\n" +
-	"\x18ListAutoLockPlansRequest\x12 \n" +
-	"\x05limit\x18\x01 \x01(\x05B\n" +
-	"\xbaH\a\x1a\x05\x18\xf4\x03(\x00R\x05limit\"J\n" +
+	"\x04plan\x18\x01 \x01(\v2\x1a.inventory.v1.AutoLockPlanR\x04plan\"\x80\x01\n" +
+	"\x18ListAutoLockPlansRequest\x12'\n" +
+	"\tpage_size\x18\x01 \x01(\x05B\n" +
+	"\xbaH\a\x1a\x05\x18\xf4\x03(\x00R\bpageSize\x12;\n" +
+	"\n" +
+	"page_token\x18\x02 \x01(\tB\x1c\xbaH\x19\xd8\x01\x01r\x142\x12^[1-9][0-9]{0,18}$R\tpageToken\"r\n" +
 	"\x16ListAutoLockPlansReply\x120\n" +
-	"\x05plans\x18\x01 \x03(\v2\x1a.inventory.v1.AutoLockPlanR\x05plans\"\x83\x01\n" +
+	"\x05plans\x18\x01 \x03(\v2\x1a.inventory.v1.AutoLockPlanR\x05plans\x12&\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\"\x83\x01\n" +
 	"\x10AddInventoryItem\x12\x1b\n" +
 	"\ttenant_id\x18\x01 \x01(\x03R\btenantId\x12\x15\n" +
 	"\x06sku_id\x18\x02 \x01(\x03R\x05skuId\x12!\n" +

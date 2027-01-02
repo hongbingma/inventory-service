@@ -2,10 +2,12 @@ package service
 
 import (
 	"context"
+	"strconv"
 	"time"
 
 	v1 "github.com/hongbingma/inventory-service/api/inventory/v1"
 	"github.com/hongbingma/inventory-service/internal/biz"
+	"github.com/hongbingma/inventory-service/internal/pkg/errs"
 )
 
 // 阶段 5 的四个运营接口：仍然不要求 x-request-no。
@@ -99,9 +101,40 @@ func (s *Service) CreateAutoLockPlan(ctx context.Context, in *v1.CreateAutoLockP
 	return &v1.CreateAutoLockPlanReply{Plan: toProtoPlan(p)}, nil
 }
 
+// parsePlanToken / formatPlanToken 是 page_token 的编解码。
+//
+// 契约上 token 是 opaque 串（调用方不得解析），当前实现就是 plan_id 的十进制串 ——
+// 不做 base64：它只是个 id，不是凭据；明文的好处是日志里能直接看懂，而且"非法 token"
+// 能用 proto 正则挡住（base64 的话形状校验会退化成"任意串"回到业务层）。
+//
+// 语法（正整数、≤19 位）已由 proto 注解保证，能走到这里的只剩"19 位但超出 int64"
+// 这一种越界 —— 那属于业务兜底，用 INVALID_ARGUMENT（400）并带 hint。
+func parsePlanToken(tok string) (int64, error) {
+	if tok == "" {
+		return 0, nil // 首页
+	}
+	v, err := strconv.ParseInt(tok, 10, 64)
+	if err != nil || v <= 0 {
+		return 0, errs.NewMeta(v1.ErrorReason_ERROR_REASON_INVALID_ARGUMENT,
+			map[string]string{errs.MetaHint: "page_token"})
+	}
+	return v, nil
+}
+
+func formatPlanToken(planID int64) string {
+	if planID <= 0 {
+		return ""
+	}
+	return strconv.FormatInt(planID, 10)
+}
+
 func (s *Service) ListAutoLockPlans(ctx context.Context, in *v1.ListAutoLockPlansRequest) (*v1.ListAutoLockPlansReply, error) {
-	// limit 0..500 由 proto 注解保证（0 取默认）。
-	ps, err := s.uc.ListPlans(ctx, in.Limit)
+	// page_size 0..500 由 proto 注解保证（0 取默认 100）。
+	after, err := parsePlanToken(in.PageToken)
+	if err != nil {
+		return nil, err
+	}
+	ps, next, err := s.uc.ListPlans(ctx, after, in.PageSize)
 	if err != nil {
 		return nil, mapError(err)
 	}
@@ -109,7 +142,7 @@ func (s *Service) ListAutoLockPlans(ctx context.Context, in *v1.ListAutoLockPlan
 	for _, p := range ps {
 		out = append(out, toProtoPlan(p))
 	}
-	return &v1.ListAutoLockPlansReply{Plans: out}, nil
+	return &v1.ListAutoLockPlansReply{Plans: out, NextPageToken: formatPlanToken(next)}, nil
 }
 
 var _ = time.Now

@@ -133,9 +133,15 @@ const listPlans = `-- name: ListPlans :many
 select plan_id, inventory_id, lock_quantity, bucket_size, interval_seconds, enabled,
        next_run_at, last_run_at, last_lock_order_id, last_error
   from auto_lock_plan
- order by next_run_at
- limit $1
+ where plan_id > $1
+ order by plan_id
+ limit $2
 `
+
+type ListPlansParams struct {
+	PlanID int64
+	Limit  int32
+}
 
 type ListPlansRow struct {
 	PlanID          int64
@@ -150,8 +156,9 @@ type ListPlansRow struct {
 	LastError       pgtype.Text
 }
 
-func (q *Queries) ListPlans(ctx context.Context, limit int32) ([]ListPlansRow, error) {
-	rows, err := q.db.Query(ctx, listPlans, limit)
+// (没有 --> statement-breakpoint 之类：sqlc v1.28 直接认)
+func (q *Queries) ListPlans(ctx context.Context, arg ListPlansParams) ([]ListPlansRow, error) {
+	rows, err := q.db.Query(ctx, listPlans, arg.PlanID, arg.Limit)
 	if err != nil {
 		return nil, err
 	}
