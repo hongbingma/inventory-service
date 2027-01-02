@@ -44,6 +44,9 @@ REDIS ?=
 test-integration: ## 需要真依赖的集成测试（分区 janitor / 事务 savepoint / Redis 键 TTL 与孤儿巡检 / 锁单补量端到端）：make test-integration DSN=postgresql://... REDIS=127.0.0.1:6379
 	INVENTORY_TEST_DSN="$(DSN)" INVENTORY_TEST_REDIS="$(REDIS)" $(GO) test -tags $(TAGS) -count=1 -v ./internal/maintenance/ ./internal/data/... ./internal/biz/
 
+test-cluster: ## 真 Redis Cluster 下的 slot 搬迁演练（需要一个 3 主集群）：make test-cluster CLUSTER=127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003
+	INVENTORY_TEST_CLUSTER="$(CLUSTER)" $(GO) test -tags $(TAGS) -count=1 -v ./internal/data/bucket/ -run ClusterSlotMigration
+
 test-http: ## HTTP 契约冒烟（需要 PG + Redis + 已启动的服务）
 	./test/http/smoke.sh
 

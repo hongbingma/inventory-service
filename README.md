@@ -200,7 +200,7 @@ v0.0.8 及以前这里是"收拢"（关闸 → flush → 结算 → 把桶余还
 
 错误码集中在 `api/inventory/v1/errors.proto` 的 enum，HTTP 语义码用 `(errors.code)` 注解声明，Go 侧运行时从描述符读：
 
-`INSUFFICIENT_STOCK` · `SOLD_OUT` · `BUCKET_CLOSED` · `DUPLICATE_CONFLICT` · `OUTCOME_UNKNOWN` · `LOCK_NOT_READY` · `LOCK_BUSY` · `REQUEST_NO_MISSING` · `REQUEST_NO_INVALID` · `RATE_LIMITED` · `STATE_CONFLICT` · `STALE_VERSION` · `NOT_FOUND` · `INVALID_ARGUMENT` · `VALIDATOR` · `INTERNAL` · `CLIENT_CLOSED` · `TIMEOUT`
+`INSUFFICIENT_STOCK` · `SOLD_OUT` · `BUCKET_CLOSED` · `DUPLICATE_CONFLICT` · `OUTCOME_UNKNOWN` · `LOCK_NOT_READY` · `LOCK_BUSY` · `REQUEST_NO_MISSING` · `REQUEST_NO_INVALID` · `RATE_LIMITED` · `STATE_CONFLICT` · `STALE_VERSION` · `NOT_FOUND` · `INVALID_ARGUMENT` · `VALIDATOR` · `SLOT_MIGRATING` · `INTERNAL` · `CLIENT_CLOSED` · `TIMEOUT`
 
 于是三件事同时成立：调用方按 reason 分支处理、文档（`docs/errors.md` + openapi）自动同步、日志与指标共用同一个 reason 维度。
 
@@ -495,7 +495,7 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
 
 - [x] Redis Cluster 实测：3 主（无副本）上冒烟 176 项全绿。顺带修掉一个只在集群下才出现的 bug：
   `SCAN` 在 `ClusterClient` 上只落在**一个**节点，`Drop`/`DropFamily`/`ScanFamilies` 会漏删 2/3 的键且不报错，
-  现在显式遍历 master（ADR-0016）。slot 迁移期间的 `EVAL` 行为仍未验证。
+  现在显式遍历 master（ADR-0016）。slot 迁移期间的行为见下一条。
 - [x] 真崩溃造漂移：给服务加了 `-pid-file`（容器里进程名被截到 15 字符、`ss -ltnp` 拿不到 pid，这是唯一可靠的办法），
   压测第 6 秒 `kill -9`：崩溃瞬间在途计数 18、`Σ桶余 + (sq-lq)` 比"应剩"少了**正好 18**（少卖=在途数，精确）；
   重启后在途计数随 TTL 自愈、桶余不变，把剩余额度卖到 412 见底，终态 `consumed = 100000-18`、`sq-lq = 0`、零超卖。
@@ -519,6 +519,27 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
   （商家看到"设 10、卖 1、剩 8"）。这句话目前只在冒烟注释里，要进 `SetInventoryQuantity` 的 proto 注释与 ADR-0007。
 - [ ] 观测补齐容器/宿主资源层（cAdvisor + node_exporter）
 - [x] 明细分区的自动滚动（声明式 janitor：提前 3 个月预建、default 告警、超期 DETACH，见 [分区运维](docs/partitions.md)）
+
+### 11.5 集群搬 slot 期间的可用性（已实测，做法写死）
+
+- [x] 逐状态验证 + 固化：**迁移窗口 = 从 `CLUSTER SETSLOT <slot> MIGRATING` 起，到三台 master 都
+  `SETSLOT <slot> NODE` 定案为止**。这段时间该 slot 上所有锁单的分桶扣减 100% 失败 ——
+  不是"搬键那几秒"，也不只是"键分裂"期间。原因是每笔扣减都要新建 `:r:` 幂等标记与 `:if` 在途计数，
+  而 MIGRATING 的源节点不接受自己不存在的键；跟 ASK 到目标节点后，IMPORTING 下"多键 + 有键缺失"
+  同样回 `TRYAGAIN`。只读脚本能过（对照实验），所以这不是"整个 slot 不可用"，而是"要建键的脚本不可用"。ADR-0018。
+- [x] 这类失败改成独立 reason `SLOT_MIGRATING`（503 + `retry_after: 5`）：它们都在脚本执行**之前**返回，
+  一个字节都没写，和"超时/断连"的 `OUTCOME_UNKNOWN` 不是一回事。线上演练：窗口内 20/20 全是它，定案后立刻 200。
+- [x] 安全性：失败 → 修好 → **同一个 x-request-no 重放 = 恰好扣一次**（桶余 30 → 仍 30 → 29 → 仍 29）。
+  标记与桶同槽，搬 slot 时一起走，所以重放落在哪台机器都认得出自己。
+- [x] 爆炸半径：同一次演练里，另一个 slot 上的 SKU 40/40 成功。
+- [x] 运维两条硬规则：① 中止搬迁只能用 `CLUSTER SETSLOT <slot> STABLE` —— `SETSLOT <slot> NODE <自己>`
+  **不会**清掉 MIGRATING 旗标（只清 IMPORTING），留下旗标的节点会永远对缺失键回 ASK，那个锁单永久不可用
+  而调用方只看到"可重试"的 503；② 中止后若桶键落在别处，由 `auto_rebuild` 从 DB 事实重建自愈（实测第一笔就恢复）。
+- [x] 顺带修一个进程级 bug：`ScanFamilies` 在集群下用 `ForEachMaster`（回调**并发**）却写同一个 map，
+  服务连上集群后第一次孤儿巡检就 `fatal error: concurrent map writes`，进程直接死。加锁 + `-race` 用例。
+- [ ] 已知代价，不打算消除：**热门 slot 不要在线上搬**。家族键数量 ≈ 桶数 + `QPS × marker_ttl`，
+  实测 `MIGRATE` 约 0.93ms/把，按 `10k TPS × 300s` 估 300 万标记键 → 单槽约 45 分钟全停。
+  要搬就先收口（close + 新锁单），让旧族标记随 `marker_ttl` 自然消失。
 
 ## 12. 版本
 
@@ -570,6 +591,17 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
   ④ 压测工具内建混合读写配比（`--mix-edit`，写侧统计与扣减分开）。
   ⑤ 10 分钟 soak：111569 笔 0 失败，goroutines/RSS/heap 无上升，`:if`/`:gate` 零残留，
   稳态 `:r:` 键 ≈ QPS × `marker_ttl`。冒烟单机与集群各 176 项全绿。
+- `v0.0.15` — 集群搬 slot 期间的可用性收口（ADR-0018）：
+  ① 实测清楚了窗口：从 `SETSLOT MIGRATING` 起该 slot 上的扣减就全挂（每笔都要建 `:r:`/`:if`，
+  源节点不接受它没有的键；ASK 跟到 IMPORTING 的目标也一样被挡），定案后立刻恢复。
+  ② 新增 reason `SLOT_MIGRATING`（503 + `retry_after: 5`），把"确定未执行"从"结局未知"里拆出来；
+  `OUTCOME_UNKNOWN` 补上 cause（之前日志里是 `cause = <nil>`，看不出底层是什么）。
+  ③ 集群模式收紧重试退避（2 次、1–5ms）：默认 8/16/32ms 在 30ms 预算里必然先撞 deadline，
+  导致同一件事一半报 `SLOT_MIGRATING`、一半报 `OUTCOME_UNKNOWN`。
+  ④ 修 `ScanFamilies` 并发写 map（集群下第一次孤儿巡检就 fatal error 打挂进程）。
+  验证：窗口内 20/20 `SLOT_MIGRATING`；重放严格一次；另一 slot 40/40 成功；
+  `-race` 全绿（含两条新集群用例：`TestClusterSlotMigrationDuringDeduct`、`TestClusterScanFamiliesCoversAllMasters`）；
+  冒烟 176 项全绿。
 - `v0.0.14` — `handoff` 补上同一把自保，并修"分桶计划算得太早"（ADR-0017 追加）：
   ① 交接量原来也只在"在途计数未归零"时才按桶余钳制，TTL 一过就把漏账的额度**搬到新单继续卖**
   （比回收严重：回收只是少卖，交接会让新单凭空多量）。改成无条件按桶余钳制；

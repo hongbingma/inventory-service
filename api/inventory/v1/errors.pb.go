@@ -91,6 +91,13 @@ const (
 	// metadata: field（点号路径，如 items[2].sq）、hint（机器可读短码，如 must_be_positive）。
 	// message 保持一句通用话术，不进契约。
 	ErrorReason_ERROR_REASON_VALIDATOR ErrorReason = 1018
+	// 集群正在搬迁这个 slot（多键脚本被 Redis 在**执行之前**挡回） | 按 metadata.retry_after 退避后用同一 x-request-no 重试 | 分桶路径上的写接口
+	// 与 OUTCOME_UNKNOWN(1004) 的区别是一个很强的事实：这些错误（TRYAGAIN / MOVED / ASK /
+	// CLUSTERDOWN / READONLY）都发生在脚本真正跑起来之前，**一个字节都没写**，
+	// 也就不存在"扣了但没落账"的中间态。混进 1004 会让调用方按幂等键去收敛一个其实没发生的写，
+	// 更糟的是运维看不出这是有人在迁 slot，只会把它当成随机故障去查。
+	// 触发它的动作在服务端之外（运维 reshard / 故障切换），所以单独一条 reason 才数得清。
+	ErrorReason_ERROR_REASON_SLOT_MIGRATING ErrorReason = 1019
 )
 
 // Enum value maps for ErrorReason.
@@ -115,6 +122,7 @@ var (
 		1016: "ERROR_REASON_STALE_VERSION",
 		1017: "ERROR_REASON_SOLD_OUT",
 		1018: "ERROR_REASON_VALIDATOR",
+		1019: "ERROR_REASON_SLOT_MIGRATING",
 	}
 	ErrorReason_value = map[string]int32{
 		"ERROR_REASON_UNSPECIFIED":        0,
@@ -136,6 +144,7 @@ var (
 		"ERROR_REASON_STALE_VERSION":      1016,
 		"ERROR_REASON_SOLD_OUT":           1017,
 		"ERROR_REASON_VALIDATOR":          1018,
+		"ERROR_REASON_SLOT_MIGRATING":     1019,
 	}
 )
 
@@ -254,7 +263,7 @@ const file_inventory_v1_errors_proto_rawDesc = "" +
 	"\bmetadata\x18\x04 \x03(\v2!.inventory.v1.Error.MetadataEntryR\bmetadata\x1a;\n" +
 	"\rMetadataEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*\xed\x05\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*\x95\x06\n" +
 	"\vErrorReason\x12\x1c\n" +
 	"\x18ERROR_REASON_UNSPECIFIED\x10\x00\x12*\n" +
 	"\x1fERROR_REASON_INSUFFICIENT_STOCK\x10\xe9\a\x1a\x04\xa8E\x9c\x03\x12%\n" +
@@ -274,7 +283,8 @@ const file_inventory_v1_errors_proto_rawDesc = "" +
 	"\x14ERROR_REASON_TIMEOUT\x10\xf7\a\x1a\x04\xa8E\xf8\x03\x12%\n" +
 	"\x1aERROR_REASON_STALE_VERSION\x10\xf8\a\x1a\x04\xa8E\x99\x03\x12 \n" +
 	"\x15ERROR_REASON_SOLD_OUT\x10\xf9\a\x1a\x04\xa8E\x99\x03\x12!\n" +
-	"\x16ERROR_REASON_VALIDATOR\x10\xfa\a\x1a\x04\xa8E\x90\x03\x1a\x04\xa0E\xf4\x03B=Z;github.com/hongbingma/inventory-service/api/inventory/v1;v1b\x06proto3"
+	"\x16ERROR_REASON_VALIDATOR\x10\xfa\a\x1a\x04\xa8E\x90\x03\x12&\n" +
+	"\x1bERROR_REASON_SLOT_MIGRATING\x10\xfb\a\x1a\x04\xa8E\xf7\x03\x1a\x04\xa0E\xf4\x03B=Z;github.com/hongbingma/inventory-service/api/inventory/v1;v1b\x06proto3"
 
 var (
 	file_inventory_v1_errors_proto_rawDescOnce sync.Once

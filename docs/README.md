@@ -51,6 +51,7 @@
 | [0013](adr/0013-settle-pacing-config.md) | 结算的三个参数外置 + 空闲轮次退避 | `settle_interval` / `settle_batch`（单位是锁单，≤500）/ `settle_backoff_max` 进配置；只有"纯空转"才翻倍退避（busy/failed 不退避），有活立刻复位；代价是单条锁单延迟上界变成 `max(一圈, backoff_max)`，不影响 `sq-lq`，靠 `inventory_settle_interval_seconds` 暴露 |
 | [0016](adr/0016-multi-replica-intent-lock-and-settle-nudge.md) | 多副本：意图锁 + 结算唤醒 + 集群扫描 | 动锁单前先 `pg_try_advisory_xact_lock`（拿不到当场 409，不排队）；落账后打 `settle:nudge`（1s TTL，结算只在退避期每 100ms `GETDEL`）；集群下 `SCAN` 必须遍历 master，否则漏删不报错 |
 | [0017](adr/0017-reclaim-clamp-always-by-bucket-remainder.md) | 回收归还量永远以桶余为上限 | 钳制不看 `drained`：在途计数自己有 TTL，过期后"漂移自愈"会变成"额度复活"（超卖）；`RemainingDetail` 区分"桶里是 0"与"键全没了"，后者按账面归还 |
+| [0018](adr/0018-slot-migration-and-eval.md) | 搬 slot 期间多键 EVAL 的真实行为 | 窗口从 `SETSLOT MIGRATING` 起算而不是"搬键那几秒"：每笔扣减都要新建 `:r:`/`:if`，源节点对不存在的键一律 `TRYAGAIN`，ASK 跟到目标也一样被挡；重放严格一次（标记与桶同槽一起搬）。据此拆出 `SLOT_MIGRATING`(503+`retry_after`)、`OUTCOME_UNKNOWN` 补 cause、集群模式收紧重试退避、修 `ScanFamilies` 并发写 map（`ForEachMaster` 回调是并发的，原实现会 fatal） |
 
 ## 生成与校验链路
 

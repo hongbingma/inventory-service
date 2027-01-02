@@ -23,6 +23,7 @@
 | `STALE_VERSION` | 409 | 版本号已过期（expected_version 与当前 version 不一致） | 重新读一次库存再决定改什么，不要盲目重试 | SetInventoryQuantity |
 | `SOLD_OUT` | 409 | 全局售完（桶余与 DB 可卖都为 0） | 重试无意义，别再拿同一个键来 | Deduct |
 | `VALIDATOR` | 400 | 请求形状违反契约（必填缺失、越界、超长、批量过大） | 按 metadata.field 改参数后重发 | 所有 RPC |
+| `SLOT_MIGRATING` | 503 | 集群正在搬迁这个 slot（多键脚本被 Redis 在**执行之前**挡回） | 按 metadata.retry_after 退避后用同一 x-request-no 重试 | 分桶路径上的写接口 |
 
 > 状态码来自 `[(errors.code) = N]` 注解，不是注释文本；本表的 HTTP 列与运行时读的是同一份数据。
 
