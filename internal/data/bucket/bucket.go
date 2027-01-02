@@ -387,8 +387,18 @@ func (b *Bucket) Admit(ctx context.Context, req biz.BucketRequest) (biz.BucketRe
 }
 
 func (b *Bucket) Remaining(ctx context.Context, lockOrderID int64, bucketCount int32) (int64, error) {
+	total, _, err := b.RemainingDetail(ctx, lockOrderID, bucketCount)
+	return total, err
+}
+
+// RemainingDetail 把"缺了几把键"一并报出来。
+//
+// 为什么要多这一个返回值：MGET 拿不到 key 时无从判断是"这个桶已经卖空了但键还在（值是 0）"
+// 还是"键已经过期/被删了"。前者意味着真的没有余量，后者意味着"证据没了"。
+// 收口动作要按它决定"能不能把 lock-settled 退回去"，判错的代价是超卖。
+func (b *Bucket) RemainingDetail(ctx context.Context, lockOrderID int64, bucketCount int32) (int64, int, error) {
 	if bucketCount <= 0 {
-		return 0, nil
+		return 0, 0, nil
 	}
 	keys := make([]string, 0, bucketCount)
 	for i := 0; i < int(bucketCount); i++ {
@@ -396,21 +406,24 @@ func (b *Bucket) Remaining(ctx context.Context, lockOrderID int64, bucketCount i
 	}
 	vals, err := b.rdb.MGet(ctx, keys...).Result()
 	if err != nil {
-		return 0, fmt.Errorf("%w: mget: %v", biz.ErrBucketUnavailable, err)
+		return 0, 0, fmt.Errorf("%w: mget: %v", biz.ErrBucketUnavailable, err)
 	}
 	var total int64
+	missing := 0
 	for _, v := range vals {
 		s, ok := v.(string)
 		if !ok {
-			continue // 缺桶按 0 算；准入路径会把它判成 Lost
+			missing++ // 缺桶按 0 算；准入路径会把它判成 Lost
+			continue
 		}
 		n, perr := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
 		if perr != nil {
+			missing++
 			continue
 		}
 		total += n
 	}
-	return total, nil
+	return total, missing, nil
 }
 
 // Drop 只删桶键、db 快照、闸门与在途计数，保留 :r: 幂等标记：桶里的余量已经作废，

@@ -145,6 +145,10 @@ type BucketStore interface {
 	// （可能已经写了，调用方不得重试）。
 	AddCredit(ctx context.Context, lockOrderID int64, caps []int64, dbSellable int64) (int, error)
 	Remaining(ctx context.Context, lockOrderID int64, bucketCount int32) (int64, error)
+	// RemainingDetail 和 Remaining 同源，但多报一个"缺了几把键"。
+	// 收口时必须区分"桶里确实是 0"和"键压根不在了"：前者一件都不能多还，
+	// 后者（key_ttl 到期、这段时间没人卖过）可以按账面归还。结论完全相反。
+	RemainingDetail(ctx context.Context, lockOrderID int64, bucketCount int32) (remaining int64, missing int, err error)
 	// SetDBSellable 刷新"DB 可卖量"快照（sq-lq），用于把桶余折成对外全局剩余。
 	SetDBSellable(ctx context.Context, lockOrderID int64, dbSellable int64) error
 	// SetGate 关上这个锁单的闸门：新扣减立刻被拒（不扣额度、不落明细）。

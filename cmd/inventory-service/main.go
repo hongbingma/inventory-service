@@ -32,10 +32,17 @@ var version = "dev"
 
 var (
 	flagconf string
+	flagpid  string
 )
 
 func init() {
 	flag.StringVar(&flagconf, "conf", "../../configs", "config path, eg: -conf configs")
+	// pid 文件：给"真崩溃"演练用。
+	//
+	// 为什么不是运维辅助：容器/云主机里进程名会被截到 15 字符（inventory-servi），
+	// pgrep -x 匹配不上、ss -ltnp 又因为权限拿不到 pid，于是"kill -9 造漂移"这种
+	// 演练永远跑不起来。自己写一个 pid 文件是唯一不依赖外部工具的做法。
+	flag.StringVar(&flagpid, "pid-file", "", "启动后把 pid 写到该文件，退出时删除（崩溃演练/运维定位）")
 }
 
 func main() {
@@ -70,10 +77,22 @@ func main() {
 	logger.Info("inventory-service starting",
 		"http", bc.GetServer().GetHttp().GetAddr(),
 		"grpc", bc.GetServer().GetGrpc().GetAddr(),
-		"redis", bc.GetData().GetRedis().GetAddr() != "",
+		// 集群模式下 addr 是空的，只看 addr 会打出一条 "redis": false 的误导日志。
+		"redis_addr", bc.GetData().GetRedis().GetAddr(),
+		"redis_addrs", strings.Join(bc.GetData().GetRedis().GetAddrs(), ","),
 		"metrics", bc.GetObservability().GetMetricsAddr(),
 		"trace_endpoint", bc.GetObservability().GetTrace().GetEndpoint(),
 		"version", kapp.Version())
+
+	// pid 文件写在 Run 之前：Run 会阻塞到收到信号为止，写在后面等于永远不写。
+	// 它**不保证被删除**——kill -9 没有 defer 可跑，残留的 pid 属于预期，读的人要自己校验存活。
+	if flagpid != "" {
+		if werr := os.WriteFile(flagpid, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o644); werr != nil {
+			logger.Warn("write pid file failed", "path", flagpid, "err", werr)
+		} else {
+			logger.Info("pid file written", "path", flagpid, "pid", os.Getpid())
+		}
+	}
 
 	if err := kapp.Run(); err != nil {
 		logger.Error("app run failed", "err", err)

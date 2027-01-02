@@ -152,16 +152,29 @@ func (u *Usecase) reclaimOnce(ctx context.Context, lockOrderID int64, force bool
 		// 漂移自保：落账前崩掉的那几笔额度已经从桶里扣掉了，但没进 settled。
 		// 直接按 lock-settled 归还等于把它们退回可售区（超卖）。以桶余为事实依据钳一下：
 		// 差额留在 lq 里永远不还 —— 代价是少卖那几笔，符合"宁可少卖不可超卖"。
-		if !drained && u.buckets != nil {
-			remaining, rerr := u.buckets.Remaining(ctx, lo.ID, lo.BucketCount)
-			if rerr != nil {
+		//
+		// 这道钳**不是**只在"在途计数还没归零"时才做。计数是有 TTL 的（inflight_ttl，默认 30s）：
+		// 进程崩死之后只要超过 TTL，计数键自己就消失了，drainBuckets 读到 0 会判 drained=true，
+		// 于是"桶已扣、明细未落"的那几笔被当成"没卖出去"退回 sq —— 那是超卖，
+		// 而且是最坏的一种：客户已经拿到成功回执。少卖只是少赚钱，复活已售出的额度是爽约。
+		if u.buckets != nil && lo.BucketCount > 0 {
+			remaining, missing, rerr := u.buckets.RemainingDetail(ctx, lo.ID, lo.BucketCount)
+			switch {
+			case rerr != nil:
 				// 读不出桶余就宁可不还：保守到"一件都不还"也比凭空多出卖量安全。
 				slog.WarnContext(ctx, "reclaim: read bucket remainder failed, releasing nothing",
 					"err", rerr, "lock_order_id", lockOrderID)
 				released = 0
-			} else if remaining < released {
+			case missing == int(lo.BucketCount):
+				// 桶键一把都不在：只可能是 key_ttl（默认 7 天）到期，而这段时间没人卖过它们。
+				// 这时"账面 lock-settled"就是真余额，桶余读数（0）反而是假的。
+				// 单独留一条日志，因为这条分支和"桶里确实是 0"的读数一模一样、结论正好相反。
+				slog.WarnContext(ctx, "reclaim: all bucket keys missing, trusting ledger balance",
+					"lock_order_id", lockOrderID, "buckets", lo.BucketCount, "planned", released)
+			case remaining < released:
 				slog.WarnContext(ctx, "reclaim: clamping release by bucket remainder",
-					"lock_order_id", lockOrderID, "planned", released, "remaining", remaining)
+					"lock_order_id", lockOrderID, "planned", released, "remaining", remaining,
+					"missing", missing, "locked", lo.LockQuantity, "settled", settled)
 				released = remaining
 			}
 		}

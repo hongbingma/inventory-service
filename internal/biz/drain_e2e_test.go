@@ -207,6 +207,47 @@ func TestReclaimClampsReleaseOnStaleInflight(t *testing.T) {
 	}
 }
 
+// TestReclaimClampsReleaseAfterInflightCounterExpired：在途计数**已经过期**时的钳制。
+//
+// 这是 kill -9 之后真实会发生的样子：进程死在"桶已扣、明细未落"之间，那几笔再也不会落账。
+// inflight_ttl（默认 30s）一过，:if 键自己消失，drainBuckets 读到 0 就判"已经排空"——
+// 如果只在"计数还没归零"时才按桶余钳制，这里就会把已经卖掉的 5 件退回可售区（超卖）。
+//
+// 事实依据只能是桶余：桶里剩 15，最多只能还 15，差额 5 留在 lq 里永远不还（少卖）。
+func TestReclaimClampsReleaseAfterInflightCounterExpired(t *testing.T) {
+	ctx := context.Background()
+	uc, rdb, pool := drainHarness(t)
+
+	_, invID, lockID := seed(t, uc, 20, 20)
+	takeFromBucket(t, rdb, lockID, 5) // 5 笔"桶已扣、明细未落"，且再也不会落账
+	// 关键：不放 :if 键（或让它 TTL 到期）。这就是"崩溃过了很久"的状态。
+	if err := rdb.Del(ctx, inflightKeyOf(lockID)).Err(); err != nil {
+		t.Fatalf("清在途计数: %v", err)
+	}
+	if _, err := uc.Close(ctx, biz.CloseInput{LockOrderID: lockID}); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`update lock_order set closed_at = now() - interval '1 hour' where lock_order_id = $1`, lockID); err != nil {
+		t.Fatalf("调整 closed_at: %v", err)
+	}
+
+	res, err := uc.Reclaim(ctx, lockID)
+	if err != nil {
+		t.Fatalf("reclaim: %v", err)
+	}
+	if res.Released != 15 {
+		t.Fatalf("released = %d, want 15（计数已过期也必须按桶余钳制，否则那 5 件被复活 = 超卖）", res.Released)
+	}
+	inv := inventoryOf(t, uc, invID)
+	if inv.Lq != 5 {
+		t.Fatalf("lq = %d, want 5（漏账差额永远留在 lq）", inv.Lq)
+	}
+	if inv.Sellable() != 15 {
+		t.Fatalf("可卖 = %d, want 15（20 件里 5 件已经卖给客户了）", inv.Sellable())
+	}
+}
+
 // TestDeductAckLowersInflight：真实扣减路径要自己把计数减回去（否则每个 SKU 都会卡在"在途")。
 //
 // 这条覆盖 Counted 标记与批量落账的 ackInflight：扣完之后计数必须回到 0，
