@@ -3,6 +3,8 @@ package data
 import (
 	"context"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -53,35 +55,100 @@ type queryState struct {
 	start time.Time
 }
 
+// sqlMeta 是一条语句在插桩侧需要的**全部派生量**：动词、sqlc 名、压平并截断后的语句、span 属性。
+//
+// 这些量只取决于语句原文，而语句原文来自 sqlc 生成的常量（51 条，全部是 const 字符串），
+// 所以一条语句一生只需要算一次。原先每次查询都在请求路径上重算：剥注释、找第一个空格、
+// strings.ToUpper、strings.Fields 找 sqlc 名、把整条语句压平再截断——一条 20 列 unnest 的
+// INSERT 上千字符，就是几趟全串扫描加三次分配，而扣减热路径每个请求都走一遍。
+type sqlMeta struct {
+	op        string
+	sqlcQuery string // 空 = 不是 sqlc 生成的语句
+	attrs     []attribute.KeyValue
+}
+
+// sqlMetaCacheCap 是缓存条目上限。51 条常量之外留 20 倍余量，只为兜住将来手写或拼接出来的
+// 语句；一旦超了就不再往缓存里塞（照样能用，只是回到每次现算）。设上限是为了让"无界集合"
+// 这种错误不至于藏在一个观测用的数据结构里。
+const sqlMetaCacheCap = 1024
+
+// sqlMetaCache 按语句原文缓存 sqlMeta。
+//
+// 用 sync.Map 而不是 map+RWMutex：读多写极少（写只发生在进程启动后的头几十次查询），
+// 而它在读路径上只是一次原子 load，不加锁。键是语句原文，一次查询要对它做一次哈希——
+// 这是这条路径上唯一还跟语句长度相关的成本，比原先的「多趟扫描 + 三次分配」便宜一个量级。
+type sqlMetaCache struct {
+	m sync.Map // string -> *sqlMeta
+	n atomic.Int64
+}
+
+func (c *sqlMetaCache) get(sql string) *sqlMeta {
+	if v, ok := c.m.Load(sql); ok {
+		return v.(*sqlMeta)
+	}
+	meta := buildSQLMeta(sql)
+	if c.n.Load() >= sqlMetaCacheCap {
+		return meta
+	}
+	// 并发未命中时会各自算一份，但只有第一份进表；条数在 LoadOrStore 之前就判过上限，
+	// 所以 n 最多比上限多出"同时在算的 goroutine 数"，不影响有界性。
+	if _, dup := c.m.LoadOrStore(sql, meta); !dup {
+		c.n.Add(1)
+	}
+	return meta
+}
+
+func buildSQLMeta(sql string) *sqlMeta {
+	m := &sqlMeta{
+		op:        sqlOperation(sql),
+		sqlcQuery: sqlcQueryName(sql),
+	}
+	attrs := make([]attribute.KeyValue, 0, 4)
+	attrs = append(attrs,
+		attribute.String("db.system", "postgresql"),
+		attribute.String("db.operation", m.op),
+		attribute.String("db.statement", truncate(collapseSpace(sql), statementAttrLimit)),
+	)
+	if m.sqlcQuery != "" {
+		attrs = append(attrs, attribute.String("db.sqlc.query", m.sqlcQuery))
+	}
+	m.attrs = attrs
+	return m
+}
+
 // pgxTracer 实现 pgx.QueryTracer。挂在 ConnConfig.Tracer 上（必须在建池之前）。
 type pgxTracer struct {
 	tracer trace.Tracer
 	m      StorageMetrics
+	metas  *sqlMetaCache
 }
 
 var _ pgx.QueryTracer = (*pgxTracer)(nil)
 
 func newPgxTracer(inst Instrumentation) *pgxTracer {
-	return &pgxTracer{tracer: inst.Tracer, m: inst.Metrics}
+	return &pgxTracer{tracer: inst.Tracer, m: inst.Metrics, metas: &sqlMetaCache{}}
+}
+
+// meta 取这条语句的派生量。metas 为 nil 时（零值构造的 tracer）现算，保证零值可用。
+func (t *pgxTracer) meta(sql string) *sqlMeta {
+	if t.metas == nil {
+		return buildSQLMeta(sql)
+	}
+	return t.metas.get(sql)
 }
 
 func (t *pgxTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
 	if t == nil || t.tracer == nil {
 		return ctx
 	}
-	op := sqlOperation(d.SQL)
-	ctx, span := t.tracer.Start(ctx, "db.query",
+	meta := t.meta(d.SQL)
+	// 不接 span：这个 tracer 只用它的 ctx（span 由 End 从 ctx 里取回再收尾）。
+	// attrs 是缓存里的只读切片 —— Start 只把它 append 进自己的 spanConfig，不会回写。
+	ctx, _ = t.tracer.Start(ctx, "db.query",
 		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(
-			attribute.String("db.system", "postgresql"),
-			attribute.String("db.operation", op),
-			attribute.String("db.statement", truncate(collapseSpace(d.SQL), statementAttrLimit)),
-		),
+		trace.WithAttributes(meta.attrs...),
 	)
-	if name := sqlcQueryName(d.SQL); name != "" {
-		span.SetAttributes(attribute.String("db.sqlc.query", name))
-	}
-	return context.WithValue(ctx, queryCtxKey{}, queryState{op: op, start: time.Now()})
+	return context.WithValue(ctx, queryCtxKey{}, queryState{op: meta.op, start: time.Now()})
 }
 
 func (t *pgxTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryEndData) {

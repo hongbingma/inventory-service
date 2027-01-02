@@ -3,11 +3,13 @@ package data
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/redis/go-redis/v9"
+	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
@@ -223,4 +225,109 @@ func TestRedisHook_NilInstrumentation(t *testing.T) {
 	var tr *pgxTracer
 	ctx := tr.TraceQueryStart(context.Background(), nil, pgx.TraceQueryStartData{SQL: "select 1"})
 	tr.TraceQueryEnd(ctx, nil, pgx.TraceQueryEndData{})
+}
+
+// TestSQLMetaCache_Reuse 断言同一条语句只被解析一次，且复用出来的属性完全一致。
+//
+// 这是这次改动的核心不变量：热路径上不能再有"每次查询重算一遍、每次分配三次"的动作。
+func TestSQLMetaCache_Reuse(t *testing.T) {
+	c := &sqlMetaCache{}
+	sql := "update inventory\n\t set wq = $1 where tenant_id = $2"
+	first := c.get(sql)
+	second := c.get(sql)
+	if first != second {
+		t.Fatal("同一语句命中了两次解析：缓存没生效")
+	}
+	if n := c.n.Load(); n != 1 {
+		t.Errorf("缓存条数 = %d, want 1", n)
+	}
+	if len(first.attrs) != 3 {
+		t.Errorf("属性数 = %d, want 3（非 sqlc 语句不带 db.sqlc.query）", len(first.attrs))
+	}
+	if first.op != "UPDATE" {
+		t.Errorf("op = %q, want UPDATE", first.op)
+	}
+}
+
+// TestSQLMeta_SqlcStatement 断言 sqlc 语句的属性里有 db.sqlc.query，且超长语句被截断。
+func TestSQLMeta_SqlcStatement(t *testing.T) {
+	long := "-- name: InsertDeduction :exec\ninsert into inventory_deduction ("
+	for i := 0; i < 60; i++ {
+		long += "col_a_long_enough_here,"
+	}
+	long += "x) values ($1)"
+
+	m := buildSQLMeta(long)
+	if m.op != "INSERT" {
+		t.Errorf("op = %q, want INSERT（不能是 --）", m.op)
+	}
+	if m.sqlcQuery != "InsertDeduction" {
+		t.Errorf("sqlc 名 = %q, want InsertDeduction", m.sqlcQuery)
+	}
+	got := ""
+	for _, kv := range m.attrs {
+		switch kv.Key {
+		case "db.sqlc.query":
+			got = kv.Value.AsString()
+		case "db.statement":
+			if len([]rune(kv.Value.AsString())) > statementAttrLimit+1 {
+				t.Errorf("db.statement 没截断：%d 字符", len([]rune(kv.Value.AsString())))
+			}
+		}
+	}
+	if got != "InsertDeduction" {
+		t.Errorf("db.sqlc.query = %q", got)
+	}
+}
+
+// TestSQLMetaCache_Cap 断言条目上限生效：超了不再进表，但仍返回正确结果。
+func TestSQLMetaCache_Cap(t *testing.T) {
+	c := &sqlMetaCache{}
+	for i := 0; i < sqlMetaCacheCap+10; i++ {
+		if m := c.get("select " + string(rune('a'+i%26)) + strings.Repeat("x", i)); m.op != "SELECT" {
+			t.Fatalf("第 %d 条 op = %q", i, m.op)
+		}
+	}
+	if n := c.n.Load(); n > sqlMetaCacheCap {
+		t.Errorf("缓存条数 = %d, 超过上限 %d", n, sqlMetaCacheCap)
+	}
+}
+
+// legacySQLAttrs 是改动前的写法，只为对照基准测试保留在这里（不进生产代码）。
+func legacySQLAttrs(sql string) []attribute.KeyValue {
+	op := sqlOperation(sql)
+	attrs := []attribute.KeyValue{
+		attribute.String("db.system", "postgresql"),
+		attribute.String("db.operation", op),
+		attribute.String("db.statement", truncate(collapseSpace(sql), statementAttrLimit)),
+	}
+	if name := sqlcQueryName(sql); name != "" {
+		attrs = append(attrs, attribute.String("db.sqlc.query", name))
+	}
+	return attrs
+}
+
+const benchSQL = `-- name: InsertDeduction :exec
+insert into inventory_deduction
+    (request_no, inventory_id, order_no, quantity, state, path, lock_order_id, remaining_after)
+values ($1, $2, $3, $4, 1, $5, $6, 0)
+`
+
+// BenchmarkSQLAttrs_Legacy 是改动前：每次查询重算全部派生量。
+func BenchmarkSQLAttrs_Legacy(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = legacySQLAttrs(benchSQL)
+	}
+}
+
+// BenchmarkSQLAttrs_Cached 是改动后：一次哈希 + 复用切片。
+func BenchmarkSQLAttrs_Cached(b *testing.B) {
+	c := &sqlMetaCache{}
+	_ = c.get(benchSQL) // 预热，模拟稳态（表中已有这条语句）
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = c.get(benchSQL)
+	}
 }
