@@ -113,7 +113,8 @@ for leak in wq oq lq db_sellable; do
 		ok "Get 不含内部字段 $leak"
 	fi
 done
-r=$(http POST /api/v1/inventory/batch-get "{\"inventoryIds\":[$IID,999999999]}")
+# 批量查询是只读幂等 → GET + 集合根上的 query（重复 key 形态，逗号形态会 400）。
+r=$(http GET "/api/v1/inventory?inventory_ids=$IID&inventory_ids=999999999")
 eq "batch-get=200" "$(status_of "$r")" 200
 has "命中 1 条" "$(body_of "$r")" "\"inventory_id\":\"$IID\""
 has "missing_ids 标缺失" "$(body_of "$r")" 'missing_ids'
@@ -185,10 +186,10 @@ r=$(http GET "/api/v1/inventory/$IID")
 VER=$(body_of "$r" | sed -n 's/.*"version":"\([0-9]*\)".*/\1/p')
 [ -n "$VER" ] && ok "拿到 version=$VER" || bad "未拿到 version" "$(body_of "$r")"
 # 版本对不上必须 409：盲目覆盖会抹掉别人刚做的修改。
-r=$(http POST "/api/v1/inventory/$IID/quantity" "{\"targetSq\":110,\"expectedVersion\":$((VER+999)),\"operator\":\"smoke\",\"reason\":\"盘盈\"}" -H "x-request-no: set-$RUN-stale")
+r=$(http PUT "/api/v1/inventory/$IID/quantity" "{\"targetSq\":110,\"expectedVersion\":$((VER+999)),\"operator\":\"smoke\",\"reason\":\"盘盈\"}" -H "x-request-no: set-$RUN-stale")
 eq "版本过期 -> 409" "$(status_of "$r")" 409
 has "STALE_VERSION" "$(body_of "$r")" STALE_VERSION
-r=$(http POST "/api/v1/inventory/$IID/quantity" "{\"targetSq\":110,\"expectedVersion\":$VER,\"operator\":\"smoke\",\"reason\":\"盘盈\"}" -H "x-request-no: set-$RUN")
+r=$(http PUT "/api/v1/inventory/$IID/quantity" "{\"targetSq\":110,\"expectedVersion\":$VER,\"operator\":\"smoke\",\"reason\":\"盘盈\"}" -H "x-request-no: set-$RUN")
 eq "set quantity=200" "$(status_of "$r")" 200
 has "sq 变 110" "$(body_of "$r")" '"sq":"110"'
 no_has "回包不回 sq_delta（绝对值语义，差值不是对外语义）" "$(body_of "$r")" sq_delta
@@ -215,7 +216,7 @@ r=$(http POST "/api/v1/inventory/$EID/reconcile" '{}')
 sum_eq "编辑前 lq+wq=20（划拨总量）" "$(body_of "$r")" lq wq 20
 
 # 编辑成 0：桶余 17 要放回、明细 3 要结清、锁单要收口、lq 归零
-r=$(http POST "/api/v1/inventory/$EID/quantity" '{"targetSq":0,"operator":"smoke","reason":"下架清零"}' -H "x-request-no: e-edit-$RUN")
+r=$(http PUT "/api/v1/inventory/$EID/quantity" '{"targetSq":0,"operator":"smoke","reason":"下架清零"}' -H "x-request-no: e-edit-$RUN")
 eq "edit=200" "$(status_of "$r")" 200
 has "sq 归 0" "$(body_of "$r")" '"sq":"0"'
 has "收口 1 个锁单" "$(body_of "$r")" '"released_lock_orders":1'
@@ -236,10 +237,10 @@ has "reason=SOLD_OUT" "$(body_of "$r")" SOLD_OUT
 EQ_V=$(http GET "/api/v1/inventory/$EID" | sed -n 's/.*"version":"\([0-9]*\)".*/\1/p')
 
 # 再编辑回 50：这次也用版本 CAS，过期版本必须 409
-r=$(http POST "/api/v1/inventory/$EID/quantity" "{\"targetSq\":50,\"operator\":\"smoke\",\"reason\":\"重新上架\",\"expectedVersion\":$((EQ_V+7))}" -H "x-request-no: e-edit-stale-$RUN")
+r=$(http PUT "/api/v1/inventory/$EID/quantity" "{\"targetSq\":50,\"operator\":\"smoke\",\"reason\":\"重新上架\",\"expectedVersion\":$((EQ_V+7))}" -H "x-request-no: e-edit-stale-$RUN")
 eq "编辑版本过期 -> 409" "$(status_of "$r")" 409
 has "STALE_VERSION" "$(body_of "$r")" STALE_VERSION
-r=$(http POST "/api/v1/inventory/$EID/quantity" "{\"targetSq\":50,\"operator\":\"smoke\",\"reason\":\"重新上架\",\"expectedVersion\":$EQ_V}" -H "x-request-no: e-edit2-$RUN")
+r=$(http PUT "/api/v1/inventory/$EID/quantity" "{\"targetSq\":50,\"operator\":\"smoke\",\"reason\":\"重新上架\",\"expectedVersion\":$EQ_V}" -H "x-request-no: e-edit2-$RUN")
 eq "编辑回 50 -> 200" "$(status_of "$r")" 200
 has "没有锁单可收（已是终态）" "$(body_of "$r")" '"released_lock_orders":0'
 r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$E_SKU,\"warehouseId\":1,\"quantity\":1,\"orderNo\":\"E3-$RUN\"}" -H "x-request-no: e-ded3-$RUN")
@@ -294,7 +295,7 @@ has "reason=SOLD_OUT" "$(body_of "$r")" SOLD_OUT
 # 这不是实现 bug，是必须按"先结清、再设值"的时序调用；换成等待结算也一样要在编排里做。
 settle_now "$SID"
 wait_detail "$SLID" 1
-r=$(http POST "/api/v1/inventory/$SID/quantity" '{"targetSq":10,"operator":"smoke","reason":"重新上架"}' -H "x-request-no: s-edit-$RUN")
+r=$(http PUT "/api/v1/inventory/$SID/quantity" '{"targetSq":10,"operator":"smoke","reason":"重新上架"}' -H "x-request-no: s-edit-$RUN")
 eq "回填 10 件=200" "$(status_of "$r")" 200
 r=$(http POST /api/v1/inventory/deduct "{\"tenantId\":$TID,\"skuId\":$S_SKU,\"warehouseId\":1,\"quantity\":1,\"orderNo\":\"S3-$RUN\"}" -H "x-request-no: s-ded3-$RUN")
 eq "回填后立刻能卖=200" "$(status_of "$r")" 200
@@ -333,25 +334,25 @@ r=$(http POST /api/v1/inventory "{\"tenantId\":$TID,\"skuId\":$G_SKU,\"warehouse
 eq "加货 备料 add=200" "$(status_of "$r")" 200
 GID=$(body_of "$r" | sed -n 's/.*"inventory_id":"\([0-9]*\)".*/\1/p')
 GV=$(http GET "/api/v1/inventory/$GID" | sed -n 's/.*"version":"\([0-9]*\)".*/\1/p')
-r=$(http POST "/api/v1/inventory/$GID/quantity" "{\"targetSq\":50,\"expectedVersion\":$GV,\"operator\":\"smoke\",\"reason\":\"补货\"}" -H "x-request-no: g-edit-$RUN")
+r=$(http PUT "/api/v1/inventory/$GID/quantity" "{\"targetSq\":50,\"expectedVersion\":$GV,\"operator\":\"smoke\",\"reason\":\"补货\"}" -H "x-request-no: g-edit-$RUN")
 eq "10 -> 50 =200" "$(status_of "$r")" 200
 has "走直改（不碰预锁）" "$(body_of "$r")" SET_QUANTITY_MODE_DIRECT
 has "没有锁单可收" "$(body_of "$r")" '"released_lock_orders":0'
 has "sq=50" "$(body_of "$r")" '"sq":"50"'
 # 同一目标 + 旧版本：库里已经是 50 了，判为幂等重放（客户端超时重试最常见的结果），
 # 不能拿 409 逼调用方"读到成功还要当失败处理"
-r=$(http POST "/api/v1/inventory/$GID/quantity" "{\"targetSq\":50,\"expectedVersion\":$GV,\"operator\":\"smoke\",\"reason\":\"补货\"}" -H "x-request-no: g-edit-again-$RUN")
+r=$(http PUT "/api/v1/inventory/$GID/quantity" "{\"targetSq\":50,\"expectedVersion\":$GV,\"operator\":\"smoke\",\"reason\":\"补货\"}" -H "x-request-no: g-edit-again-$RUN")
 eq "同目标 + 旧版本 -> 200（幂等重放）" "$(status_of "$r")" 200
 has "sq 仍是 50" "$(body_of "$r")" '"sq":"50"'
 # 旧版本 + 不同目标：这才是真冲突，必须 409，绝不能默默把别人的改动盖掉
-r=$(http POST "/api/v1/inventory/$GID/quantity" "{\"targetSq\":60,\"expectedVersion\":$GV,\"operator\":\"smoke\",\"reason\":\"补货\"}" -H "x-request-no: g-edit-stale-$RUN")
+r=$(http PUT "/api/v1/inventory/$GID/quantity" "{\"targetSq\":60,\"expectedVersion\":$GV,\"operator\":\"smoke\",\"reason\":\"补货\"}" -H "x-request-no: g-edit-stale-$RUN")
 eq "旧版本 + 不同目标 -> 409" "$(status_of "$r")" 409
 has "STALE_VERSION" "$(body_of "$r")" STALE_VERSION
 # 50 -> 7：此时一张锁单都没有（lq=0），所以仍然是直改。
 # 判据是 target >= lq（改 sq 不动锁单、不动桶余），而不是"只有加货才直改"。
 # 真正的"必须收口"是 target < lq —— 由 8b 的 targetSq=0 那个场景覆盖。
 GV=$(http GET "/api/v1/inventory/$GID" | sed -n 's/.*"version":"\([0-9]*\)".*/\1/p')
-r=$(http POST "/api/v1/inventory/$GID/quantity" "{\"targetSq\":7,\"expectedVersion\":$GV,\"operator\":\"smoke\",\"reason\":\"盘点改小\"}" -H "x-request-no: g-edit-small-$RUN")
+r=$(http PUT "/api/v1/inventory/$GID/quantity" "{\"targetSq\":7,\"expectedVersion\":$GV,\"operator\":\"smoke\",\"reason\":\"盘点改小\"}" -H "x-request-no: g-edit-small-$RUN")
 eq "50 -> 7 =200" "$(status_of "$r")" 200
 has "没有锁单时改小也是直改（判据 target>=lq）" "$(body_of "$r")" SET_QUANTITY_MODE_DIRECT
 has "sq=7" "$(body_of "$r")" '"sq":"7"'
@@ -359,7 +360,7 @@ has "sq=7" "$(body_of "$r")" '"sq":"7"'
 r=$(http POST /api/v1/inventory/lock "{\"inventoryId\":$GID,\"lockQuantity\":5,\"bucketSize\":5}" -H "x-request-no: g-lock-$RUN")
 eq "加货前先划 5 件给桶=200" "$(status_of "$r")" 200
 GV=$(http GET "/api/v1/inventory/$GID" | sed -n 's/.*"version":"\([0-9]*\)".*/\1/p')
-r=$(http POST "/api/v1/inventory/$GID/quantity" "{\"targetSq\":30,\"expectedVersion\":$GV,\"operator\":\"smoke\",\"reason\":\"再加货\"}" -H "x-request-no: g-edit-plus-$RUN")
+r=$(http PUT "/api/v1/inventory/$GID/quantity" "{\"targetSq\":30,\"expectedVersion\":$GV,\"operator\":\"smoke\",\"reason\":\"再加货\"}" -H "x-request-no: g-edit-plus-$RUN")
 eq "7 -> 30（带锁单）=200" "$(status_of "$r")" 200
 has "仍然是直改" "$(body_of "$r")" SET_QUANTITY_MODE_DIRECT
 r=$(http POST "/api/v1/inventory/$GID/reconcile" '{}')
@@ -395,9 +396,45 @@ r=$(http POST "/api/v1/inventory/lock/$LID/reconcile" '{}')
 eq "lock reconcile=200（只读）" "$(status_of "$r")" 200
 r=$(http POST "/api/v1/inventory/$IID/reconcile" '{}')
 eq "inventory reconcile=200" "$(status_of "$r")" 200
-r=$(http POST /api/v1/inventory/plans "{\"inventoryId\":$IID,\"lockQuantity\":30,\"bucketSize\":5,\"intervalSeconds\":60}" -H "x-request-no: plan-$RUN")
+r=$(http POST /api/v1/auto-lock-plans "{\"inventoryId\":$IID,\"lockQuantity\":30,\"bucketSize\":5,\"intervalSeconds\":60}" -H "x-request-no: plan-$RUN")
 has "create plan 有返回" "$(body_of "$r")" '"'
 r=$(http GET "/api/v1/auto-lock-plans"); eq "list plans=200" "$(status_of "$r")" 200
+
+# 旧路径已下线：POST /inventory/plans 现在会掉进 POST /inventory/{inventory_id} 之外的 404（不留别名）。
+r=$(http POST /api/v1/inventory/plans "{\"inventoryId\":$EID,\"lockQuantity\":5,\"bucketSize\":5,\"intervalSeconds\":60}" -H "x-request-no: plan-old-$RUN")
+one_of "旧路径 POST /inventory/plans 已下线（404/405）" "$(status_of "$r")" 404 405
+# 补两条计划凑够两页
+r=$(http POST /api/v1/auto-lock-plans "{\"inventoryId\":$EID,\"lockQuantity\":5,\"bucketSize\":5,\"intervalSeconds\":60}" -H "x-request-no: plan2-$RUN")
+eq "create plan (2nd)=200" "$(status_of "$r")" 200
+r=$(http POST /api/v1/auto-lock-plans "{\"inventoryId\":$SID,\"lockQuantity\":5,\"bucketSize\":5,\"intervalSeconds\":60}" -H "x-request-no: plan3-$RUN")
+eq "create plan (3rd)=200" "$(status_of "$r")" 200
+
+# keyset 分页：page_size=1 拿 token -> 第二页的 plan_id 必须严格大于第一页的（游标推进，不重不漏）
+r=$(http GET "/api/v1/auto-lock-plans?page_size=1")
+eq "page_size=1 -> 200" "$(status_of "$r")" 200
+P1_ID=$(body_of "$r" | sed -n 's/.*"plans":\[{"plan_id":"\([0-9]*\)".*/\1/p')
+P1_TOKEN=$(body_of "$r" | sed -n 's/.*"next_page_token":"\([0-9]*\)".*/\1/p')
+[ -n "$P1_ID" ] && ok "第一页 plan_id=$P1_ID" || bad "第一页没有 plan_id" "$(body_of "$r")"
+[ -n "$P1_TOKEN" ] && ok "第一页给了 next_page_token=$P1_TOKEN" || bad "第一页没给 token（计划应 ≥2 条）" "$(body_of "$r")"
+r=$(http GET "/api/v1/auto-lock-plans?page_size=1&page_token=$P1_TOKEN")
+eq "第二页 -> 200" "$(status_of "$r")" 200
+P2_ID=$(body_of "$r" | sed -n 's/.*"plans":\[{"plan_id":"\([0-9]*\)".*/\1/p')
+[ -n "$P2_ID" ] && [ "$P2_ID" -gt "$P1_ID" ] && ok "第二页 plan_id=$P2_ID 严格大于第一页" \
+  || bad "第二页没有前进（P1=$P1_ID P2=$P2_ID）" "$(body_of "$r")"
+# 页大小上限 500 归 proto（越界是 VALIDATOR，不是 INVALID_ARGUMENT）
+r=$(http GET "/api/v1/auto-lock-plans?page_size=501")
+eq "page_size=501 -> 400" "$(status_of "$r")" 400
+has "page_size=501 是 VALIDATOR" "$(body_of "$r")" '"reason":"VALIDATOR"'
+has "metadata.field=page_size" "$(body_of "$r")" '"field":"page_size"'
+# token 语法（正整数、≤19 位）归 proto 注解 -> VALIDATOR
+r=$(http GET "/api/v1/auto-lock-plans?page_token=abc")
+eq "page_token=abc -> 400" "$(status_of "$r")" 400
+has "page_token 形状非法是 VALIDATOR" "$(body_of "$r")" '"reason":"VALIDATOR"'
+has "metadata.field=page_token" "$(body_of "$r")" '"field":"page_token"'
+# 19 位但超 int64：形状合法、语义越界 -> 业务兜底 INVALID_ARGUMENT（两种 reason 不混）
+r=$(http GET "/api/v1/auto-lock-plans?page_token=9999999999999999999")
+eq "page_token 溢出 -> 400" "$(status_of "$r")" 400
+has "溢出 token 是 INVALID_ARGUMENT" "$(body_of "$r")" INVALID_ARGUMENT
 
 echo "== 11. 404 / 非法路径参数"
 r=$(http GET /api/v1/inventory/999999999); eq "不存在 -> 404" "$(status_of "$r")" 404
@@ -419,7 +456,7 @@ has "metadata.field=order_no" "$(body_of "$r")" '"field":"order_no"'
 has "metadata.hint=string.max_len" "$(body_of "$r")" '"hint":"string.max_len"'
 
 # 嵌套路径必须指到具体下标：repeated.items 的规则
-r=$(http POST /api/v1/inventory/batch-get '{"inventoryIds":[1,0,3]}')
+r=$(http GET "/api/v1/inventory?inventory_ids=1&inventory_ids=0&inventory_ids=3")
 eq "批量查询含非法 id -> 400" "$(status_of "$r")" 400
 has "嵌套 field=inventory_ids[1]" "$(body_of "$r")" '"field":"inventory_ids[1]"'
 has "metadata.hint=int64.gt" "$(body_of "$r")" '"hint":"int64.gt"'
@@ -437,18 +474,21 @@ has "metadata.hint=int64.gte" "$(body_of "$r")" '"hint":"int64.gte"'
 
 # 编辑库存/调整这两条的形状规则从 biz 挪到了 proto（v0.0.10 删掉 biz 那 23 处重复校验），
 # 这里钉住"挪走之后仍然挡得住"，而且挡下来的 reason 只有一种。
-r=$(http POST "/api/v1/inventory/$EID/quantity" '{"targetSq":-1,"operator":"smoke","reason":"负数"}' -H "x-request-no: v-sq-$RUN")
+r=$(http PUT "/api/v1/inventory/$EID/quantity" '{"targetSq":-1,"operator":"smoke","reason":"负数"}' -H "x-request-no: v-sq-$RUN")
 eq "set quantity 负数 -> 400" "$(status_of "$r")" 400
 has "reason=VALIDATOR（不是 INVALID_ARGUMENT）" "$(body_of "$r")" VALIDATOR
 has "metadata.field=target_sq" "$(body_of "$r")" '"field":"target_sq"'
+# 旧方法已下线：同路径的 POST 是 405（路由还在、方法不对），不是 404 也不是 400。
+r=$(http POST "/api/v1/inventory/$EID/quantity" '{"targetSq":-1,"operator":"smoke","reason":"负数"}' -H "x-request-no: v-sq-old-$RUN")
+eq "旧方法 POST /quantity -> 405" "$(status_of "$r")" 405 '"field":"target_sq"'
 no_has "没有第二种 reason 冒出来" "$(body_of "$r")" INVALID_ARGUMENT
 
-r=$(http POST "/api/v1/inventory/$EID/quantity" '{"targetSq":1,"operator":"","reason":"空操作人"}' -H "x-request-no: v-op-$RUN")
+r=$(http PUT "/api/v1/inventory/$EID/quantity" '{"targetSq":1,"operator":"","reason":"空操作人"}' -H "x-request-no: v-op-$RUN")
 eq "set quantity 空 operator -> 400" "$(status_of "$r")" 400
 has "metadata.field=operator" "$(body_of "$r")" '"field":"operator"'
 has "metadata.hint=string.min_len" "$(body_of "$r")" '"hint":"string.min_len"'
 
-r=$(http POST "/api/v1/inventory/$EID/quantity" '{"targetSq":-1,"operator":"smoke","reason":"负数"}' -H "x-request-no: v-neg-$RUN")
+r=$(http PUT "/api/v1/inventory/$EID/quantity" '{"targetSq":-1,"operator":"smoke","reason":"负数"}' -H "x-request-no: v-neg-$RUN")
 eq "set quantity 负数 -> 400" "$(status_of "$r")" 400
 has "reason=VALIDATOR" "$(body_of "$r")" VALIDATOR
 has "metadata.field=target_sq" "$(body_of "$r")" '"field":"target_sq"'

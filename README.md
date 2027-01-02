@@ -249,15 +249,21 @@ repeated int64 inventory_ids = 1
 | `Deduct` | `POST /api/v1/inventory/deduct` | 扣减（主链路，需 `x-request-no` 幂等键）；成功只回 `200 + request_no`，不回任何账目数字 |
 | `Confirm` / `Rollback` | `POST /api/v1/inventory/confirm`、`/rollback` | 两阶段确认与回滚 |
 | `Get` | `GET /api/v1/inventory/{inventory_id}` | 单条查询 |
-| `BatchGetInventory` | `POST /api/v1/inventory/batch-get` | 批量查询 |
+| `BatchGetInventory` | `GET /api/v1/inventory?inventory_ids=1&inventory_ids=2` | 批量查询（只读幂等 → GET + 集合根 query；**只有重复 key 形态**能解析，逗号形态会 400；上限 200 个 id，URL 预算见 [ADR-0019](docs/adr/0019-http-resource-shape.md)） |
 | `AddInventory` / `BatchAddInventory` | `POST /api/v1/inventory`、`/inventory/batch` | 建库存 |
 | `Lock` | `POST /api/v1/inventory/lock` | 划拨额度给锁单 |
 | `CloseLockOrder` / `ReclaimLockOrder` / `HandoffLockOrder` | `POST /api/v1/inventory/lock/{lock_order_id}/close`、`/reclaim`、`/handoff` | 锁单生命周期 |
 | `RebuildBuckets` | `POST /api/v1/inventory/lock/{lock_order_id}/buckets/rebuild` | 重建桶 |
 | `ReconcileInventory` / `ReconcileLockOrder` | `POST /api/v1/inventory/{inventory_id}/reconcile`、`/inventory/lock/{lock_order_id}/reconcile` | 对账 |
 | `MergeInventory` / `RecycleInventory` | `POST /api/v1/inventory/{inventory_id}/merge`、`/recycle` | 合并、回收 |
-| `SetInventoryQuantity` | `POST /api/v1/inventory/{inventory_id}/quantity` | 商家改库存：收绝对值 `target_sq` + `expected_version`，先释放预锁与在途再写（见 [ADR-0007](docs/adr/0007-merchant-edit-inventory.md)） |
-| `CreateAutoLockPlan` / `ListAutoLockPlans` | `POST /api/v1/inventory/plans`、`GET /api/v1/auto-lock-plans` | 自动锁库存计划；列表是 **keyset 分页**（`page_size` 默认 100/上限 500、`page_token` 传 `next_page_token`，按创建序 `plan_id`），见 [ADR-0020](docs/adr/0020-list-pagination-keyset.md) |
+| `SetInventoryQuantity` | `PUT /api/v1/inventory/{inventory_id}/quantity` | 商家改库存：收绝对值 `target_sq` + `expected_version`，设绝对值 = 幂等替换子资源所以是 PUT，先释放预锁与在途再写（见 [ADR-0007](docs/adr/0007-merchant-edit-inventory.md)、[ADR-0019](docs/adr/0019-http-resource-shape.md)） |
+| `CreateAutoLockPlan` / `ListAutoLockPlans` | `POST /api/v1/auto-lock-plans`、`GET /api/v1/auto-lock-plans` | 自动锁库存计划；列表是 **keyset 分页**（`page_size` 默认 100/上限 500、`page_token` 传 `next_page_token`，按创建序 `plan_id`），见 [ADR-0020](docs/adr/0020-list-pagination-keyset.md) |
+
+动作段（`deduct`/`confirm`/`rollback`/`close`/`reclaim`/`handoff`/`merge`/`recycle`/`reconcile`/`rebuild`）
+**保持 POST + 动词**：它们表达状态迁移而不是资源替换，改 `PATCH` 只会让"这一步到底改了什么"更难看出来
+（对比见 [ADR-0019](docs/adr/0019-http-resource-shape.md)）。v0.0.18 把三条"读/设"改对了形状，旧形状
+（`POST /inventory/batch-get`、`POST .../quantity`、`POST /inventory/plans`）**直接下线、不留别名**：
+调用方都是本方系统、随版本一起发；留别名会让 OpenAPI 多出 3 个无法标 `deprecated` 的重复 operation。
 
 服务起来后自带可点的 Swagger：`http://127.0.0.1:8000/docs/swagger.html`（规范在 `/docs/openapi.json`，
 错误码目录在 `/docs/errors.md`）。这份规范是 `connect-openapi` 从 proto 注解生成的 **OpenAPI 3.1**（错误响应收在 `components.responses`
@@ -529,6 +535,12 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
   （旧版写死 `0.7.0`，一路漂到 v0.0.16）；`make check` 新增 `openapi3-parity`，直接拿 proto 当基线给文档打分。
   选型实测与代价见 [ADR-0005 修订节](docs/adr/0005-openapi-generated-from-proto.md) 与 [spike 报告](docs/spike-openapi-v3.md)。
 - [x] 明细分区的自动滚动（声明式 janitor：提前 3 个月预建、default 告警、超期 DETACH，见 [分区运维](docs/partitions.md)）
+- [x] HTTP 形状收口 + 列表分页（v0.0.18）：批量读改 `GET /api/v1/inventory?inventory_ids=…`、设库存改
+  `PUT .../quantity`、排期创建挪到 `/api/v1/auto-lock-plans`；`ListAutoLockPlans` 改 keyset（`page_size`/
+  `page_token`/`next_page_token`，按 `plan_id`）。旧形状直接下线、不留别名，见
+  [ADR-0019](docs/adr/0019-http-resource-shape.md)、[ADR-0020](docs/adr/0020-list-pagination-keyset.md)。
+- [ ] **可评估的下一项**：`/inventory/lock` → `/inventory/locks`（6 条路径一起动，本轮刻意没做，
+  见 ADR-0019"刻意不改的"）。
 
 ### 11.5 集群搬 slot 期间的可用性（已实测，做法写死）
 
@@ -652,6 +664,19 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
   内存与 load1、磁盘可用率、容器 CPU、working set vs 上限、CPU 被限流秒数）。
   验证：`go test -race ./...` 12 包全绿、冒烟 176 项全绿、`make check` 通过、compose/prometheus/看板
   JSON 均可解析且 job 目标与 compose 服务名对齐。**本机无 docker**，资源层未实跑抓数（见 11.6）。
+
+- `v0.0.18` — HTTP 形状收口 + 列表分页（[ADR-0019](docs/adr/0019-http-resource-shape.md)、[ADR-0020](docs/adr/0020-list-pagination-keyset.md)）。
+  ① 批量读从 `POST /inventory/batch-get` 改 `GET /api/v1/inventory?inventory_ids=1&inventory_ids=2`
+  （只读幂等是 GET；query 绑定只认重复 key，逗号/`[]` 形态实测 400；集合根与 `{inventory_id}` 段数不同不抢路由）。
+  ② 设库存从 `POST .../quantity` 改 `PUT`（设绝对值 = 幂等替换子资源）。
+  ③ 排期创建从 `/inventory/plans` 挪到 `/auto-lock-plans`，与列表资源名一致。
+  ④ 列表改 **keyset 分页**：`limit` 同号改名 `page_size`（0→默认 100、上限 500）、加 `page_token`/`next_page_token`，
+  排序键换成 `plan_id`——`next_run_at` 会被调度器认领立即前移且不唯一，当游标会跳行；token 契约 opaque、
+  实现是十进制 id（形状归 proto 正则 → `VALIDATOR(400)`，19 位溢出归 biz → `INVALID_ARGUMENT`）。
+  顺带删掉 `data` 层 `limit > 500` 的兜底（与 proto 注解构成第二处真相）与 `gen_error_doc.py` 描述归一的
+  递归漏点（query 参数 `items.description` 里的 `int64.gt = 0`）。
+  验证：`go test -race ./...` 全绿（新增分页游标与 token 用例）、`make check` 通过（17 path / 19 operation）、
+  OpenAPI 3.1 校验通过；**本机无 docker/PG/Redis**，冒烟脚本已改但未实跑。
 
 - `v0.0.17` — OpenAPI 换 **3.1**：生成器从 `protoc-gen-openapiv2` 换成 `connect-openapi`（v0.31.0），
   19 个操作的注解从 `openapiv2_operation` 搬到 gnostic 的 `(openapi.v3.operation)`，132 处

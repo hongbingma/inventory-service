@@ -252,17 +252,28 @@ def patch_openapi(items):
             del defs[dead]
 
     # ── 4) 描述里的机器约束归一 ──
+    # 要递归：query 里的 repeated int64 会写成 {schema: {type: array, items: {...}}}，
+    # "int64.gt = 0" 藏在 items 的 description 里（GET /api/v1/inventory 的 inventory_ids 就是）。
+    def clean_schema(sch):
+        if not isinstance(sch, dict):
+            return
+        if "description" in sch:
+            sch["description"] = clean_desc(sch["description"])
+        for key in ("items", "additionalProperties", "not"):
+            clean_schema(sch.get(key))
+        for sub in (sch.get("properties") or {}).values():
+            clean_schema(sub)
+
     for sch in defs.values():
-        for prop in (sch.get("properties") or {}).values():
-            if "description" in prop:
-                prop["description"] = clean_desc(prop["description"])
+        clean_schema(sch)
     for ops in spec.get("paths", {}).values():
         for op in ops.values():
             if not isinstance(op, dict):
                 continue
             for p in op.get("parameters", []):
                 if "description" in p:
-                    p["description"] = clean_desc(p.get("description"))
+                    p["description"] = clean_desc(p["description"])
+                clean_schema(p.get("schema"))
             for code, r in (op.get("responses") or {}).items():
                 if "$ref" not in r and "description" in r:
                     r["description"] = clean_desc(r["description"])

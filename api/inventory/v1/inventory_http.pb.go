@@ -206,11 +206,11 @@ func RegisterInventoryHTTPServer(s *http.Server, srv InventoryHTTPServer) {
 	r.Handle("POST", "/api/v1/inventory/lock/{lock_order_id}/buckets/rebuild", _Inventory_RebuildBuckets0_HTTP_Handler(srv))
 	r.Handle("POST", "/api/v1/inventory/lock/{lock_order_id}/reconcile", _Inventory_ReconcileLockOrder0_HTTP_Handler(srv))
 	r.Handle("POST", "/api/v1/inventory/{inventory_id}/reconcile", _Inventory_ReconcileInventory0_HTTP_Handler(srv))
-	r.Handle("POST", "/api/v1/inventory/plans", _Inventory_CreateAutoLockPlan0_HTTP_Handler(srv))
+	r.Handle("POST", "/api/v1/auto-lock-plans", _Inventory_CreateAutoLockPlan0_HTTP_Handler(srv))
 	r.Handle("POST", "/api/v1/inventory", _Inventory_AddInventory0_HTTP_Handler(srv))
 	r.Handle("POST", "/api/v1/inventory/batch", _Inventory_BatchAddInventory0_HTTP_Handler(srv))
-	r.Handle("POST", "/api/v1/inventory/batch-get", _Inventory_BatchGetInventory0_HTTP_Handler(srv))
-	r.Handle("POST", "/api/v1/inventory/{inventory_id}/quantity", _Inventory_SetInventoryQuantity0_HTTP_Handler(srv))
+	r.Handle("GET", "/api/v1/inventory", _Inventory_BatchGetInventory0_HTTP_Handler(srv))
+	r.Handle("PUT", "/api/v1/inventory/{inventory_id}/quantity", _Inventory_SetInventoryQuantity0_HTTP_Handler(srv))
 	r.Handle("POST", "/api/v1/inventory/{inventory_id}/merge", _Inventory_MergeInventory0_HTTP_Handler(srv))
 	r.Handle("POST", "/api/v1/inventory/{inventory_id}/recycle", _Inventory_RecycleInventory0_HTTP_Handler(srv))
 	r.Handle("GET", "/api/v1/auto-lock-plans", _Inventory_ListAutoLockPlans0_HTTP_Handler(srv))
@@ -506,7 +506,7 @@ func _Inventory_BatchAddInventory0_HTTP_Handler(srv InventoryHTTPServer) func(ct
 func _Inventory_BatchGetInventory0_HTTP_Handler(srv InventoryHTTPServer) func(ctx http.Context) error {
 	return func(ctx http.Context) error {
 		var in BatchGetInventoryRequest
-		if err := ctx.Bind(&in); err != nil {
+		if err := ctx.BindQuery(&in); err != nil {
 			return err
 		}
 		http.SetOperation(ctx, OperationInventoryBatchGetInventory)
@@ -823,15 +823,14 @@ func (c *InventoryHTTPClientImpl) BatchAddInventory(ctx context.Context, in *Bat
 // 批量查询（按 id）
 func (c *InventoryHTTPClientImpl) BatchGetInventory(ctx context.Context, in *BatchGetInventoryRequest, opts ...http.CallOption) (*BatchGetInventoryReply, error) {
 	var out BatchGetInventoryReply
-	pattern := "/api/v1/inventory/batch-get"
-	path := http.BuildPath(pattern, in)
+	pattern := "/api/v1/inventory"
+	path := http.BuildPath(pattern, in, http.WithQueryParams())
 	opts = append([]http.CallOption{
 		http.Accept("application/protojson"),
-		http.ContentType("application/protojson"),
 		http.Operation(OperationInventoryBatchGetInventory),
 		http.PathTemplate(pattern),
 	}, opts...)
-	err := c.cc.Invoke(ctx, "POST", path, in, &out, opts...)
+	err := c.cc.Invoke(ctx, "GET", path, nil, &out, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -890,7 +889,7 @@ func (c *InventoryHTTPClientImpl) Confirm(ctx context.Context, in *ConfirmReques
 // 建一条排期自动划拨（到点才建锁单，不提前冻结额度）
 func (c *InventoryHTTPClientImpl) CreateAutoLockPlan(ctx context.Context, in *CreateAutoLockPlanRequest, opts ...http.CallOption) (*CreateAutoLockPlanReply, error) {
 	var out CreateAutoLockPlanReply
-	pattern := "/api/v1/inventory/plans"
+	pattern := "/api/v1/auto-lock-plans"
 	path := http.BuildPath(pattern, in)
 	opts = append([]http.CallOption{
 		http.Accept("application/protojson"),
@@ -1215,7 +1214,7 @@ func (c *InventoryHTTPClientImpl) SetInventoryQuantity(ctx context.Context, in *
 		http.Operation(OperationInventorySetInventoryQuantity),
 		http.PathTemplate(pattern),
 	}, opts...)
-	err := c.cc.Invoke(ctx, "POST", path, in, &out, opts...)
+	err := c.cc.Invoke(ctx, "PUT", path, in, &out, opts...)
 	if err != nil {
 		return nil, err
 	}

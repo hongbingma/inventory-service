@@ -3153,7 +3153,7 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\x0fSetQuantityMode\x12!\n" +
 	"\x1dSET_QUANTITY_MODE_UNSPECIFIED\x10\x00\x12\x1c\n" +
 	"\x18SET_QUANTITY_MODE_DIRECT\x10\x01\x12%\n" +
-	"!SET_QUANTITY_MODE_SETTLE_THEN_SET\x10\x022\xe4N\n" +
+	"!SET_QUANTITY_MODE_SETTLE_THEN_SET\x10\x022\xd7N\n" +
 	"\tInventory\x12\xc0\x04\n" +
 	"\x06Deduct\x12\x1b.inventory.v1.DeductRequest\x1a\x19.inventory.v1.DeductReply\"\xfd\x03\xbaG\xd6\x03\n" +
 	"\x06扣减2x\n" +
@@ -3358,7 +3358,7 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\x03500\x12#\x12!\n" +
 	"\x1f#/components/responses/Internal\x124\n" +
 	"\x03503\x12-\x12+\n" +
-	")#/components/responses/ServiceUnavailable\x82\xd3\xe4\x93\x02\x1c:\x01*\"\x17/api/v1/inventory/plans\x12\xcb\x04\n" +
+	")#/components/responses/ServiceUnavailable\x82\xd3\xe4\x93\x02\x1c:\x01*\"\x17/api/v1/auto-lock-plans\x12\xcb\x04\n" +
 	"\fAddInventory\x12!.inventory.v1.AddInventoryRequest\x1a\x1f.inventory.v1.AddInventoryReply\"\xf6\x03\xbaG\xd6\x03\n" +
 	"\x06库存2x\n" +
 	"v\n" +
@@ -3396,8 +3396,8 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\x03500\x12#\x12!\n" +
 	"\x1f#/components/responses/Internal\x124\n" +
 	"\x03503\x12-\x12+\n" +
-	")#/components/responses/ServiceUnavailable\x82\xd3\xe4\x93\x02\x1c:\x01*\"\x17/api/v1/inventory/batch\x12\xea\x03\n" +
-	"\x11BatchGetInventory\x12&.inventory.v1.BatchGetInventoryRequest\x1a$.inventory.v1.BatchGetInventoryReply\"\x86\x03\xbaG\xdc\x02\n" +
+	")#/components/responses/ServiceUnavailable\x82\xd3\xe4\x93\x02\x1c:\x01*\"\x17/api/v1/inventory/batch\x12\xdd\x03\n" +
+	"\x11BatchGetInventory\x12&.inventory.v1.BatchGetInventoryRequest\x1a$.inventory.v1.BatchGetInventoryReply\"\xf9\x02\xbaG\xdc\x02\n" +
 	"\x06库存B\xd1\x02\x12,\n" +
 	"\x03400\x12%\x12#\n" +
 	"!#/components/responses/BadRequest\x12*\n" +
@@ -3412,7 +3412,7 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\x03500\x12#\x12!\n" +
 	"\x1f#/components/responses/Internal\x124\n" +
 	"\x03503\x12-\x12+\n" +
-	")#/components/responses/ServiceUnavailable\x82\xd3\xe4\x93\x02 :\x01*\"\x1b/api/v1/inventory/batch-get\x12\xc5\x04\n" +
+	")#/components/responses/ServiceUnavailable\x82\xd3\xe4\x93\x02\x13\x12\x11/api/v1/inventory\x12\xc5\x04\n" +
 	"\x14SetInventoryQuantity\x12).inventory.v1.SetInventoryQuantityRequest\x1a'.inventory.v1.SetInventoryQuantityReply\"\xd8\x03\xbaG\xa0\x03\n" +
 	"\x06库存2x\n" +
 	"v\n" +
@@ -3429,7 +3429,7 @@ const file_inventory_v1_inventory_proto_rawDesc = "" +
 	"\x03500\x12#\x12!\n" +
 	"\x1f#/components/responses/Internal\x124\n" +
 	"\x03503\x12-\x12+\n" +
-	")#/components/responses/ServiceUnavailable\x82\xd3\xe4\x93\x02.:\x01*\")/api/v1/inventory/{inventory_id}/quantity\x12\xe9\x03\n" +
+	")#/components/responses/ServiceUnavailable\x82\xd3\xe4\x93\x02.:\x01*\x1a)/api/v1/inventory/{inventory_id}/quantity\x12\xe9\x03\n" +
 	"\x0eMergeInventory\x12#.inventory.v1.MergeInventoryRequest\x1a!.inventory.v1.MergeInventoryReply\"\x8e\x03\xbaG\xdc\x02\n" +
 	"\x06运营B\xd1\x02\x12,\n" +
 	"\x03400\x12%\x12#\n" +

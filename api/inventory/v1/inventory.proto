@@ -447,8 +447,12 @@ service Inventory {
   //
   // 建一条排期自动划拨（到点才建锁单，不提前冻结额度）
   rpc CreateAutoLockPlan(CreateAutoLockPlanRequest) returns (CreateAutoLockPlanReply) {
+    // 资源名与 ListAutoLockPlans 一致：排期不挂在某条 inventory 下（它有 enabled / interval
+    // 的独立生命周期），所以是 /api/v1/auto-lock-plans 的集合本身。
+    // 旧路径 /api/v1/inventory/plans 直接下线、不留别名：调用方全部是本方系统，随版本一起发；
+    // 留别名会让 OpenAPI 多出重复 operation（3.x 没有 path 级 deprecated，弃用期不可观测）。
     option (google.api.http) = {
-      post: "/api/v1/inventory/plans"
+      post: "/api/v1/auto-lock-plans"
       body: "*"
     };
     option (openapi.v3.operation) = {
@@ -548,9 +552,20 @@ service Inventory {
   //
   // 批量查询（按 id）
   rpc BatchGetInventory(BatchGetInventoryRequest) returns (BatchGetInventoryReply) {
+    // 只读、幂等、无副作用 —— 是 GET。查询条件走集合根的 query：GET /api/v1/inventory?inventory_ids=1&inventory_ids=2。
+    // 集合根与 GET /api/v1/inventory/{inventory_id} 段数不同，不会互相抢路由（对比：plans 挂在
+    // /inventory 下时会被 {inventory_id} 吃掉并 400 CODEC）。
+    //
+    // ⚠ 编码形态只能是**重复 key**（?inventory_ids=1&inventory_ids=2）。kratos 的 GET 绑定是
+    // BindQuery → go-playground/form，实测逗号形态（?inventory_ids=1,2）和 [] 形态都会 400。
+    //
+    // URL 预算：上限 200 个 int64，19 位极端 id 时约 6.8KB（常见 12 位约 5.4KB）。
+    // 经网关/nginx 时确认 URL（request line）上限 ≥ 8KB；若网关更小，把 max_items 降到 100
+    // （约 3.4KB）即可，只改注解这一行。
+    //
+    // 旧路径 POST /api/v1/inventory/batch-get 直接下线，不留别名。
     option (google.api.http) = {
-      post: "/api/v1/inventory/batch-get"
-      body: "*"
+      get: "/api/v1/inventory"
     };
     option (openapi.v3.operation) = {
       tags: "库存"
@@ -597,8 +612,12 @@ service Inventory {
   // 或等到它结算完，再设值。等价地：不要用"当前 sq + 期望增量"去算 target_sq，
   // 那是把在途算了两遍的另一种写法（本服务已删掉 AdjustInventory 就是因为这个）。
   rpc SetInventoryQuantity(SetInventoryQuantityRequest) returns (SetInventoryQuantityReply) {
+    // 语义是"把可售量整体设成 target_sq"，即幂等替换一个子资源 —— 所以是 PUT。
+    // POST 表达的是"创建/追加"，用在这里名不正；幂等实际由 expected_version 的 CAS
+    // 与 x-request-no 保证，PUT 只是把"可重放"这件事在协议上说清楚。
+    // 旧的 POST 同路径直接下线：留"同路径两种方法"会让每个调用方都得猜哪一个才是真的。
     option (google.api.http) = {
-      post: "/api/v1/inventory/{inventory_id}/quantity"
+      put: "/api/v1/inventory/{inventory_id}/quantity"
       body: "*"
     };
     option (openapi.v3.operation) = {
