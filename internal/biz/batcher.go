@@ -19,12 +19,19 @@ import (
 // 为什么可以合并：每个请求的幂等与账都在自己那一行里，批只是"写盘的方式"变了；
 // 批内某条冲突（重放/参数不一致）只影响它自己，不连坐整批。
 //
-// 代价：多一个 window 的固定延迟（默认 3ms），所以默认关闭（batch_size < 2）。
+// 代价是"攒批才有的延迟"：**队列里还有别人在等**时才等一个 window（默认 3ms），
+// 队列空就直接落账 —— 否则低并发下每笔请求白等 3ms，把吞吐钉死在一个与并发无关的值上
+// （实测同一台 2 核机：batch=64/并发 5 只有 1031 QPS，batch=2 反而 1914；差的就是这 3ms）。
 type BatchWriter struct {
 	u       *Usecase
 	size    int
 	window  time.Duration
 	timeout time.Duration
+	// win / winMin / target 是自适应窗口的三个状态（见 run() 里的解释）：
+	// 窗口从 winMin 起，按"上一批攒到了几行"反馈调节，天花板是配置的 window。
+	win    time.Duration
+	winMin time.Duration
+	target int
 
 	in chan *batchItem
 	// bar 是"屏障"通道：塞进去一个 ack，run 循环会先把手里的批写完、
@@ -53,8 +60,19 @@ func newBatchWriter(u *Usecase, size int, window time.Duration) *BatchWriter {
 	if window <= 0 {
 		window = 3 * time.Millisecond
 	}
+	// target：一批"攒够多少行"才算没白等。它不是 size（size 是上限，可能配到 256，
+	// 而实际并发只够攒 5 行）；16 是"提交成本 vs 延迟"的折中：25 行/批时提交已摊薄到 0.04 次/请求。
+	target := 16
+	if target > size {
+		target = size
+	}
+	winMin := window / 16
+	if winMin > 200*time.Microsecond || winMin <= 0 {
+		winMin = 200 * time.Microsecond
+	}
 	b := &BatchWriter{
 		u: u, size: size, window: window, timeout: 5 * time.Second,
+		win: winMin, winMin: winMin, target: target,
 		in: make(chan *batchItem, size*4), bar: make(chan chan struct{}), quit: make(chan struct{}),
 	}
 	b.wg.Add(1)
@@ -120,7 +138,7 @@ func (b *BatchWriter) Stop() {
 func (b *BatchWriter) run() {
 	defer b.wg.Done()
 	batch := make([]*batchItem, 0, b.size)
-	timer := time.NewTimer(b.window)
+	timer := time.NewTimer(b.win)
 	if !timer.Stop() {
 		<-timer.C
 	}
@@ -155,11 +173,38 @@ func (b *BatchWriter) run() {
 				continue
 			}
 			if len(batch) == 1 {
-				timer.Reset(b.window)
+				// 队列里没有别人在等（串行调用）时，等一个窗口是纯损失：批攒不起来，
+				// 只让这一笔白睡。这是"真空闲"的快路径 —— 注意并发 5 时它几乎不触发
+				// （队列总是有货），真正的调节在下面的反馈里。
+				//
+				// len(b.in) 只是启发式快照（并发下随时会变），只决定"要不要等"，
+				// 不影响正确性：早落账、晚落账都是同一批原子写。
+				if len(b.in) == 0 {
+					b.flush(batch)
+					batch = batch[:0]
+					continue
+				}
+				timer.Reset(b.win)
 			}
 		case <-timer.C:
+			// 反馈调节窗口：目标是"一批攒到 target 行"。
+			//
+			// 攒到了 → 说明等待换来了合批，窗口可以再放大（上限是配置的 window）；
+			// 攒不到 → 到达率撑不起这么大的窗口，每笔都在白等，窗口减半（下限 winMin）。
+			//
+			// 为什么必须这样：同一台 2 核机实测 batch=64/并发 5 = 1031 QPS，
+			// 而 batch=2（逐笔提交）= 1914 —— 固定 3ms 窗口在低并发下把吞吐砍半，
+			// 攒起来的批还只有 5 行。窗口跟着到达率走，两种并发才都能拿到好结果。
+			n := len(batch)
 			b.flush(batch)
 			batch = batch[:0]
+			if n >= b.target {
+				if b.win *= 2; b.win > b.window {
+					b.win = b.window
+				}
+			} else if b.win /= 2; b.win < b.winMin {
+				b.win = b.winMin
+			}
 		}
 	}
 }
