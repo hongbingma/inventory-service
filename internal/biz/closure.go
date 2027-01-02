@@ -212,12 +212,10 @@ func (u *Usecase) Handoff(ctx context.Context, in HandoffInput) (HandoffResult, 
 		return HandoffResult{}, ErrNotFound
 	}
 
-	// 新单的分桶计划按"剩余额度"派生：旧单的桶数没有参考价值（量已经变了）
-	carry := from.OpenCredit()
-	if carry <= 0 {
-		carry = 1 // 只为满足 ck_lock_order_qty；实际不会建桶
-	}
-	plan := bucketPlan(carry, in.BucketSize)
+	// 新单的分桶计划**不能**在这里算：交接量到事务里 settle 完、并按桶余钳制之后才定，
+	// 提前用 from.OpenCredit() 算会拿到一个偏大的量，于是新单 lock_quantity=carry、
+	// 桶却按更大的 caps 建 —— 多出来的额度卖出去会在结算时撞 lq 不足（结算失败 = 少卖）。
+	// 计划在 handoffOnce 里按最终 carry 派生，这里只在事务返回后用同一个函数复算一次建桶。
 
 	// 交接和回收是同一类风险：搬走"没卖出去"的额度，如果有在途还没落账，
 	// 它们结算时会撞上终态被拒收（少卖）。所以同样以在途计数为判据。
@@ -229,13 +227,16 @@ func (u *Usecase) Handoff(ctx context.Context, in HandoffInput) (HandoffResult, 
 	}
 
 	res, err := retry(ctx, func() (HandoffResult, error) {
-		return u.handoffOnce(ctx, in, plan, drained)
+		return u.handoffOnce(ctx, in, drained)
 	})
 	if err != nil {
 		return HandoffResult{}, err
 	}
 
 	if u.buckets != nil && res.ToLockOrderID > 0 && res.Carried > 0 {
+		// 用事务里定的同一套参数复算 caps（bucketPlan 是纯函数，同输入必得同输出）。
+		// 重放时用新单自己的 bucket_size，避免调用方换了参数就建出尺寸不一致的桶。
+		plan := bucketPlan(res.Carried, res.BucketSize)
 		// 交接只搬额度、不动 sq/lq 总和，所以新单的 db 可卖量快照就是当前 sq-lq。
 		inv, ierr := u.inv.GetInventory(ctx, from.InventoryID)
 		if ierr != nil {
@@ -254,7 +255,7 @@ func (u *Usecase) Handoff(ctx context.Context, in HandoffInput) (HandoffResult, 
 	return res, nil
 }
 
-func (u *Usecase) handoffOnce(ctx context.Context, in HandoffInput, plan bucketPlanResult, drained bool) (HandoffResult, error) {
+func (u *Usecase) handoffOnce(ctx context.Context, in HandoffInput, drained bool) (HandoffResult, error) {
 	var out HandoffResult
 	err := u.tx.InTx(ctx, func(ctx context.Context) error {
 		// 与 reclaim 同一把意图锁：交接和回收是同一类"搬走没卖出去的额度"的动作，
@@ -268,7 +269,7 @@ func (u *Usecase) handoffOnce(ctx context.Context, in HandoffInput, plan bucketP
 		if err != nil {
 			return err
 		}
-		out = HandoffResult{FromLockOrderID: in.LockOrderID, BucketCount: plan.count, BucketSize: plan.size}
+		out = HandoffResult{FromLockOrderID: in.LockOrderID}
 
 		if lo.Status == StatusReclaimed {
 			// 重放：按 request_no 找回上次建的新单
@@ -280,6 +281,7 @@ func (u *Usecase) handoffOnce(ctx context.Context, in HandoffInput, plan bucketP
 				return ErrInvalidState // 已回收且没有对应的新单，不能再交接
 			}
 			out.ToLockOrderID, out.Carried, out.Replayed = to.ID, to.LockQuantity, true
+			out.BucketCount, out.BucketSize = to.BucketCount, to.BucketSize
 			return nil
 		}
 		if err := notReady(lo, drained); err != nil {
@@ -292,16 +294,25 @@ func (u *Usecase) handoffOnce(ctx context.Context, in HandoffInput, plan bucketP
 			return err
 		}
 		carry := lo.LockQuantity - settled
-		// 同一把自保（见 reclaimOnce 的注释）：没确认排空时，交接量不能超过桶里真正还剩的，
-		// 否则漏账的那几笔会跟着额度搬到新单上，变成凭空多出来的可卖量。
-		if !drained && u.buckets != nil {
-			if remaining, rerr := u.buckets.Remaining(ctx, lo.ID, lo.BucketCount); rerr != nil {
+		// 和 reclaimOnce 同一把自保，而且同样**不能**看 drained（ADR-0017）：
+		// 在途计数自己有 TTL，过期后 drained=true，钳制会被整段跳过 —— 于是
+		// "桶已扣、明细未落"的那几笔跟着额度搬到新单上，凭空多出一块可卖量。
+		// 交接的后果比回收更重：回收只是少卖，交接是把漏账搬到一张新单上继续卖。
+		if u.buckets != nil && lo.BucketCount > 0 {
+			remaining, missing, rerr := u.buckets.RemainingDetail(ctx, lo.ID, lo.BucketCount)
+			switch {
+			case rerr != nil:
 				slog.WarnContext(ctx, "handoff: read bucket remainder failed, carrying nothing",
 					"err", rerr, "lock_order_id", in.LockOrderID)
 				carry = 0
-			} else if remaining < carry {
+			case missing == int(lo.BucketCount):
+				// 桶键一把都不在：key_ttl 到期、这期间没人卖过 → 账面就是真余额。
+				slog.WarnContext(ctx, "handoff: all bucket keys missing, trusting ledger balance",
+					"lock_order_id", in.LockOrderID, "buckets", lo.BucketCount, "planned", carry)
+			case remaining < carry:
 				slog.WarnContext(ctx, "handoff: clamping carry by bucket remainder",
-					"lock_order_id", in.LockOrderID, "planned", carry, "remaining", remaining)
+					"lock_order_id", in.LockOrderID, "planned", carry, "remaining", remaining,
+					"missing", missing, "locked", lo.LockQuantity, "settled", settled)
 				carry = remaining
 			}
 		}
@@ -311,6 +322,9 @@ func (u *Usecase) handoffOnce(ctx context.Context, in HandoffInput, plan bucketP
 			}
 			return nil
 		}
+		// 计划按**最终** carry 派生：这样新单的 lock_quantity 与桶余总量必然相等，
+		// 不会出现"锁单写着 15、桶里却按 20 建的"。
+		plan := bucketPlan(carry, in.BucketSize)
 		toID, err := u.lo.CreateLockOrder(ctx, in.RequestNo, lo.InventoryID, carry, plan.count, plan.size)
 		if err != nil {
 			return err
@@ -319,6 +333,7 @@ func (u *Usecase) handoffOnce(ctx context.Context, in HandoffInput, plan bucketP
 			return err
 		}
 		out.ToLockOrderID, out.Carried = toID, carry
+		out.BucketCount, out.BucketSize = plan.count, plan.size
 		return nil
 	})
 	return out, err

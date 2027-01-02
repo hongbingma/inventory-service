@@ -128,3 +128,86 @@ func TestHandoffRefusesWhileInflight(t *testing.T) {
 		t.Fatalf("在途未排空时交接应当返回 NotReadyError，实际 %v", err)
 	}
 }
+
+// TestHandoffClampsCarryAfterInflightCounterExpired：在途计数**已经过期**时的钳制。
+//
+// 与回收是同一个洞（ADR-0017），但后果更重：回收最多把漏账的额度退回可售区（超卖，
+// 至少还在原位）；交接是把漏账的额度搬到一张**新单**上继续卖 —— 旧单被清、新单凭空多量，
+// 两边的账同时对不上，事后连"哪张单多了"都查不出来。
+//
+// 事实依据只能是桶余：桶里剩 15，最多只能搬 15。
+func TestHandoffClampsCarryAfterInflightCounterExpired(t *testing.T) {
+	uc, rdb, pool := drainHarness(t)
+	ctx := context.Background()
+
+	_, _, from := seed(t, uc, 100, 20)
+	takeFromBucket(t, rdb, from, 5) // 5 笔"桶已扣、明细未落"，且再也不会落账
+	// 关键：不留 :if 键（等价于崩溃后过了 inflight_ttl）。drainBuckets 会读到 0、判"已排空"。
+	if err := rdb.Del(ctx, inflightKeyOf(from)).Err(); err != nil {
+		t.Fatalf("清在途计数: %v", err)
+	}
+	if _, err := uc.Close(ctx, biz.CloseInput{LockOrderID: from, HoldForHandoff: true}); err != nil {
+		t.Fatalf("关桶失败: %v", err)
+	}
+
+	out, err := uc.Handoff(ctx, biz.HandoffInput{
+		LockOrderID: from, RequestNo: "ho-exp-" + strconv.FormatInt(from, 10), BucketSize: 10,
+	})
+	if err != nil {
+		t.Fatalf("交接失败: %v", err)
+	}
+	if out.Carried != 15 {
+		t.Fatalf("交接量 = %d，want 15（桶里只剩 15；计数已过期也必须按桶余钳制，否则 5 件漏账被搬到新单）", out.Carried)
+	}
+	var newLock int64
+	if err := pool.QueryRow(ctx,
+		`select lock_quantity from lock_order where lock_order_id = $1`, out.ToLockOrderID).Scan(&newLock); err != nil {
+		t.Fatalf("查新单失败: %v", err)
+	}
+	if newLock != 15 {
+		t.Fatalf("新单 lock_quantity = %d，want 15", newLock)
+	}
+	if rem, err := uc.BucketRemaining(ctx, out.ToLockOrderID); err != nil || rem != 15 {
+		t.Fatalf("新单桶余 = %d (err=%v)，want 15", rem, err)
+	}
+}
+
+// TestHandoffBucketsMatchLockQuantity：新单的桶余总量必须等于它的 lock_quantity。
+//
+// 这条钉的是"分桶计划算得太早"：旧实现用事务外的 from.OpenCredit() 算 caps，
+// 而真正的交接量要等事务里 settle 完（+ 桶余钳制）才定。只要 settle 又搬进来几笔，
+// caps 的和就会大于新单的 lock_quantity —— 多出来的额度卖出去，结算时撞 lq 不足，
+// 表现为"卖成功了但记账失败"（少卖，且难查）。
+func TestHandoffBucketsMatchLockQuantity(t *testing.T) {
+	uc, _, pool := drainHarness(t)
+	ctx := context.Background()
+
+	sku, _, from := seed(t, uc, 100, 20)
+	// 卖掉 5 笔但**不结算**：让"事务外看到的 OpenCredit"与"事务内 settle 完的余额"不一致。
+	deduct(t, uc, sku, 5, "ho-plan-1")
+	if _, err := uc.Close(ctx, biz.CloseInput{LockOrderID: from, HoldForHandoff: true}); err != nil {
+		t.Fatalf("关桶失败: %v", err)
+	}
+
+	out, err := uc.Handoff(ctx, biz.HandoffInput{
+		LockOrderID: from, RequestNo: "ho-plan-" + strconv.FormatInt(from, 10), BucketSize: 10,
+	})
+	if err != nil {
+		t.Fatalf("交接失败: %v", err)
+	}
+	if out.Carried != 15 {
+		t.Fatalf("交接量 = %d，want 15", out.Carried)
+	}
+	var newLock int64
+	if err := pool.QueryRow(ctx,
+		`select lock_quantity from lock_order where lock_order_id = $1`, out.ToLockOrderID).Scan(&newLock); err != nil {
+		t.Fatalf("查新单失败: %v", err)
+	}
+	rem, err := uc.BucketRemaining(ctx, out.ToLockOrderID)
+	if err != nil {
+		t.Fatalf("读新单桶余失败: %v", err)
+	}
+	if rem != newLock {
+		t.Fatalf("新单桶余 %d ≠ lock_quantity %d：多出来的额度卖出去会在结算时撞 lq 不足", rem, newLock)
+	}
+}
