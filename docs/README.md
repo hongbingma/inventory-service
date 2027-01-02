@@ -6,7 +6,7 @@
 | --- | --- | --- | --- |
 | 1. 契约 | [`api/inventory/v1/inventory.proto`](../api/inventory/v1/inventory.proto)、[`errors.proto`](../api/inventory/v1/errors.proto) | 人手写 | 字段名、状态码、reason、RPC 是否存在 |
 | 2. 生成物 | [`docs/openapi.json`](openapi.json)、[`docs/errors.md`](errors.md) | `protoc` / 脚本生成 | 对接方读接口、错误语义 |
-| 3. 手写说明 | 本目录剩余文件（观测 / 分区 / 压测 / ADR） | 人手写 | 想弄明白"为什么这么设计""出事怎么办" |
+| 3. 手写说明 | 本目录剩余文件（观测 / 分区 / 容量 / 压测 / ADR） | 人手写 | 想弄明白"为什么这么设计""出事怎么办" |
 | 4. 代码注释 | `internal/**` | 人手写 | 具体某一行为什么这么写 |
 
 **第 2 层不要手改**：`openapi.json` 由 `connect-openapi` 从 proto 注解生成（OpenAPI 3.1），`errors.md` 由脚本生成。
@@ -25,6 +25,7 @@
 | --- | --- | --- |
 | [observability.md](observability.md) | 指标/链路/日志的选型与落地、PromQL / LogQL / TraceQL 示例、失败日志字段与脱敏规则、Grafana 看板 | 排查线上问题、加指标、改日志字段 |
 | [partitions.md](partitions.md) | 月分区为什么用声明式 janitor、时区偏移陷阱、`_default` 告警处置、归档流程 | 分区告警、明细表膨胀、改 `app.partition` |
+| [capacity.md](capacity.md) | **容量实测**：`batch_size × 并发` 矩阵（改前/改后）、每请求成本结构（`SELECT`/`INSERT`/`COMMIT`/Redis 命令次数）、CPU 归属与「0.3 核 / 1k QPS」模型、自适应窗口的行为与判据、下一轮缺口 | 定容量、调 `batch_size`、判断瓶颈在 PG 还是 Redis、解释「为什么 1.4k 封顶是假的」 |
 | [loadtest.md](loadtest.md) | 压测口径（load / soak）、参数表、怎么读报告、容器排障、同机两组数字对比 | 改性能、做容量评估、压测结果对不上 |
 | [errors.md](errors.md) | 错误码目录 + metadata 约定（**生成物**） | 对接方写重试策略 |
 | [openapi.json](openapi.json) | OpenAPI 3.1 规范（**生成物**，源在 proto 注解里；3.1 才有 `components.responses` 复用） | 导 Postman/Apifox、生成客户端 |
@@ -95,5 +96,6 @@ errors.proto ──protoc──▶ errors.pb.go ──gen_error_doc.py──┬�
 | 排查一次 500 | [observability.md](observability.md) 的"失败日志字段" → 用 `trace_id` 跳 Tempo |
 | 加一个后台循环 | [adr/0001](adr/0001-layering-and-transaction.md) + `internal/biz` 现有的 loop（`BeforeStop` 挂载） |
 | 明细表太大 / 分区告警 | [partitions.md](partitions.md) |
-| 压测数字对不上 | [loadtest.md](loadtest.md) 的"压测前必看的两件事" |
+| 压测数字对不上 | [loadtest.md](loadtest.md) 的"压测前必看的两件事"；先确认 `batch_size` 不是 2（[capacity.md](capacity.md)） |
+| 要定容量 / 调 `batch_size` | [capacity.md](capacity.md)：矩阵、成本结构、拐点判据 |
 | 加一个 Python 脚本 | [scripts/README.md](../scripts/README.md) |

@@ -11,6 +11,15 @@
 | [gen_error_doc.py](gen_error_doc.py) | proto → 文档 | `make errors`、`make check` | `docs/errors.md` 整篇；`openapi.json` 的 `ErrorReason` 短名、每个操作的"可能错误码"、info 里的错误语义表与 `info.version`、`default` 响应改指 `Error`、buf.validate 约束行归一 |
 | [openapi3_parity.py](openapi3_parity.py) | 文档 × proto → 结论 | `make openapi3-parity`（在 `make check` 里）、选型对照 | 文档是否真是 3.1、路径集合与幂等头集合是否等于 proto、`Error` 是否可复用、4xx/5xx 是否全部 `$ref`、`int64` 是否保留 `format` |
 
+还有一个**测量类**脚本，它不产出提交物、也不进 CI，但结论要能自己重跑出来：
+
+| 脚本 | 干什么 | 被谁用 | 产出什么 |
+| --- | --- | --- | --- |
+| [capacity-matrix.sh](capacity-matrix.sh) | 改 `batch_size` → 重启服务 → 抓 `/metrics` 前后差 → 压一轮 | 手动（`BATCHES` / `CONCS` 可覆盖） | 每格的 `QPS / mean / p50 / p99` 与**每请求**的 `SELECT`、`INSERT`、`COMMIT`、Redis 命令次数、等连接时间；口径与读数见 [docs/capacity.md](../docs/capacity.md) |
+
+它依赖一个**已经在跑的服务**（脚本只负责改配置重启）和 `bin/loadtest`，因此不进 `make check`：
+先在压测配置下起服务（`make run-bench`）与 `make` 一起准备二进制，再跑它。
+
 两个脚本都**只用标准库**（`json` / `re` / `pathlib`），跑起来不需要 pip：CI 与本地环境一致，
 不会出现"CI 里少装一个包"的偶发失败。（`openapi3_parity.py` 只在**读 yaml 产物**——即跑选型对照
 `--matrix` 读 gnostic 的 `openapi.yaml` 时——才需要 `pyyaml`；`make openapi3-parity` 读的是 json，用不到。）
