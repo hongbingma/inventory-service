@@ -1053,6 +1053,18 @@ service Inventory {
   //
   // 之后被拒的"Redis 已扣、DB 未落"的请求会拿到 503 BUCKET_CLOSED 并用同键重试走 DB 路径 ——
   // 那些额度已经从桶里扣掉且不会被放回，安全方向是"少卖"，不会超卖。
+  //
+  // **调用方约束（会改变结果，不是建议）：先结清、再设值。**
+  //
+  // target_sq 的口径是"我总共想要多少件可售"，服务端替调用方把在途折进去：
+  // 收口路径写库的值是 `sq = max(0, target - 本轮结算量)`，直改路径写 `target`
+  // （在途之后再被结算扣掉），两条路都落到"编辑后可售 = target - 在途"。
+  //
+  // 但**编辑这一刻还没被结算的那部分**，服务端只能折进"本轮结算量"里；如果调用方在编辑之后
+  // 又让那笔在途结算了，它会再从 sq 里减一次 —— 商家看到"设 10、卖 1、剩 8"而不是 9。
+  // 所以下单与编辑同一个 SKU 的编排里必须先显式结算（POST /api/v1/inventory/{id}/merge）
+  // 或等到它结算完，再设值。等价地：不要用"当前 sq + 期望增量"去算 target_sq，
+  // 那是把在途算了两遍的另一种写法（本服务已删掉 AdjustInventory 就是因为这个）。
   rpc SetInventoryQuantity(SetInventoryQuantityRequest) returns (SetInventoryQuantityReply) {
     option (google.api.http) = {
       post: "/api/v1/inventory/{inventory_id}/quantity"
@@ -1579,6 +1591,10 @@ message BatchGetInventoryReply {
 message SetInventoryQuantityRequest {
   int64 inventory_id = 1 [(buf.validate.field).int64.gt = 0];
   // 只允许改这一个量。预锁、在途明细由服务端自己清，调用方不用（也不该）知道。
+  //
+  // 口径是"含已卖出的总量"（不是"再加多少"）：给 10 就是"编辑后可售 10"，
+  // 已经在途的那些由服务端折掉。前提是调用方**先结清、再设值** —— 见 SetInventoryQuantity
+  // 的调用方约束；在途还压着就设值，随后那次结算会把 sq 再减一次。
   int64 target_sq = 2 [(buf.validate.field).int64 = {gte: 0, lte: 1000000000}];
   // 读到的 version；0 = 不做 CAS（人工应急）。非 0 且对不上 -> 409 STALE_VERSION。
   int64 expected_version = 3 [(buf.validate.field).int64 = {gte: 0, lte: 1099511627776}];

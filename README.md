@@ -514,10 +514,15 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
 
 ### 11.4 工程
 
-- [ ] 编辑库存的调用方约束要写进契约：编辑给的是绝对值 `sq = max(0, target - 本轮结算量)`，
+- [x] 编辑库存的调用方约束写进契约（v0.0.16）：编辑给的是绝对值 `sq = max(0, target - 本轮结算量)`，
   所以调用方必须"先结清、再设值"——若还有扣减压在 `lq` 里没结算，编辑后再结算会把 `sq` 再减一次
-  （商家看到"设 10、卖 1、剩 8"）。这句话目前只在冒烟注释里，要进 `SetInventoryQuantity` 的 proto 注释与 ADR-0007。
-- [ ] 观测补齐容器/宿主资源层（cAdvisor + node_exporter）
+  （商家看到"设 10、卖 1、剩 8"）。已写进 `SetInventoryQuantity` 的 RPC 注释与 `target_sq` 字段注释
+  （随 `make proto` 进 OpenAPI），并在 [ADR-0007](docs/adr/0007-merchant-edit-inventory.md) 补了
+  "补（v0.0.16）：调用方约束"一节，说明为什么这条服务端强制不了。
+- [x] 观测补齐容器/宿主资源层（v0.0.16）：compose 加 `node-exporter`（宿主内核）与 `cAdvisor`
+  （每容器 cgroup，`--docker_only` + 只留 compose 的 project/service 两个 label），Prometheus 加
+  `node` / `cadvisor` 两个 job（带 `layer` 标签），看板加"资源层"分区 6 个面板（宿主 CPU/内存+load/磁盘、
+  容器 CPU/内存 working set vs 上限/被限流秒数）。分工与查询见 [可观测性 §9](docs/observability.md)。
 - [x] 明细分区的自动滚动（声明式 janitor：提前 3 个月预建、default 告警、超期 DETACH，见 [分区运维](docs/partitions.md)）
 
 ### 11.5 集群搬 slot 期间的可用性（已实测，做法写死）
@@ -540,6 +545,23 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
 - [ ] 已知代价，不打算消除：**热门 slot 不要在线上搬**。家族键数量 ≈ 桶数 + `QPS × marker_ttl`，
   实测 `MIGRATE` 约 0.93ms/把，按 `10k TPS × 300s` 估 300 万标记键 → 单槽约 45 分钟全停。
   要搬就先收口（close + 新锁单），让旧族标记随 `marker_ttl` 自然消失。
+
+### 11.6 资源层：为什么两个都要（以及本轮验证上限）
+
+`node-exporter` 与 `cAdvisor` 不是二选一：前者读内核（`/proc`、`/sys`、`/proc/diskstats`），
+后者读 cgroup。所以只有 node 时看不到"这个容器被限流了"，只有 cAdvisor 时看不到"磁盘快满了 /
+宿主被别人吃满"。分层的完整叙述在 [可观测性 §9](docs/observability.md)。
+
+本地这套 compose 里两者的口径是：`node-exporter` 用 `--path.rootfs=/host` + `pid: host` 读宿主，
+`cAdvisor` 用 `--docker_only=true`（不刮宿主 systemd slice）+ `--store_container_labels=false` 加白名单
+（只留 `com.docker.compose.project` / `com.docker.compose.service`）守住基数纪律。
+
+诚实清单：**本轮的环境没有 docker**（`docker: command not found`），所以这两路只做到
+"配置自洽 + 可解析"，没有实跑抓数、没有渲染看板。可验证的部分已经验了：compose YAML 能解析、
+服务/端口/卷与官方文档一致、Prometheus 的 `targets`（`node-exporter:9100`、`cadvisor:8080`）
+与 compose 服务名/容器内端口逐一对齐、看板 JSON 可解析且新面板不与既有面板重叠（从 y=47 起）。
+另外两点本地限制要写在这里，免得以后当成 bug：macOS 上用 Docker Desktop 时这两个探针看到的是
+**那台 Linux 虚拟机**，不是 Mac 本身；`cAdvisor` 需要 `privileged` 才能读宿主 cgroup，只适合本机。
 
 ## 12. 版本
 
@@ -613,6 +635,18 @@ scripts/                   生成脚本（gen_error_doc.py）与脚本约定
   热路径 A/B（20 并发 8s，桶余充足不触发补量，交替各两轮）：2027/2044（v0.0.10）对 1907/1931（本版），
   差 -5%，p99 14.2ms → 15.0ms —— 代价是脚本内多一次 `INCR`（同一次 EVAL，不加 RTT）与每批落账后一次 `DECRBY`，
   换来"关桶即可收"和"不再靠猜时间防超卖"。
+
+- `v0.0.16` — 11.4 收尾：**调用方约束进契约** + **资源层观测**。
+  ① "先结清、再设值"从冒烟注释升级成契约：`SetInventoryQuantity` 的 RPC 注释写清两条路径都落在
+  "编辑后可售 = target - 在途"、以及为什么服务端只能折"本轮结算量"（`target_sq` 字段注释同步，
+  `make proto` 后进 OpenAPI）；ADR-0007 加"补（v0.0.16）"一节说明为何强制不了（只能靠把关闸拉长，
+  变成"等待未知时长"，且兜不住调用方还没发出的扣减）。
+  ② 资源层观测：compose 加 `node-exporter`（`--path.rootfs=/host` + `pid: host`，宿主磁盘才看得见）
+  与 `cAdvisor`（`--docker_only`、`--store_container_labels=false` + 白名单两个 compose label，
+  守住基数纪律）；Prometheus 加 `node` / `cadvisor` 两个 job；看板新增"资源层"分区（宿主 CPU、
+  内存与 load1、磁盘可用率、容器 CPU、working set vs 上限、CPU 被限流秒数）。
+  验证：`go test -race ./...` 12 包全绿、冒烟 176 项全绿、`make check` 通过、compose/prometheus/看板
+  JSON 均可解析且 job 目标与 compose 服务名对齐。**本机无 docker**，资源层未实跑抓数（见 11.6）。
 
 ## 文档
 

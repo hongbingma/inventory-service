@@ -15,6 +15,22 @@ scrape_configs:
         labels:
           service: inventory-service
 
+  # 资源层：机器（node-exporter）与容器（cAdvisor）。
+  # 两者都要，因为它们回答不同的问题，且只在"应用指标正常但延迟很高"时才有用：
+  #   应用 /metrics 里 p99 涨、错误率不涨 → 看 node（CPU 跑满？磁盘 IO 等待？）→ 看 cAdvisor（被限流？OOM？）
+  # 用 layer label 标出来，避免和上面那条 inventory job 在 legend 上混成一团。
+  - job_name: node
+    static_configs:
+      - targets: ["node-exporter:9100"]
+        labels:
+          layer: host
+
+  - job_name: cadvisor
+    static_configs:
+      - targets: ["cadvisor:8080"]
+        labels:
+          layer: container
+
   - job_name: prometheus
     static_configs:
       - targets: ["localhost:9090"]

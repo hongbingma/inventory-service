@@ -121,6 +121,52 @@ services:
       loki:
         condition: service_healthy
 
+  # 资源层的两个探针：一个看机器，一个看容器。两者数据源不同，不能互相替代 ——
+  # node-exporter 读的是内核（/proc、/sys、/proc/diskstats），回答"这台机器是不是要倒了"；
+  # cAdvisor 读的是 cgroup，回答"是不是这个容器把机器吃满了 / 是不是被限流了"。
+  # 只在本地全栈里开着，生产交给 kubelet/cAdvisor DaemonSet + node-exporter DaemonSet。
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    command:
+      # 宿主根挂进 /host：不挂的话 filesystem 采集器看的是容器自己的 overlay，宿主磁盘满了它也不报
+      - "--path.rootfs=/host"
+      # 容器自己 /proc 里那点 procfs 不挂也行（内核级计数不按 pid 隔离），
+      # 但 pid: host 能让 process collector 看到宿主的进程数，排查"机器上还有谁在跑"时有用
+      - "--collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run|host)(/|$)"
+    pid: host
+    volumes:
+      - /:/host:ro,rslave
+    ports:
+      - "127.0.0.1:${NODE_EXPORTER_PORT:-9100}:9100"
+
+  cadvisor:
+    # gcr.io 在国内常连不上；拉不动就换成镜像站的同 tag（`docker pull mirror.example/cadvisor/cadvisor:v0.49.1`
+    # 再 `docker tag` 成本地同名），不要退回 Docker Hub 上的 `google/cadvisor`(已停更)
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    command:
+      # 10s 采样：默认 1s 在这个规模上是纯浪费，本地看板也没必要
+      - "--housekeeping_interval=10s"
+      # 只看 docker 容器。不加这条会把宿主上几百个 systemd slice 也刮成一堆序列
+      - "--docker_only=true"
+      # 基数纪律（与 /metrics 同一套规矩）：容器 label 默认带 container id、镜像 sha、一长串 compose 标签，
+      # 一条 CPU 序列会被复制成几十条。只留 compose 的 project/service 两个维度，够筛"哪个服务"。
+      - "--store_container_labels=false"
+      - "--whitelisted_container_labels=com.docker.compose.project,com.docker.compose.service"
+    # 要读宿主 cgroup 与挂载表，privileged 是最省事的做法；只在本机开发栈里这么开
+    privileged: true
+    devices:
+      - /dev/kmsg
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    ports:
+      # 容器内是 8080（cAdvisor 默认），宿主刻意换成 8081：8080 在本机常被别的东西占着
+      - "127.0.0.1:${CADVISOR_PORT:-8081}:8080"
+    restart: unless-stopped
+
   prometheus:
     image: prom/prometheus:v2.55.1
     command:

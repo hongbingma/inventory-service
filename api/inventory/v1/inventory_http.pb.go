@@ -169,6 +169,18 @@ type InventoryHTTPServer interface {
 	//
 	// 之后被拒的"Redis 已扣、DB 未落"的请求会拿到 503 BUCKET_CLOSED 并用同键重试走 DB 路径 ——
 	// 那些额度已经从桶里扣掉且不会被放回，安全方向是"少卖"，不会超卖。
+	//
+	// **调用方约束（会改变结果，不是建议）：先结清、再设值。**
+	//
+	// target_sq 的口径是"我总共想要多少件可售"，服务端替调用方把在途折进去：
+	// 收口路径写库的值是 `sq = max(0, target - 本轮结算量)`，直改路径写 `target`
+	// （在途之后再被结算扣掉），两条路都落到"编辑后可售 = target - 在途"。
+	//
+	// 但**编辑这一刻还没被结算的那部分**，服务端只能折进"本轮结算量"里；如果调用方在编辑之后
+	// 又让那笔在途结算了，它会再从 sq 里减一次 —— 商家看到"设 10、卖 1、剩 8"而不是 9。
+	// 所以下单与编辑同一个 SKU 的编排里必须先显式结算（POST /api/v1/inventory/{id}/merge）
+	// 或等到它结算完，再设值。等价地：不要用"当前 sq + 期望增量"去算 target_sq，
+	// 那是把在途算了两遍的另一种写法（本服务已删掉 AdjustInventory 就是因为这个）。
 	SetInventoryQuantity(context.Context, *SetInventoryQuantityRequest) (*SetInventoryQuantityReply, error)
 }
 
@@ -718,6 +730,18 @@ type InventoryHTTPClient interface {
 	//
 	// 之后被拒的"Redis 已扣、DB 未落"的请求会拿到 503 BUCKET_CLOSED 并用同键重试走 DB 路径 ——
 	// 那些额度已经从桶里扣掉且不会被放回，安全方向是"少卖"，不会超卖。
+	//
+	// **调用方约束（会改变结果，不是建议）：先结清、再设值。**
+	//
+	// target_sq 的口径是"我总共想要多少件可售"，服务端替调用方把在途折进去：
+	// 收口路径写库的值是 `sq = max(0, target - 本轮结算量)`，直改路径写 `target`
+	// （在途之后再被结算扣掉），两条路都落到"编辑后可售 = target - 在途"。
+	//
+	// 但**编辑这一刻还没被结算的那部分**，服务端只能折进"本轮结算量"里；如果调用方在编辑之后
+	// 又让那笔在途结算了，它会再从 sq 里减一次 —— 商家看到"设 10、卖 1、剩 8"而不是 9。
+	// 所以下单与编辑同一个 SKU 的编排里必须先显式结算（POST /api/v1/inventory/{id}/merge）
+	// 或等到它结算完，再设值。等价地：不要用"当前 sq + 期望增量"去算 target_sq，
+	// 那是把在途算了两遍的另一种写法（本服务已删掉 AdjustInventory 就是因为这个）。
 	SetInventoryQuantity(ctx context.Context, req *SetInventoryQuantityRequest, opts ...http.CallOption) (rsp *SetInventoryQuantityReply, err error)
 }
 
@@ -1142,6 +1166,18 @@ func (c *InventoryHTTPClientImpl) Rollback(ctx context.Context, in *RollbackRequ
 //
 // 之后被拒的"Redis 已扣、DB 未落"的请求会拿到 503 BUCKET_CLOSED 并用同键重试走 DB 路径 ——
 // 那些额度已经从桶里扣掉且不会被放回，安全方向是"少卖"，不会超卖。
+//
+// **调用方约束（会改变结果，不是建议）：先结清、再设值。**
+//
+// target_sq 的口径是"我总共想要多少件可售"，服务端替调用方把在途折进去：
+// 收口路径写库的值是 `sq = max(0, target - 本轮结算量)`，直改路径写 `target`
+// （在途之后再被结算扣掉），两条路都落到"编辑后可售 = target - 在途"。
+//
+// 但**编辑这一刻还没被结算的那部分**，服务端只能折进"本轮结算量"里；如果调用方在编辑之后
+// 又让那笔在途结算了，它会再从 sq 里减一次 —— 商家看到"设 10、卖 1、剩 8"而不是 9。
+// 所以下单与编辑同一个 SKU 的编排里必须先显式结算（POST /api/v1/inventory/{id}/merge）
+// 或等到它结算完，再设值。等价地：不要用"当前 sq + 期望增量"去算 target_sq，
+// 那是把在途算了两遍的另一种写法（本服务已删掉 AdjustInventory 就是因为这个）。
 func (c *InventoryHTTPClientImpl) SetInventoryQuantity(ctx context.Context, in *SetInventoryQuantityRequest, opts ...http.CallOption) (*SetInventoryQuantityReply, error) {
 	var out SetInventoryQuantityReply
 	pattern := "/api/v1/inventory/{inventory_id}/quantity"

@@ -177,7 +177,7 @@ go test -tags http2legacy -count=1 ./internal/observability/
 4. **批量落账的 DB span 没链回请求**：后台 goroutine 写库，ctx 与请求无关。要用 OTel Link 接（见上文"一个已知的断点"），还没做。
 5. **热改日志级别**没做：`slog.LevelVar` 能实现，但日志级别不该成为线上随手改的旋钮，改要伴随重启。
 
-## 9. 本地全栈：Prometheus + Grafana + Tempo + Loki + Promtail
+## 9. 本地全栈：Prometheus + Grafana + Tempo + Loki + Promtail + node-exporter + cAdvisor
 
 `docker compose up -d --build --wait` 会把观测后端一起拉起来（都不需要装东西）。选型理由：
 
@@ -188,14 +188,26 @@ go test -tags http2legacy -count=1 ./internal/observability/
 | Loki | 日志库 | 只索引 label、不索引正文，本地磁盘压力小；和 Promtail/Grafana 是同一套 |
 | Promtail | 日志采集 | 走 docker socket 服务发现，直接抓容器 stdout；服务只往 stdout 写 JSON，不需要落文件 |
 | Grafana | 统一查询面 | 三个数据源 + 互相跳转（日志↔链路↔指标），一个页面看全 |
+| node-exporter | 宿主指标 | 读内核（`/proc`、`/sys`、`/proc/diskstats`），是"这台机器是不是要倒了"的唯一来源；应用指标看不到磁盘 IO 等待与宿主内存压力 |
+| cAdvisor | 容器指标 | 读 cgroup，知道每个容器吃了多少 CPU、被限流多少秒、working set 离上限多远；只有 node-exporter 时这些全看不见 |
 
 数据流：
 
 ```
 服务 /metrics 6060  ──scrape──▶ Prometheus ──┐
-服务 OTLP/gRPC 4317 ─────────▶ Tempo ───────┼──▶ Grafana (3000)
+node-exporter 9100（宿主内核） ─scrape──▶ Prometheus ──┤
+cAdvisor 8080（每容器 cgroup） ─scrape──▶ Prometheus ──┼──▶ Grafana (3000)
+服务 OTLP/gRPC 4317 ─────────▶ Tempo ───────┤
 容器 stdout ──docker.sock──▶ Promtail ──▶ Loki ──┘
 ```
+
+三条指标来路分工（**都用 Prometheus 存，但回答的问题不同**）：
+
+| 来路 | 回答的问题 | 典型的"只有它能看到" |
+| --- | --- | --- |
+| 服务 `/metrics`（应用层） | 我的代码怎么了 | `settle_cycle_inflight_seconds` 一直涨（结算走不完一圈）、`reason=RATE_LIMITED` 占比 |
+| node-exporter（宿主层） | 这台机器怎么了 | 磁盘 `await` 高（fsync 慢，桶路径吞吐就掉）、宿主内存被别的进程吃掉 |
+| cAdvisor（容器层） | 这个容器怎么了 | CPU 被 CFS 限流（CPU 没满但延迟高）、working set 贴着 memory limit（下一步就是 OOM） |
 
 入口（全部只绑 127.0.0.1，端口可用环境变量覆盖）：
 
@@ -206,11 +218,16 @@ go test -tags http2legacy -count=1 ./internal/observability/
 | Tempo | http://127.0.0.1:3200 | 查询 API（Grafana 里用，不用手点） |
 | Loki | http://127.0.0.1:3100 | 查询 API |
 | OTLP | 127.0.0.1:4317 | 宿主机上的其他服务也能直接推链路进来 |
+| node-exporter | http://127.0.0.1:9100/metrics | 宿主原始指标（也可 `curl` 对照看板）；端口用 `NODE_EXPORTER_PORT` 覆盖 |
+| cAdvisor | http://127.0.0.1:8081/metrics | 容器原始指标；容器内是 8080，宿主刻意换 8081（8080 常被占），用 `CADVISOR_PORT` 覆盖 |
 
 ### 能看什么
 
 - **服务状态**：QPS（按 operation 分 http/grpc）、延迟 p50/p90/p99、错误率、错误按 `reason` 堆叠（一眼区分"业务拒绝"和"服务故障"）、在途请求数。
 - **进程状态**：`go_goroutines`、`go_memstats_heap_alloc_bytes`、`process_resident_memory_bytes`、GC 频率——这是判断"延迟涨是不是因为 GC/泄漏"的第一手信号，比 cAdvisor 更贴近进程，也不依赖宿主权限。
+- **资源层（v0.0.16）**：看板第二屏"资源层：宿主 / 容器"六个面板——宿主 CPU、宿主内存与 `load1`、宿主磁盘可用率（按挂载点）、
+  本服务容器 CPU（核）、容器 working set 对照 memory limit、容器 CPU 被 CFS 限流的秒数。
+  排查顺序固定：应用指标 p99 涨但错误率不涨 → 先看容器限流（是不是被压了 CPU）→ 再看宿主磁盘（桶路径的 fsync 抖不抖）→ 最后才怀疑代码。
 - **日志**：只有失败与慢请求（5xx→ERROR、4xx→WARN、成功>50ms→WARN），每条带 `trace_id`、`request_no`。
 - **链路**：每个请求一个 server span（名字是 `operation`），下面挂 `db.query` 与 `redis.<cmd>` 子 span；4xx 只挂 `error.code/reason`，5xx 才标 Error。
 - **存储层**：SQL 按动词、Redis 按命令的 p50/p99，以及连接池的排队时长、占用、池空次数 —— "慢在 SQL / 慢在 Lua / 慢在等连接"三选一，不用猜。
@@ -255,6 +272,23 @@ sum(rate(inventory_server_handled_total{operation="/inventory.v1.Inventory/Deduc
 rate(inventory_db_pool_acquire_seconds_total[1m]) / clamp_min(rate(inventory_db_pool_acquire_total[1m]), 0.001)
 # 池空获取速率：>0 说明并发已经顶到 MaxConns
 rate(inventory_db_pool_empty_acquire_total[1m])
+
+# ── 资源层（node-exporter / cAdvisor，job 名 node / cadvisor）──
+# 宿主 CPU 使用率
+100 * (1 - avg(rate(node_cpu_seconds_total{job="node",mode="idle"}[1m])))
+# 宿主内存使用率与 1 分钟负载
+100 * (1 - node_memory_MemAvailable_bytes{job="node"} / node_memory_MemTotal_bytes{job="node"})
+node_load1{job="node"}
+# 宿主磁盘可用率（按挂载点；排除 tmpfs/overlay 这些容器自己的假文件系统）
+100 * node_filesystem_avail_bytes{job="node",fstype!~"tmpfs|overlay|squashfs"}
+    / node_filesystem_size_bytes{job="node",fstype!~"tmpfs|overlay|squashfs"}
+
+# 本服务容器吃了几个核（compose 容器名形如 inventory-kratos-inventory-1）
+sum(rate(container_cpu_usage_seconds_total{job="cadvisor",name=~"inventory-kratos-.*"}[1m])) by (name)
+# working set 离上限多远：贴住 = 下一步 OOM，而不是"内存泄漏"（泄漏看上面 go_memstats）
+container_memory_working_set_bytes{job="cadvisor",name=~"inventory-kratos-.*"}
+# CPU 被限流：CPU 没满但延迟高，第一个要看的数
+rate(container_cpu_cfs_throttled_seconds_total{job="cadvisor",name=~"inventory-kratos-.*"}[1m])
 ```
 
 ```logql
@@ -278,7 +312,11 @@ OTLP 导出失败只丢链路，不影响请求（batch exporter 自己重试，
 1. **未在本机验证**：这次改动的环境里没有 docker，compose 与四份后端配置只做了 YAML/JSON 语法校验与交叉引用核对，没有真的 `up` 过。第一次跑若某个后端起不来，先看 `docker compose logs <service>`。
 2. **Promtail 已被 Grafana 标记为逐步由 Alloy 接替**：本地仍然最省心；换 Alloy 只影响这份 YAML，不影响服务侧任何约定（服务只往 stdout 写 JSON）。
 3. **Grafana 匿名 Admin** 仅为本地看板方便；任何共享环境都要改回登录 + 最小权限。
-4. **没有 cAdvisor / node_exporter**：容器与宿主资源指标刻意不进来（Docker Desktop 上 cAdvisor 常拿不到数据，且和"服务本身状态"是两件事）。服务侧的 goroutine/heap/RSS/GC 已经覆盖了进程维度。
+4. **资源层只在本地全栈里，且本轮没实跑**：`node-exporter` / `cAdvisor` 从 v0.0.16 起进了 compose
+   （见 §9），但这次改动的环境里没有 docker —— 只做到"YAML 可解析 + targets 与服务名/端口逐一对齐"，
+   没有抓过数、没渲染过看板。另外 **macOS 上用 Docker Desktop 时两者看到的是那台 Linux 虚拟机**，
+   不是 Mac 本身（这是 Docker Desktop 的架构限制，换 colima/原生 Linux 才准）。生产上这两个探针
+   （尤其 cAdvisor）应该是 DaemonSet，而不是塞进业务 compose。
 5. **单副本、本地磁盘、无高可用**：Tempo/Loki 都是单进程 + 文件存储，重启即从盘上恢复，不做多副本。
 
 ## 10. 失败日志里的请求参数与 metadata

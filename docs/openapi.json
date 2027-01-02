@@ -1233,7 +1233,7 @@
     "/api/v1/inventory/{inventory_id}/quantity": {
       "post": {
         "summary": "编辑库存（商家语义：把可售改成给定量）",
-        "description": "与 AdjustInventory 的区别：这里是\"我现在只想要 N 件可卖\"，所以必须先把预锁清干净，\n否则 Redis 桶里还留着已划出去的额度、DB 的 lq 也还占着，改完 sq 之后两边会打架。\n\n动作顺序（前两步不在事务里，因为要让在途事务先落地）：\n 1. 屏障：把批量落账队列里积压的条目强制 flush 并等它写完；\n 2. 事务内逐单 GET FOR UPDATE 锁单——这一步本身就是栅栏，会等所有\"已开始插入明细\n    但未提交\"的事务结束（它们持 FOR KEY SHARE）；\n 3. 每单结清在途明细（sq -= d, lq -= d, wq += d），把未售出的额度从 lq 摘掉；\n 4. 锁单置终态（status=2）：此后 gate 会拒收任何新明细，等价于\"epoch 已翻页\"；\n 5. sq = target、lq = 0（绝对值 + 版本 CAS），写审计；\n 6. 事务外删桶键，让桶路径彻底失效。\n\n之后被拒的\"Redis 已扣、DB 未落\"的请求会拿到 503 BUCKET_CLOSED 并用同键重试走 DB 路径 ——\n那些额度已经从桶里扣掉且不会被放回，安全方向是\"少卖\"，不会超卖。\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `STALE_VERSION`（409）：版本号已过期（expected_version 与当前 version 不一致）\n- `RATE_LIMITED`（429）：触发限流\n- `CLIENT_CLOSED`（499）：调用方已关闭请求（客户端取消、连接断开、压测窗口收尾）\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n- `TIMEOUT`（504）：请求超出预算（调用方 deadline 或服务端处理超时）\n",
+        "description": "与 AdjustInventory 的区别：这里是\"我现在只想要 N 件可卖\"，所以必须先把预锁清干净，\n否则 Redis 桶里还留着已划出去的额度、DB 的 lq 也还占着，改完 sq 之后两边会打架。\n\n动作顺序（前两步不在事务里，因为要让在途事务先落地）：\n 1. 屏障：把批量落账队列里积压的条目强制 flush 并等它写完；\n 2. 事务内逐单 GET FOR UPDATE 锁单——这一步本身就是栅栏，会等所有\"已开始插入明细\n    但未提交\"的事务结束（它们持 FOR KEY SHARE）；\n 3. 每单结清在途明细（sq -= d, lq -= d, wq += d），把未售出的额度从 lq 摘掉；\n 4. 锁单置终态（status=2）：此后 gate 会拒收任何新明细，等价于\"epoch 已翻页\"；\n 5. sq = target、lq = 0（绝对值 + 版本 CAS），写审计；\n 6. 事务外删桶键，让桶路径彻底失效。\n\n之后被拒的\"Redis 已扣、DB 未落\"的请求会拿到 503 BUCKET_CLOSED 并用同键重试走 DB 路径 ——\n那些额度已经从桶里扣掉且不会被放回，安全方向是\"少卖\"，不会超卖。\n\n**调用方约束（会改变结果，不是建议）：先结清、再设值。**\n\ntarget_sq 的口径是\"我总共想要多少件可售\"，服务端替调用方把在途折进去：\n收口路径写库的值是 `sq = max(0, target - 本轮结算量)`，直改路径写 `target`\n（在途之后再被结算扣掉），两条路都落到\"编辑后可售 = target - 在途\"。\n\n但**编辑这一刻还没被结算的那部分**，服务端只能折进\"本轮结算量\"里；如果调用方在编辑之后\n又让那笔在途结算了，它会再从 sq 里减一次 —— 商家看到\"设 10、卖 1、剩 8\"而不是 9。\n所以下单与编辑同一个 SKU 的编排里必须先显式结算（POST /api/v1/inventory/{id}/merge）\n或等到它结算完，再设值。等价地：不要用\"当前 sq + 期望增量\"去算 target_sq，\n那是把在途算了两遍的另一种写法（本服务已删掉 AdjustInventory 就是因为这个）。\n\n### 可能错误码\n\n- `DUPLICATE_CONFLICT`（400）：幂等键重复但请求体不一致\n- `INVALID_ARGUMENT`（400）：请求参数不合法（metadata.field 给出字段名）\n- `REQUEST_NO_INVALID`（400）：幂等键格式非法（仅字母数字与 -_，长度 8..64）\n- `REQUEST_NO_MISSING`（400）：缺少幂等键 x-request-no\n- `STALE_VERSION`（409）：版本号已过期（expected_version 与当前 version 不一致）\n- `RATE_LIMITED`（429）：触发限流\n- `CLIENT_CLOSED`（499）：调用方已关闭请求（客户端取消、连接断开、压测窗口收尾）\n- `INTERNAL`（500）：内部错误（不可归因）\n- `OUTCOME_UNKNOWN`（503）：结局未知（事务提交结果无法判定）\n- `TIMEOUT`（504）：请求超出预算（调用方 deadline 或服务端处理超时）\n",
         "operationId": "Inventory_SetInventoryQuantity",
         "responses": {
           "200": {
@@ -2210,6 +2210,7 @@
         "target_sq": {
           "type": "string",
           "format": "int64",
+          "description": "口径是\"含已卖出的总量\"（不是\"再加多少\"）：给 10 就是\"编辑后可售 10\"，\n已经在途的那些由服务端折掉。前提是调用方**先结清、再设值** —— 见 SetInventoryQuantity\n的调用方约束；在途还压着就设值，随后那次结算会把 sq 再减一次。",
           "title": "只允许改这一个量。预锁、在途明细由服务端自己清，调用方不用（也不该）知道。"
         },
         "expected_version": {

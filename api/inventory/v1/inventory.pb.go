@@ -2379,6 +2379,10 @@ type SetInventoryQuantityRequest struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
 	InventoryId int64                  `protobuf:"varint,1,opt,name=inventory_id,json=inventoryId,proto3" json:"inventory_id,omitempty"`
 	// 只允许改这一个量。预锁、在途明细由服务端自己清，调用方不用（也不该）知道。
+	//
+	// 口径是"含已卖出的总量"（不是"再加多少"）：给 10 就是"编辑后可售 10"，
+	// 已经在途的那些由服务端折掉。前提是调用方**先结清、再设值** —— 见 SetInventoryQuantity
+	// 的调用方约束；在途还压着就设值，随后那次结算会把 sq 再减一次。
 	TargetSq int64 `protobuf:"varint,2,opt,name=target_sq,json=targetSq,proto3" json:"target_sq,omitempty"`
 	// 读到的 version；0 = 不做 CAS（人工应急）。非 0 且对不上 -> 409 STALE_VERSION。
 	ExpectedVersion int64  `protobuf:"varint,3,opt,name=expected_version,json=expectedVersion,proto3" json:"expected_version,omitempty"`
